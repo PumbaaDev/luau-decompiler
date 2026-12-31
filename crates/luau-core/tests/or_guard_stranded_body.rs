@@ -23,7 +23,11 @@ use std::path::PathBuf;
 const RECOVERY_MARKER: &str = "call recovery:";
 
 fn decompile_corpus_file(name: &str) -> Option<String> {
-    let dir = std::env::var_os("LUAU_NI_BC_DIR").map(PathBuf::from)?;
+    let dir = std::env::var_os("LUAU_NI_BC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("LOCAL_CORPUS_UNSET")
+        });
     let bytes = std::fs::read(dir.join(name)).ok()?;
     let opts = DecompileOptions {
         v10plus: V10PlusMode::DetectorFallback,
@@ -114,10 +118,11 @@ fn call_link_guard_does_not_duplicate_the_body() {
 /// be an OR-guard entry with several predecessors.
 #[test]
 fn value_join_entry_guard_does_not_swallow_the_continuation() {
-    let Some(dir) = std::env::var_os("LUAU_SAE_BC_DIR").map(PathBuf::from) else {
-        eprintln!("SKIP: LUAU_SAE_BC_DIR unset");
-        return;
-    };
+    let dir = std::env::var_os("LUAU_SAE_BC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("LOCAL_CORPUS_UNSET")
+        });
     let Ok(bytes) = std::fs::read(
         dir.join("ReplicatedStorage.Client.ShrineFusionSequences.EnchantedPond__1a41592a.luac"),
     ) else {
@@ -150,10 +155,11 @@ fn value_join_entry_guard_does_not_swallow_the_continuation() {
 /// its ternary (bytecode pc 0-5, read at pc 8/13/20/32), and no `v2` leaks.
 #[test]
 fn dead_parked_ternary_keeps_its_store_across_an_if() {
-    let Some(dir) = std::env::var_os("LUAU_SAE_BC_DIR").map(PathBuf::from) else {
-        eprintln!("SKIP: LUAU_SAE_BC_DIR unset");
-        return;
-    };
+    let dir = std::env::var_os("LUAU_SAE_BC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("LOCAL_CORPUS_UNSET")
+        });
     let Ok(bytes) = std::fs::read(dir.join(
         "ReplicatedStorage.Controllers.Game.Plots.ActiveAssetsController.AssetBillboardController__dfcf50e2.luac",
     )) else {

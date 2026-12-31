@@ -22,7 +22,7 @@
 //!
 //! **Block terminators:** `Jump`, `JumpIfFalse`, `JumpIfTrue`, `Return`. The
 //! short-circuit-`and`/`or` jumps (`JumpIfFalseKeep`/`JumpIfTrueKeep`) are
-//! **not** treated as terminators — they're intra-expression, their targets
+//! **not** treated as terminators - they're intra-expression, their targets
 //! always land within the same logical expression, and treating them as
 //! block-breakers would split stack values across block boundaries.
 
@@ -62,7 +62,7 @@ fn flatten_proto(
         None => return, // malformed; leave proto alone
     };
     if instrs.len() < 4 {
-        // Single-block (or near-single) proto — flattening adds dispatch
+        // Single-block (or near-single) proto - flattening adds dispatch
         // overhead with no obfuscation gain.
         return;
     }
@@ -181,7 +181,7 @@ fn flatten_proto(
         let skip = new_code.len();
         emit_instr(&mut new_code, Op::JumpIfFalse, 0, 0);
 
-        // Block content (all but terminator) — bytes copied verbatim. Any
+        // Block content (all but terminator) - bytes copied verbatim. Any
         // intra-block short-circuit jumps (JumpIfFalseKeep / JumpIfTrueKeep)
         // are inside this block and their relative deltas are preserved.
         let terminator = block.last().expect("non-empty block");
@@ -198,7 +198,7 @@ fn flatten_proto(
 
         match terminator.op {
             Op::Return => {
-                // Keep Return verbatim — function exits.
+                // Keep Return verbatim - function exits.
                 new_code.extend_from_slice(&terminator.bytes);
             }
             Op::Jump => {
@@ -259,7 +259,7 @@ fn flatten_proto(
                 );
             }
             // Anything else as a block "terminator" means the encoder ended
-            // the proto without an explicit branch — just fall through to the
+            // the proto without an explicit branch - just fall through to the
             // next block via state assignment.
             _ => {
                 new_code.extend_from_slice(&terminator.bytes);
@@ -280,7 +280,7 @@ fn flatten_proto(
         patch_jump(&mut new_code, j, dispatch_top);
     }
 
-    // Safety net — if state ever lands on an unknown value, exit cleanly.
+    // Safety net - if state ever lands on an unknown value, exit cleanly.
     emit_instr(&mut new_code, Op::Return, 0, 0);
 
     // Sanity: every i16 jump operand we patched must fit. patch_jump panics

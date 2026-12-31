@@ -38,7 +38,7 @@ opcodes.
 compiler emits them from source. `NOP` and `BREAK` are inserted at runtime by
 the debugger, `NATIVECALL` is patched in by the native code generator at load
 time, and `COVERAGE` needs a compiler option no shipping configuration sets.
-A fifth internal slot — a generic-for variant removed from upstream Luau — has
+A fifth internal slot - a generic-for variant removed from upstream Luau - has
 no canonical counterpart at all.
 
 Those five stay on the inference path. That is still most of the value: the
@@ -58,7 +58,7 @@ in at least two files, so a client that lowers one construct differently loses
 coverage rather than losing the opcode.
 
 The two heavy-tier programs (`h01_loadkx`, `h02_jumpx`) are generated on demand
-rather than stored — they are hundreds of kilobytes of machine-written text and
+rather than stored - they are hundreds of kilobytes of machine-written text and
 buy two rare opcodes between them.
 
 ## Rules these sources obey

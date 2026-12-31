@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C2 pass #1 — SETUPVAL upval backscan tests.
+//! Phase C2 pass #1 - SETUPVAL upval backscan tests.
 //!
 //! These tests drive the full lifter end-to-end so that the SETUPVAL
 //! opcode handler actually runs, then inspect `ctx.inferred_upvalue_names`
-//! to prove that `SETUPVAL U(i) = R(a)` — where R(a) carries a meaningful
-//! `Expr::Name` — propagates the name into the per-proto upvalue-name map
+//! to prove that `SETUPVAL U(i) = R(a)` - where R(a) carries a meaningful
+//! `Expr::Name` - propagates the name into the per-proto upvalue-name map
 //! (and into child closures via `upval_parent_links`).
 //!
 //! Test shapes:
-//!   1. `c2_single_setupval_names_the_upvalue` — one GETIMPORT + SETUPVAL
+//!   1. `c2_single_setupval_names_the_upvalue` - one GETIMPORT + SETUPVAL
 //!      installs the import's name onto the upval slot.
-//!   2. `c2_nested_closure_inherits_upval_name_via_parent_link` — parent
+//!   2. `c2_nested_closure_inherits_upval_name_via_parent_link` - parent
 //!      SETUPVALs a name, the child's `upval_parent_links` entry
 //!      propagates the name onto the child's slot.
-//!   3. `c2_setupval_first_name_wins_on_collision` — two SETUPVALs store
+//!   3. `c2_setupval_first_name_wins_on_collision` - two SETUPVALs store
 //!      different Names into the same upval slot; the first is retained.
 //!
 //! Note: a separate pre-scan pass (`infer_upval_names_from_setupval`) also
@@ -79,7 +79,7 @@ fn make_proto(code: Vec<u32>, constants: Vec<Constant>, num_upvalues: u8) -> Pro
 }
 
 /// Build a trivial child proto that captures `num_upvalues` upvalues and
-/// just returns. We don't care what the child emits — we only need it to
+/// just returns. We don't care what the child emits - we only need it to
 /// register `upval_parent_links` via its CAPTUREs in the parent.
 fn make_child(num_upvalues: u8) -> Proto {
     Proto {
@@ -157,7 +157,7 @@ fn c2_single_setupval_names_the_upvalue() {
 
 #[test]
 fn c2_nested_closure_inherits_upval_name_via_parent_link() {
-    // Parent proto (0) has 1 upvalue (its own "MyConfig" — installed by
+    // Parent proto (0) has 1 upvalue (its own "MyConfig" - installed by
     // SETUPVAL from a named register).  Parent creates a child closure
     // via NEWCLOSURE followed by a CAPTURE type 2 (upval) that captures
     // parent's upval 0.  The child has 1 upvalue.  We expect the child's
@@ -167,7 +167,7 @@ fn c2_nested_closure_inherits_upval_name_via_parent_link() {
     // Critical: SETUPVAL in the parent must happen AFTER the NEWCLOSURE
     // so the child's upval_parent_links entry is already registered when
     // the handler fires.  (Before NEWCLOSURE, the link doesn't exist yet
-    // and propagation would no-op — that's fine for correctness, it just
+    // and propagation would no-op - that's fine for correctness, it just
     // means the test shape needs SETUPVAL after NEWCLOSURE.)
     //
     // Bytecode for parent:
@@ -236,7 +236,7 @@ fn c2_nested_closure_inherits_upval_name_via_parent_link() {
     );
 }
 
-// ─── Test 3: two conflicting SETUPVALs — first wins ───────────────────
+// ─── Test 3: two conflicting SETUPVALs - first wins ───────────────────
 
 #[test]
 fn c2_setupval_first_name_wins_on_collision() {
@@ -302,7 +302,7 @@ fn c2_setupval_first_name_wins_on_collision() {
     );
 }
 
-// Silence unused-const warnings in the test module — not every constant
+// Silence unused-const warnings in the test module - not every constant
 // above is consumed by every test, but they're grouped together for
 // documentation.
 #[allow(dead_code)]

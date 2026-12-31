@@ -16,7 +16,7 @@
 //! Two independent facts show this is our bug, not a hard case:
 //!   * `info` reports proto 2 (`HasCapacity`) as `params=0` with no vararg
 //!     flag. That flag is READ FROM THE BYTECODE HEADER
-//!     (parser/mod.rs:239), so it is authoritative — not inferred.
+//!     (parser/mod.rs:239), so it is authoritative - not inferred.
 //!   * `GetService` takes a string. `...` there is not a plausible argument
 //!     under any reading of the source.
 //!
@@ -24,7 +24,7 @@
 //! The `GETVARARGS` handler (and its Roblox twin `RbxExt97`) write
 //! `Expr::Varargs` into a register unconditionally, with no check that the
 //! enclosing proto is vararg. `RbxExt97`'s own comment even asserts "Proto
-//! is vararg=true" — an assumption nothing verifies.
+//! is vararg=true" - an assumption nothing verifies.
 //!
 //! LocalCollect reports **0 unmapped opcodes** but **9 of 42 bytes filled by
 //! bijection completion**. Completion assigns leftover bytes to leftover
@@ -66,7 +66,7 @@ fn corpus() -> Vec<PathBuf> {
 /// Scans character by character, tracking quote state, so prose ellipses in
 /// `"Look at you..."` are not mistaken for varargs. Handles backslash escapes
 /// and both quote styles. Long-bracket strings (`[[...]]`) are rare in
-/// decompiled output and are not handled — if they appear, this errs toward a
+/// decompiled output and are not handled - if they appear, this errs toward a
 /// false positive, which the test surfaces rather than hides.
 fn contains_vararg_outside_strings(line: &str) -> bool {
     let chars: Vec<char> = line.chars().collect();
@@ -135,7 +135,7 @@ fn illegal_vararg_uses(src: &str) -> Vec<(usize, String)> {
         // `...` used while inside at least one function.
         //
         // Must ignore ellipses inside STRING LITERALS. The first version used a
-        // bare `contains("...")` and reported 20 false positives — every one an
+        // bare `contains("...")` and reported 20 false positives - every one an
         // NPC dialogue file, because lines like
         //     Say = { "Look at you...", ... }
         // are prose, not varargs. SpiritBearInit alone has 2,593 strings and

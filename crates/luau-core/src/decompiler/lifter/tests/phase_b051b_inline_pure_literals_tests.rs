@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.51B — `inline_pure_literals` always-inline pass for
+//! Phase B0.51B - `inline_pure_literals` always-inline pass for
 //! literal RHS values (Nil/Bool/Number/String only; Vector, Import,
 //! Table, Function are excluded).  Targets the Roblox pattern where
 //! a register is reused with multiple LOADK loads, e.g.
@@ -132,7 +132,7 @@ fn b051b_loadk_string_arg_inlined_into_method_call() {
     // game:GetService(v3)
     //
     // After: `game:GetService("Players")` (single read; B0.45A also
-    // handles this — we re-test under the new pass for completeness.)
+    // handles this - we re-test under the new pass for completeness.)
     let mut stmts = vec![
         local("v3", string("Players")),
         Stat::ExprStat(methodcall(name("game"), "GetService", vec![name("v3")])),
@@ -544,7 +544,7 @@ fn b051b_partial_inline_with_kept_local_for_reassignment() {
 
 #[test]
 fn b051b_getimport_style_field_handled_by_b045a_single_use() {
-    // local v3 = game.Players       (Field — pure but NOT a literal)
+    // local v3 = game.Players       (Field - pure but NOT a literal)
     // svc:GetService(v3)            (single use)
     //
     // B0.45A handles single-use Field-of-Name (it's pure).
@@ -576,7 +576,7 @@ fn b051b_recurses_into_nested_if_block() {
     //     f(v3)
     // end
     //
-    // Inner block should be processed independently — v3 inlined,
+    // Inner block should be processed independently - v3 inlined,
     // local removed.
     let mut stmts = vec![Stat::If {
         condition: Expr::Bool(true),

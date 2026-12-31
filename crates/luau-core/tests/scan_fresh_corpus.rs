@@ -4,7 +4,7 @@
 //! Semantic scan of a FRESHLY decompiled corpus.
 //!
 //! Every previous corpus number in this project measured output from binaries
-//! that predated the fixes being evaluated — so the percentages described the
+//! that predated the fixes being evaluated - so the percentages described the
 //! past, not current capability. `FULL_MACHINE_SCAN.md` had to label its central
 //! claim a *prediction* for exactly that reason.
 //!
@@ -98,7 +98,7 @@ fn scan_fresh_corpus() {
 
     eprintln!();
     eprintln!("================================================================");
-    eprintln!("  FRESH CORPUS — decompiled with the CURRENT binary");
+    eprintln!("  FRESH CORPUS - decompiled with the CURRENT binary");
     eprintln!("================================================================");
     eprintln!("  {}", dir);
     eprintln!();

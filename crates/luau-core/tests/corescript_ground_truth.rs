@@ -10,7 +10,7 @@
 //!     blunted the check meant to catch it (marker counting; then
 //!     free_var_decls masking dropped values as declared-but-nil)
 //!   * an independent reference decompiler is a second opinion, not ground
-//!     truth — it loses functions entirely on some files where we do not
+//!     truth - it loses functions entirely on some files where we do not
 //!
 //! Seven wrong theories were formed in a single session by validating
 //! against sources that were themselves unvalidated.
@@ -20,8 +20,8 @@
 //! make this suite lie.
 //!
 //! ── WHAT IS ASSERTED, AND WHY NOT TEXT ──────────────────────────────────
-//! Structural FACTS about the published source — function names, counts,
-//! rough size — not source text. Three reasons:
+//! Structural FACTS about the published source - function names, counts,
+//! rough size - not source text. Three reasons:
 //!
 //!   1. Decompilation is lossy by definition. Text equality would fail on
 //!      formatting and prove nothing.
@@ -32,7 +32,7 @@
 //!
 //! ── ADDING A CASE ───────────────────────────────────────────────────────
 //! Read the published source, record its function names and line count, and
-//! add a `CoreScriptCase`. Record only what was ACTUALLY read — an entry
+//! add a `CoreScriptCase`. Record only what was ACTUALLY read - an entry
 //! guessed from a filename is worse than no entry, because it manufactures
 //! confidence.
 //!
@@ -92,8 +92,8 @@ fn find_bin(dir: &Path, needle: &str) -> Option<PathBuf> {
 
 /// Is `name` declared as a function anywhere in the output?
 ///
-/// Accepts every form the emitter may legitimately choose — `local function f`,
-/// `function t.f`, `function t:f`, `local f = function(`, `f = function(` —
+/// Accepts every form the emitter may legitimately choose - `local function f`,
+/// `function t.f`, `function t:f`, `local f = function(`, `f = function(` -
 /// because which one is correct depends on the original source, and this suite
 /// tests RECOVERY, not emitter style.
 fn declares_function(src: &str, name: &str) -> bool {
@@ -129,7 +129,7 @@ fn corescripts_recover_their_published_functions() {
 
     for case in CASES {
         let Some(path) = find_bin(&dir, case.corpus_match) else {
-            eprintln!("  {} — SKIP, not in corpus", case.name);
+            eprintln!("  {} - SKIP, not in corpus", case.name);
             continue;
         };
         let Ok(bytes) = std::fs::read(&path) else {
@@ -190,7 +190,7 @@ fn corescripts_recover_their_published_functions() {
         failures.is_empty(),
         "CoreScript ground-truth regressions:\n  {}\n\
          These names are in the PUBLISHED source, so a miss is a definite \
-         defect — not a difference of opinion between decompilers.",
+         defect - not a difference of opinion between decompilers.",
         failures.join("\n  ")
     );
 }

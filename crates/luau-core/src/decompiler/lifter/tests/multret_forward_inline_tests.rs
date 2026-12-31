@@ -9,7 +9,7 @@
 //! `:Connect`, …) into its single use site, to avoid reordering it relative
 //! to other code. But when that call's original bytecode CALL was compiled
 //! with `results=multret` feeding directly into the NEXT statement's sole
-//! argument list — the exact `pack(pcall(f, ...))` shape — leaving it split
+//! argument list - the exact `pack(pcall(f, ...))` shape - leaving it split
 //! is not merely less readable, it is WRONG: Lua's `local x = pcall(...)`
 //! truncates the multret result down to ONE value, so `pack(x)` silently
 //! drops every result after the first (pcall's error message on failure,
@@ -24,13 +24,13 @@
 //! `AdoptMe/ReplicatedStorage_new_modules_PetEntryHelper.lua`
 //! `get_attachments_ancestor` case: disassembly shows
 //! `CALL R5 args=3 results=multret` (FindFirstChild) immediately followed by
-//! `RETURN R5 multret` — the un-fixed baseline returned a re-evaluated field
+//! `RETURN R5 multret` - the un-fixed baseline returned a re-evaluated field
 //! path instead of the call's result, a wrong-value bug the semantic checker
 //! never flagged.
 //!
 //! The fix (post_passes.rs, `stmt_uses_name_as_sole_call_arg`) is
 //! deliberately narrow: it only waives `is_side_effect_call` when the temp's
-//! single read is in the VERY NEXT statement (adjacency — nothing else runs
+//! single read is in the VERY NEXT statement (adjacency - nothing else runs
 //! between the two forms) AND the temp is the SOLE argument of that
 //! statement's call/return (no sibling expression to reorder against). Every
 //! other existing safety check in `inline_single_use_temps_pinned` (read
@@ -62,7 +62,7 @@ fn ret(values: Vec<Expr>) -> Stat {
     Stat::Return { values }
 }
 
-/// `local x = pcall(f); local y = pack(x)` — sole use, adjacent, single
+/// `local x = pcall(f); local y = pack(x)` - sole use, adjacent, single
 /// argument. Must collapse to `local y = pack(pcall(f))`, restoring pcall's
 /// multret forwarding instead of truncating it to one value.
 #[test]
@@ -107,7 +107,7 @@ fn multret_forward_pcall_sole_arg_adjacent_inlines() {
     }
 }
 
-/// `return pcall(f)`'s temp used as the sole return value, adjacent — the
+/// `return pcall(f)`'s temp used as the sole return value, adjacent - the
 /// `Stat::Return` sole-value arm of `stmt_uses_name_as_sole_call_arg`.
 #[test]
 fn multret_forward_pcall_sole_return_value_inlines() {
@@ -138,7 +138,7 @@ fn multret_forward_pcall_sole_return_value_inlines() {
     }
 }
 
-/// `local x = pcall(f); local y = pack(x, other())` — `x` is NOT the sole
+/// `local x = pcall(f); local y = pack(x, other())` - `x` is NOT the sole
 /// argument (there is a sibling `other()`), so inlining would reorder
 /// `pcall(f)` to run AFTER `other()` instead of before it. Must stay split.
 #[test]
@@ -160,7 +160,7 @@ fn multret_forward_pcall_not_sole_arg_stays_split() {
     );
 }
 
-/// `local x = pcall(f); local z = 1; local y = pack(x)` — the read is not in
+/// `local x = pcall(f); local z = 1; local y = pack(x)` - the read is not in
 /// the VERY NEXT statement. Must stay split (the general adjacency
 /// requirement, independent of the sole-arg shape).
 #[test]
@@ -180,7 +180,7 @@ fn multret_forward_pcall_non_adjacent_stays_split() {
 }
 
 /// A non-side-effecting call (not in `is_side_effect_call`'s list) is
-/// unaffected by this exception — it already inlines via the pre-existing
+/// unaffected by this exception - it already inlines via the pre-existing
 /// general path regardless of sole-arg/adjacency, confirming the new check
 /// only ever WIDENS the side-effect-call gate, never narrows anything else.
 #[test]

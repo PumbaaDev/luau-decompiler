@@ -4,12 +4,12 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.42 — elseif chain fusion + short-circuit and/or collapse.
+//! Phase B0.42 - elseif chain fusion + short-circuit and/or collapse.
 //!
 //! These tests operate directly on the AST so they don't depend on
 //! bytecode-shape detection. They exercise:
-//!   * `collapse_elseif_chains` — nested `else if` → `elseif`
-//!   * `collapse_short_circuit_assignments` — `if/else` → `and`/`or`
+//!   * `collapse_elseif_chains` - nested `else if` → `elseif`
+//!   * `collapse_short_circuit_assignments` - `if/else` → `and`/`or`
 //!     /ternary expressions
 //!
 //! Negative tests pin down the conservative cases where collapse must
@@ -101,7 +101,7 @@ fn b042_elseif_fusion_chains_through_three_levels() {
 
 #[test]
 fn b042_elseif_fusion_does_not_collapse_when_else_has_extra_stmts() {
-    // else block has an If PLUS another statement — should NOT collapse
+    // else block has an If PLUS another statement - should NOT collapse
     let inner = if_simple(name("b"), vec![assign("x", Expr::Number(2.0))], None);
     let extra = assign("y", Expr::Number(99.0));
     let outer = if_simple(
@@ -206,7 +206,7 @@ fn b042_ternary_collapses() {
 
 #[test]
 fn b042_no_collapse_when_then_has_multiple_stmts() {
-    // Multi-statement then-body — must NOT collapse
+    // Multi-statement then-body - must NOT collapse
     let mut stmts = vec![if_simple(
         name("x"),
         vec![assign("x", name("a")), assign("y", name("b"))],
@@ -233,7 +233,7 @@ fn b042_no_collapse_when_targets_differ_in_ternary() {
 
 #[test]
 fn b042_no_collapse_when_condition_is_unrelated_to_target() {
-    // if c then x = a end (no else) — c is NOT x, so we can't safely
+    // if c then x = a end (no else) - c is NOT x, so we can't safely
     // collapse to `x = c and a` (would need register-equivalence info
     // that isn't present in the AST). Leave as If.
     let mut stmts = vec![if_simple(name("c"), vec![assign("x", name("a"))], None)];
@@ -246,7 +246,7 @@ fn b042_no_collapse_when_condition_is_unrelated_to_target() {
 
 #[test]
 fn b042_no_collapse_when_elseif_present() {
-    // if c then x = a elseif d then x = b end — has elseif, keep as If
+    // if c then x = a elseif d then x = b end - has elseif, keep as If
     let stmt = Stat::If {
         condition: name("c"),
         then_body: vec![assign("x", name("a"))],
@@ -263,7 +263,7 @@ fn b042_no_collapse_when_elseif_present() {
 
 #[test]
 fn b042_no_collapse_for_local_declaration() {
-    // if x then local x = a end — local introduces new binding, must
+    // if x then local x = a end - local introduces new binding, must
     // NOT collapse (would change scoping).
     let mut stmts = vec![if_simple(
         name("x"),
@@ -301,7 +301,7 @@ fn b042_collapse_recurses_into_nested_blocks() {
 
 #[test]
 fn b042_short_circuit_does_not_misfire_on_call_target() {
-    // if x then obj.field = a end — target isn't a Name, keep alone
+    // if x then obj.field = a end - target isn't a Name, keep alone
     let target = Expr::Field {
         object: Box::new(name("obj")),
         field: "field".into(),

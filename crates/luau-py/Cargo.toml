@@ -1,0 +1,30 @@
+[package]
+name = "luau-py"
+version = "0.4.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["PumbaaDev"]
+repository = "https://github.com/PumbaaDev/luau-decompiler"
+homepage = "https://github.com/PumbaaDev/luau-decompiler"
+publish = false
+description = "PyO3 bindings behind the luau-decompiler Python package"
+
+# Standalone on purpose: the root workspace does not list this crate, and this
+# empty table stops cargo from searching upwards for one.
+[workspace]
+
+[lib]
+name = "luau_decompiler"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28", features = ["abi3-py39"] }
+luau-core = { path = "../luau-core" }
+
+# Mirrors the root release profile, which a standalone workspace does not inherit.
+# `panic` stays at "unwind" so a panic in the core can be turned into an exception.
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1

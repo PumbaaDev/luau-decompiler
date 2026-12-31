@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
 //! Graceful handling of damaged containers (crash class p3e_w2).
 //!
 //! Two pieces of shared state live here:
 //!
-//! * [`Truncated`] — the typed error the readers raise when the input ends (or
+//! * [`Truncated`] - the typed error the readers raise when the input ends (or
 //!   a length read off the input points past its end). Its `Display` text is
 //!   the historic message, so nothing that matched on it changes; callers use
 //!   [`is_truncation`] to tell "the container is cut/corrupt" from every other
@@ -37,6 +36,11 @@ pub fn is_truncation(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.downcast_ref::<Truncated>().is_some())
 }
 
+/// Most notes kept for one decode (a hostile chunk can raise one per closure,
+/// and the listing entry points never clear them), and the most bytes of each.
+const MAX_NOTES: usize = 64;
+const MAX_NOTE_BYTES: usize = 512;
+
 thread_local! {
     static TOLERANT: Cell<bool> = const { Cell::new(false) };
     static NOTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -61,9 +65,19 @@ pub fn with_tolerance<R>(f: impl FnOnce() -> R) -> R {
 
 /// Record that the decode salvaged something (or dropped something).
 pub fn note(message: impl Into<String>) {
-    let message = message.into();
-    log::warn!("partial decode: {}", message);
-    NOTES.with(|n| n.borrow_mut().push(message));
+    let mut message = message.into();
+    message.truncate(message.floor_char_boundary(MAX_NOTE_BYTES));
+    NOTES.with(|n| {
+        let mut notes = n.borrow_mut();
+        if notes.len() > MAX_NOTES {
+            return;
+        }
+        if notes.len() == MAX_NOTES {
+            message = "further notes suppressed".to_string();
+        }
+        log::warn!("partial decode: {}", message);
+        notes.push(message);
+    });
 }
 
 /// Forget the notes of any earlier decode on this thread.
@@ -83,4 +97,22 @@ pub fn marker_block(notes: &[String]) -> String {
         .iter()
         .map(|n| format!("-- [PARTIAL DECODE] {}\n", n.replace('\n', " ")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_are_bounded_in_count_and_length() {
+        clear_notes();
+        for _ in 0..1000 {
+            note("\u{e9}".repeat(4000));
+        }
+        let notes = take_notes();
+        assert_eq!(notes.len(), MAX_NOTES + 1);
+        assert!(notes.iter().all(|n| n.len() <= MAX_NOTE_BYTES));
+        assert_eq!(notes[MAX_NOTES], "further notes suppressed");
+        assert!(take_notes().is_empty());
+    }
 }

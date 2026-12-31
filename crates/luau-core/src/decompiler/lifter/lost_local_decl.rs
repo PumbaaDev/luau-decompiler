@@ -301,6 +301,7 @@ fn collect_expr(e: &Expr, scope: &mut Scope, out: &mut BTreeMap<String, (u32, u3
 /// Visit the direct sub-expressions of a non-Name, non-Function expression.
 fn for_each_child_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).for_each(f),
         Expr::Field { object, .. } => f(object),
         Expr::Index { object, key } => {
             f(object);

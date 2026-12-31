@@ -92,7 +92,7 @@ fn decompile_and_check_live_bytecode() {
     // number is visible while other defect classes are still open.
     if undefined > 0 {
         eprintln!(
-            "NOTE: {} undefined_local remain — the free-var pass did not \
+            "NOTE: {} undefined_local remain - the free-var pass did not \
              cover these; investigate before claiming the fix works.",
             undefined
         );
@@ -139,7 +139,7 @@ fn fix_does_not_shadow_globals() {
                             | "tostring"
                             | "tonumber"
                     ),
-                    "generated declaration shadows the global `{}` — this would \
+                    "generated declaration shadows the global `{}` - this would \
                      break otherwise-working output",
                     n
                 );

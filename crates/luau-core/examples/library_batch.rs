@@ -79,6 +79,8 @@ fn main() {
         } else {
             V10PlusMode::MeasuredOnly
         },
+        limits: luau_core::limits::DecodeLimits::default(),
+        ..Default::default()
     };
     let (mut ok, mut failed) = (0usize, 0usize);
     for input in args.map(PathBuf::from) {

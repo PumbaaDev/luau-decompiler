@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C6 — require(path) → result register name propagation.
+//! Phase C6 - require(path) → result register name propagation.
 //!
 //! The dominant residual `v\d+` source in the post-C5 corpus was undeclared
 //! upvalue references in module scope. Roblox module preludes compile to:
@@ -97,11 +97,11 @@ fn decompile_single(proto: Proto, strings: Vec<String>) -> String {
 // ─── Test 1: require(import.path.Module) → local Module = require(...) ──────
 #[test]
 fn c6_require_getimport_tail_names_result() {
-    // K[0] = Import(require)                    — resolves to global "require"
-    // K[1] = String("require")                  — id0 for import K[0]
-    // K[2] = Import(GameModules.MyModule)       — two-level import
-    // K[3] = String("GameModules")              — id0
-    // K[4] = String("MyModule")                 — id1 (the tail)
+    // K[0] = Import(require)                    - resolves to global "require"
+    // K[1] = String("require")                  - id0 for import K[0]
+    // K[2] = Import(GameModules.MyModule)       - two-level import
+    // K[3] = String("GameModules")              - id0
+    // K[4] = String("MyModule")                 - id1 (the tail)
     //
     // Bytecode:
     //   0: GETIMPORT R0, K[0]  AUX=import([1])
@@ -149,7 +149,7 @@ fn c6_require_getimport_tail_names_result() {
 #[test]
 fn c6_non_require_call_unaffected() {
     // Same shape but func is `print`, not `require`. The result register
-    // should fall back to the default naming (fn/call/v) — we just assert
+    // should fall back to the default naming (fn/call/v) - we just assert
     // that the final tail segment "Something" does NOT appear as the LHS.
     // K[0] = Import(print)
     // K[1] = "print"
@@ -177,7 +177,7 @@ fn c6_non_require_call_unaffected() {
     let (proto, strings) = make_proto(code, constants, strings);
     let out = decompile_single(proto, strings);
     // "Something" appears on the RHS (inside the print call) but MUST NOT
-    // appear as a local name on the left — check there's no "local Something".
+    // appear as a local name on the left - check there's no "local Something".
     assert!(
         !out.contains("local Something"),
         "non-require CALL must not adopt require-name heuristic:\n{}",
@@ -188,8 +188,8 @@ fn c6_non_require_call_unaffected() {
 // ─── Test 3: require with LOADK-string arg (dynamic path) falls back ────────
 #[test]
 fn c6_require_with_string_literal_arg_unnamed() {
-    // require("some.module.path")  — string arg, not a Field/MethodCall path.
-    // Our helper only fires on Field / MethodCall / Name — this test locks
+    // require("some.module.path")  - string arg, not a Field/MethodCall path.
+    // Our helper only fires on Field / MethodCall / Name - this test locks
     // the String-arg fallback so we don't accidentally name the local after
     // an arbitrary string content.
     let require_import = pack_import(&[1]);

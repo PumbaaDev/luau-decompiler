@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Three REAL game scripts from the v12 oracle (reference oracle reconstruction of
+//! Three REAL game scripts from the v12 oracle (reference decompiler's reconstruction of
 //! each is the ground truth quoted in the comments). Each one exercises a
 //! distinct way an out-of-range conditional jump used to be lost or mangled:
 //!
@@ -26,13 +26,12 @@ fn norm(s: &str) -> String {
 
 fn decompiled(bytes: &[u8]) -> String {
     let owned = bytes.to_vec();
-    let raw = std::thread::Builder::new()
+    std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(move || crate::decompile(&owned).expect("fixture decompiles"))
-        .expect("spawn test thread")
+        .spawn(move || norm(&crate::decompile(&owned).expect("fixture decompiles")))
+        .expect("spawn 16 MiB test thread")
         .join()
-        .expect("test thread panicked");
-    norm(&raw)
+        .expect("decompile thread panicked")
 }
 
 fn assert_has(out: &str, want: &str) {
@@ -45,8 +44,8 @@ fn assert_has(out: &str, want: &str) {
 
 #[test]
 fn str_commas_keeps_the_and_or_guard_return() {
-    // Reference oracle: return #p1 % 3 == 0 and <X> or <Y>
-    // Since 16 Dec 2026 the output IS the reference form (the S2 if-guard
+    // reference decompiler: return #p1 % 3 == 0 and <X> or <Y>
+    // Since 16 Dec 2026 the output IS the reference decompiler form (the S2 if-guard
     // `if c then local sub = X if sub then return sub end end return Y` it
     // replaced was equivalent but not the source), so pin the exact line: both
     // the X and the Y path survive and the terminal RETURN stays conditional.
@@ -61,7 +60,7 @@ end",
 
 #[test]
 fn while_body_return_guard_is_a_return_not_a_continue() {
-    // Reference oracle: while u2 do task.wait(1); if not u2 then return end; ... end
+    // reference decompiler: while u2 do task.wait(1); if not u2 then return end; ... end
     let out = decompiled(LOOPGUARD);
     assert_has(
         &out,

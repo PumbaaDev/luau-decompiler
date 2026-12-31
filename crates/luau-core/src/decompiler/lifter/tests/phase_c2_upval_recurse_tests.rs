@@ -73,7 +73,7 @@ fn c2_grandchild_propagation_requires_fixpoint_iterations() {
     links.insert(2, vec![(0usize, 1usize, 0u8)]);
 
     // First single pass: only P1 gets resolved (P2's parent P1 was still
-    // "upval_0" when the pass began, because HashMap order is unspecified —
+    // "upval_0" when the pass began, because HashMap order is unspecified -
     // but even in the best-case ordering, the propagate_once contract is
     // one-level-per-call because it reads parents from the snapshot).
     let changed1 = propagate_upval_names_once(&protos, &mut inferred, &links);
@@ -106,7 +106,7 @@ fn c2_grandchild_propagation_requires_fixpoint_iterations() {
 fn c2_cycle_safe_terminates_at_iteration_cap() {
     let protos = vec![make_proto(1), make_proto(1)];
 
-    // All slots are placeholders — nothing is ever resolvable.
+    // All slots are placeholders - nothing is ever resolvable.
     let mut inferred: HashMap<usize, Vec<String>> = HashMap::new();
     inferred.insert(0, vec!["upval_0".to_string()]);
     inferred.insert(1, vec!["upval_0".to_string()]);

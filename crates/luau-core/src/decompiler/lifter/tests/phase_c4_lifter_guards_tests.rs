@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C4 — lifter corruption guards.
+//! Phase C4 - lifter corruption guards.
 //!
 //! When opmap detection is wrong the lifter can produce AST shapes that
-//! are syntactically valid Luau but semantically nonsensical — e.g.
+//! are syntactically valid Luau but semantically nonsensical - e.g.
 //! `for k, v in math.huge do`, `#true`, `x = x + x` where `x` is a
 //! function literal. Full moon parses these as-is, but downstream
 //! analysis (and human review) flags them as garbage.
 //!
 //! Phase C4 adds guards at three emission sites:
-//!   1. GenericFor construction — rejects non-iterable iterator primaries
+//!   1. GenericFor construction - rejects non-iterable iterator primaries
 //!      (`Number`, `Bool`, `Nil`, and known `math.*` non-callable fields).
-//!   2. Unary op handlers (Not / Minus / Length / RbxExt96) — rejects
+//!   2. Unary op handlers (Not / Minus / Length / RbxExt96) - rejects
 //!      operands that are provably wrong (`#<bool>`, `-<function>`, etc).
-//!   3. Self-arithmetic A==B==C handlers — rejects when the register
+//!   3. Self-arithmetic A==B==C handlers - rejects when the register
 //!      holds a `Function` or `Nil` value.
 //!
 //! Each guard emits `Stat::Comment(...)` in place of the garbage so that
@@ -89,11 +89,11 @@ fn c4_generic_for_number_iterator_emits_comment() {
     // A healthy opmap would never produce this shape; Phase C4 guards it.
     //
     // Layout:
-    //   pc 0: LOADN r0 = 5        — literal number in iterator slot
-    //   pc 1: LOADN r1 = 0        — state slot
-    //   pc 2: LOADN r2 = 0        — control slot
-    //   pc 3: FORGPREP D=0        — target loop_pc = 3+0+1 = 4
-    //   pc 4: FORGLOOP D=-1       — loop_pc=4, D=-1 → body back at pc 3+1=4
+    //   pc 0: LOADN r0 = 5        - literal number in iterator slot
+    //   pc 1: LOADN r1 = 0        - state slot
+    //   pc 2: LOADN r2 = 0        - control slot
+    //   pc 3: FORGPREP D=0        - target loop_pc = 3+0+1 = 4
+    //   pc 4: FORGLOOP D=-1       - loop_pc=4, D=-1 → body back at pc 3+1=4
     //                               (minimal shape; the Phase C4 guard
     //                               intercepts at GenericFor emission)
     //   pc 5: AUX (var count = 2)

@@ -12,7 +12,7 @@
 //!
 //! Confirmed against raw bytecode with a scratch `examples/inspect_proto.rs`
 //! dump (not checked in): RIVALS
-//! `PlayerScripts_Controllers_MusicController.luac` proto 32
+//! `Players__Player1_PlayerScripts_Controllers_MusicController.luac` proto 32
 //! K[28] and proto 0 K[5] are both `Constant::String("")`, and
 //! DungeonQuestReborn `JoinRequestClient.luac` proto 25 K[18] likewise sits
 //! directly beside the sibling key K[19]="playersNotReady" that resolved
@@ -42,7 +42,7 @@ fn proto_with_constants(constants: Vec<Constant>) -> Proto {
 
 #[test]
 fn resolves_an_empty_string_constant_as_a_key() {
-    // K[5] = "" — exactly the RIVALS MusicController `_new` closure's shape.
+    // K[5] = "" - exactly the RIVALS MusicController `_new` closure's shape.
     let proto = proto_with_constants(vec![
         Constant::Nil,
         Constant::String("_volume".to_string()),

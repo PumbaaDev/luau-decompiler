@@ -9,22 +9,22 @@
 //!
 //!   * 16_StickerPlacer proto 15 "GetPlaceableCanvases": pc4 `JUMPIFNOT R0`,
 //!     pc5 `MOVE R2 = R0` (fallthrough arm), pc7-10 `R2 = tbl.GetLocal
-//!     PlayerCanvasSet()` (jump arm), pc11 `JUMPIFNOT R2` — the merge READS
+//!     PlayerCanvasSet()` (jump arm), pc11 `JUMPIFNOT R2` - the merge READS
 //!     R2. Pre-branch R2 is Unknown (never written), so
 //!     `premateralize_branch_escapes_spans`' parked-pure gate never fired,
 //!     the fallthrough MOVE parked and was annihilated by `merge_regs`, the
 //!     jump arm's CALL shadow-demoted into a fresh arm-local, and the merge
-//!     read minted an unbound `v2` that `free_var_decls` hoisted —
+//!     read minted an unbound `v2` that `free_var_decls` hoisted -
 //!     `declared_never_assigned`.
 //!
 //!   * 162_Badges proto 10 "CheckIfSetIsReadyToCollect": same shape with
-//!     inverted polarity — pc24 `JUMPIF R12`, pc25 `LOADNIL R11` (fallthrough
+//!     inverted polarity - pc24 `JUMPIF R12`, pc25 `LOADNIL R11` (fallthrough
 //!     arm), pc49 `MOVE R11 = R14` (jump arm, the GetStat call result), pc50
 //!     `MOVE R6 = R11` at the merge. Output read `v11`, permanently nil.
 //!
 //! The fix seeds a bare `local <name>` before the branch for exactly this
-//! shape — both arms provably write the register, the merge provably reads it
-//! first — and pins the register across both arm spans so every arm write is
+//! shape - both arms provably write the register, the merge provably reads it
+//! first - and pins the register across both arm spans so every arm write is
 //! emitted against that one identity. Soundness: because BOTH arms write, the
 //! merge read can never observe the (unknown) pre-branch value, so the bare
 //! declaration is bit-exact against the bytecode regardless of what the
@@ -101,7 +101,7 @@ fn assert_identity_survives_join(out: &str) {
     let findings = wrong_findings(out);
     assert!(
         findings.is_empty(),
-        "the both-arm write must reach the merge read — no defect may remain:\n{:?}\n{out}",
+        "the both-arm write must reach the merge read - no defect may remain:\n{:?}\n{out}",
         findings
     );
     assert!(
@@ -161,7 +161,7 @@ fn both_arm_write_survives_merge_read() {
 
 /// Badges polarity: JUMPIF entry, fallthrough arm `LOADNIL R2`, jump arm
 /// `R2 = fetchCanvas()`, merge `RETURN R2`. The nil arm must survive as an
-/// explicit `= nil` assignment (or an else keeping the name bound) — not be
+/// explicit `= nil` assignment (or an else keeping the name bound) - not be
 /// deleted.
 #[test]
 fn loadnil_arm_survives_merge_read() {
@@ -189,7 +189,7 @@ fn loadnil_arm_survives_merge_read() {
 // ── Guards: the seed must NOT fire where it cannot be proven ─────────────
 
 /// Single-arm write (no else): on the fallthrough path the merge read
-/// observes the PRE-branch register, which is unknown to us — seeding a nil
+/// observes the PRE-branch register, which is unknown to us - seeding a nil
 /// declaration would silently assert a value we cannot prove. The honest
 /// output keeps the defect visible (minted name, flagged by the checker).
 #[test]
@@ -213,7 +213,7 @@ fn single_arm_write_stays_unseeded() {
 }
 
 /// Dead on entry to the merge: the merge redefines the register before any
-/// read, so the arm writes never escape — no seed, no pin, no declaration.
+/// read, so the arm writes never escape - no seed, no pin, no declaration.
 #[test]
 fn merge_redefinition_stays_unseeded() {
     let out = decompiled(&one_param_chunk(vec![

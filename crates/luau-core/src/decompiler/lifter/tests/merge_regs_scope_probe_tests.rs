@@ -7,17 +7,17 @@
 //! `Expr::Name` when the two arms of an if/else hold DIFFERENT simple names.
 //! The Shadow write that produces those names emits its `Stat::Local` INSIDE
 //! the branch block, so a read after the merge would reference a name whose
-//! declaration is branch-local — lexically out of scope at the read site,
+//! declaration is branch-local - lexically out of scope at the read site,
 //! compiling clean but resolving to a global (nil) at runtime.
 //!
 //! The pair-fix B0.57 (`hoist_escaping_locals`) hoists such declarations out
-//! of the branch — but only when `is_safe_hoist_init` accepts the init
+//! of the branch - but only when `is_safe_hoist_init` accepts the init
 //! expression (literals, pre-branch names, tables of safe values). A closure
 //! init (`Expr::Function`) is NOT safe, so a NEWCLOSURE Shadow inside a branch
 //! is the exact shape where the claim can bite.
 //!
 //! These tests construct that shape directly and assert on the structural
-//! property of the emitted source, not on gate numbers — the gates are blind
+//! property of the emitted source, not on gate numbers - the gates are blind
 //! here by construction (see the doc).
 
 use crate::decompiler::{decompile_proto, DecompileContext};
@@ -144,7 +144,7 @@ fn build_diamond_chunk() -> Chunk {
 /// True iff `local <name>` is declared at column 0 (top level of this proto's
 /// emitted body) somewhere in `out`. A declaration that exists only INSIDE a
 /// block (indented), or does not exist at all, both leave a top-level read of
-/// `<name>` lexically unbound — the silent scope defect this probe hunts.
+/// `<name>` lexically unbound - the silent scope defect this probe hunts.
 fn has_top_level_decl(out: &str, name: &str) -> bool {
     let decl_assign = format!("local {} =", name);
     let decl_fn = format!("local function {}(", name);
@@ -179,7 +179,7 @@ fn probe_shadow_diff_names_read_after_merge_structure() {
     match survivor {
         Some(name) => {
             // The read after the merge references `name`. CONFIRMED iff no
-            // top-level declaration of `name` exists — whether the `local`
+            // top-level declaration of `name` exists - whether the `local`
             // sits inside a branch block or was dropped entirely, the
             // top-level read is lexically unbound and resolves to a global
             // (nil) at runtime.
@@ -307,7 +307,7 @@ fn probe_shadow_diff_names_call_after_merge_structure() {
 
 /// The half c77dcd1 got RIGHT, which the pre-branch-match rule must retain:
 /// when only ONE arm rewrites the register, the fall-through side still holds
-/// the PRE-BRANCH binding — a name whose `local` is emitted before the `if`
+/// the PRE-BRANCH binding - a name whose `local` is emitted before the `if`
 /// and therefore lexically live after the merge. Keeping it must survive the
 /// fix (resetting it to Unknown would resurrect the hoisted-`local vN` class
 /// the commit measurably removed).

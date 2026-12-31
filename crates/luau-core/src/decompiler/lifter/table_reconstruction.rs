@@ -10,13 +10,13 @@
 //!     local M = { a = ..., b = ... }
 //! to match the Luau ModuleScript surface syntax.
 //!
-//! * `reconstruct_table_constructors`     — the statement-level pass.
-//! * `constructor_seed_name`              — detects the empty-table seed.
-//! * `field_assign_to_constructor_field`  — converts a single field assign.
-//! * `two_step_field_absorb`              — Phase B0.48 nested-binding absorb.
-//! * `is_pure_two_step_value`             — purity gate for B0.48.
-//! * `is_valid_luau_identifier`           — syntactic identifier check.
-//! * `reconstruct_table_constructors_in_expr` — same pass recursively on
+//! * `reconstruct_table_constructors`     - the statement-level pass.
+//! * `constructor_seed_name`              - detects the empty-table seed.
+//! * `field_assign_to_constructor_field`  - converts a single field assign.
+//! * `two_step_field_absorb`              - Phase B0.48 nested-binding absorb.
+//! * `is_pure_two_step_value`             - purity gate for B0.48.
+//! * `is_valid_luau_identifier`           - syntactic identifier check.
+//! * `reconstruct_table_constructors_in_expr` - same pass recursively on
 //!                                          nested `Function { body }` AST
 //!                                          expressions.
 //!
@@ -34,8 +34,8 @@ use super::expr_uses_name_deep;
 /// expressions from a `local M = {}` statement followed by a CONTIGUOUS run of
 /// `M.a = ...; M.b = ...` field-assignment statements.
 ///
-/// This is the canonical Luau ModuleScript pattern — `local M = {}; M.foo = ...
-/// M.bar = ...; return M` — which the lifter must materialize as separate
+/// This is the canonical Luau ModuleScript pattern - `local M = {}; M.foo = ...
+/// M.bar = ...; return M` - which the lifter must materialize as separate
 /// statements at the bytecode level (NEWTABLE writes one register, then each
 /// SETTABLEKS/SETTABLEN writes a field).  Recovering the constructor form
 /// produces dramatically more readable output and eliminates a large class of
@@ -60,7 +60,7 @@ use super::expr_uses_name_deep;
 ///                       values: [V] }`
 ///     where the Field/Index target's object reads `Name(N)` (no nesting like
 ///     `M.a.b`), and the value `V` must NOT read back from `Name(N)` (circular
-///     reference — keep as post-init field assign).
+///     reference - keep as post-init field assign).
 ///   * Stop at the first non-matching statement; the prefix is folded.
 ///   * If no field assigns follow, leave the empty-table local alone.
 ///
@@ -73,7 +73,7 @@ use super::expr_uses_name_deep;
 pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
     // Recurse into nested blocks FIRST so inner constructors get rebuilt
     // before the outer block sees them (matters for `local M = {}; M.a = {};
-    // M.a.b = 1` style — though the inner one is at a different scope and
+    // M.a.b = 1` style - though the inner one is at a different scope and
     // doesn't actually fold here, this keeps semantics consistent with the
     // other post-AST passes).
     for stmt in stmts.iter_mut() {
@@ -100,7 +100,7 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
                 reconstruct_table_constructors(body);
             }
             // Function literals can also have nested module-style tables
-            // inside their bodies — drill down so closures get the same
+            // inside their bodies - drill down so closures get the same
             // treatment.
             Stat::Local { values, .. } | Stat::Assign { values, .. } => {
                 for v in values.iter_mut() {
@@ -156,7 +156,7 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
         let mut absorbed = Vec::<TableField>::new();
         let mut j = i + 1;
         while j < stmts.len() {
-            // Try direct shape first — it's the common case and cheaper.
+            // Try direct shape first - it's the common case and cheaper.
             if let Some(field) = field_assign_to_constructor_field(&stmts[j], &local_name) {
                 let field = match seq_len {
                     None => field,
@@ -193,7 +193,7 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
         }
 
         if absorbed.is_empty() {
-            // No fields to absorb — leave the empty table alone.
+            // No fields to absorb - leave the empty table alone.
             i += 1;
             continue;
         }
@@ -213,12 +213,12 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
             _ => unreachable!("constructor_seed_name guards both arms"),
         }
 
-        // Drain absorbed statements (i+1 .. j) — using drain to avoid
+        // Drain absorbed statements (i+1 .. j) - using drain to avoid
         // shifting elements one at a time.
         stmts.drain(i + 1..j);
 
         // After folding we move past the seed (which now holds the constructor)
-        // — there could be ANOTHER independent table constructor right after.
+        // - there could be ANOTHER independent table constructor right after.
         i += 1;
     }
 }
@@ -333,7 +333,7 @@ pub(super) fn field_assign_to_constructor_field(
     }
 }
 
-/// Phase B0.48 — two-step field absorb.
+/// Phase B0.48 - two-step field absorb.
 ///
 /// Recognise the Roblox-emitted pattern:
 ///   local F = VALUE            (F = single-register local, VALUE = pure)
@@ -342,7 +342,7 @@ pub(super) fn field_assign_to_constructor_field(
 /// AND F is read exactly once across the `remainder` (the slice of
 /// statements AFTER the field-assign). Because the field-assign itself
 /// reads F exactly once, a total-reads-in-remainder of 0 means F is
-/// consumed *only* by this absorption — safe to fold.
+/// consumed *only* by this absorption - safe to fold.
 ///
 /// Returns `Some((TableField, F_name))` if the pair absorbs cleanly,
 /// otherwise `None` (and the constructor run should break).
@@ -353,7 +353,7 @@ pub(super) fn two_step_field_absorb(
     remaining_reads: &HashMap<String, usize>,
 ) -> Option<(TableField, String)> {
     // First stmt must be either `local F = VALUE` or `F = VALUE` (a bare Name
-    // assignment — produced when the lifter reuses a register that already
+    // assignment - produced when the lifter reuses a register that already
     // had a `local` earlier; Roblox ModuleScript emit pattern). Both shapes
     // carry the same "name F holds VALUE" semantics for the absorb.
     let (f_name, f_value) = match local_stmt {
@@ -369,7 +369,7 @@ pub(super) fn two_step_field_absorb(
         _ => return None,
     };
 
-    // VALUE must be a PURE expression — no Call/MethodCall (side effects)
+    // VALUE must be a PURE expression - no Call/MethodCall (side effects)
     // and no Name/Field/Index/BinOp/UnOp (may observe later mutation or
     // be semantically tied to read-order). We fold only literals and
     // function bodies, which are the Roblox-corpus shapes we want.
@@ -378,7 +378,7 @@ pub(super) fn two_step_field_absorb(
     }
 
     // Guard: F must not reference target_name (weird shadowing/circular
-    // construction) — expression-level check mirrors the direct-assign
+    // construction) - expression-level check mirrors the direct-assign
     // circular-reference guard in `field_assign_to_constructor_field`.
     if expr_uses_name_deep(&f_value, target_name) {
         return None;
@@ -397,7 +397,7 @@ pub(super) fn two_step_field_absorb(
         _ => return None,
     }
 
-    // F name must not collide with target_name (edge case — would shadow).
+    // F name must not collide with target_name (edge case - would shadow).
     if f_name == target_name {
         return None;
     }
@@ -460,7 +460,7 @@ pub(super) fn two_step_field_absorb(
 /// `local F = ...; M.field = F` pair without changing evaluation semantics.
 /// Conservative whitelist: literals and function bodies only. Function
 /// literals are considered "pure" in this context because they merely
-/// allocate a closure — they do not observe or mutate mutable state at
+/// allocate a closure - they do not observe or mutate mutable state at
 /// definition time.
 pub(super) fn is_pure_two_step_value(expr: &Expr) -> bool {
     matches!(
@@ -478,7 +478,7 @@ pub(super) fn is_pure_two_step_value(expr: &Expr) -> bool {
 /// Return true if `s` is a syntactically valid Luau identifier
 /// (i.e., can appear as `t.s` rather than `t["s"]`).
 /// Reserved keywords are intentionally still treated as identifiers
-/// here — the emitter handles the escaping if needed.
+/// here - the emitter handles the escaping if needed.
 pub(super) fn is_valid_luau_identifier(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -811,7 +811,7 @@ pub(super) fn promote_sequential_prefix(fields: &mut Vec<TableField>) {
             _ => break,
         };
         if k_val != expected {
-            // Gap or out-of-order — do not promote this field or any after.
+            // Gap or out-of-order - do not promote this field or any after.
             break;
         }
         // Promote: swap the Indexed(Number, v) for Sequential(v).
@@ -819,7 +819,7 @@ pub(super) fn promote_sequential_prefix(fields: &mut Vec<TableField>) {
         if let TableField::Indexed(_k, v) = taken {
             fields[i] = TableField::Sequential(v);
         } else {
-            // Shouldn't happen — we already pattern-matched above.
+            // Shouldn't happen - we already pattern-matched above.
             unreachable!();
         }
         expected += 1;

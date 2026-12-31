@@ -7,7 +7,7 @@
 //! (the decompiler's output, re-fed through the Luau compiler via the executor's
 //! `lift_closure`) by walking instructions in lock-step.
 //!
-//! Constant-pool ordering differs run-to-run — when the Luau compiler sees a
+//! Constant-pool ordering differs run-to-run - when the Luau compiler sees a
 //! freshly written source file, it may interleave the literals in a different
 //! order than the one baked into the shipping bytecode. To avoid counting
 //! these reorderings as real divergences we normalize K-referenced operands
@@ -66,7 +66,7 @@ pub fn compare_chunks(original: &Chunk, recompiled: &Chunk) -> RoundtripReport {
         };
     }
 
-    // Compare protos in index order — simplest stable pairing. When the
+    // Compare protos in index order - simplest stable pairing. When the
     // compiler emits the same number of protos (typical for a faithful
     // decompile), this lines them up cleanly.
     let n_protos = original.protos.len().min(recompiled.protos.len());

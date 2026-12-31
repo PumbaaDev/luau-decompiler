@@ -5,8 +5,8 @@
 //!
 //! The parser implements the Luau v10-v14 proto container (self-framing v12
 //! protoSize + resync, v11 feedback-vector section, INTEGER/CLASS_SHAPE/VECTORD
-//! constants). Because the lifter models Roblox opcode semantics — which diverge
-//! from upstream Luau at opcode >= 84 — v10+ decoding is OPT-IN behind the
+//! constants). Because the lifter models Roblox opcode semantics - which diverge
+//! from upstream Luau at opcode >= 84 - v10+ decoding is OPT-IN behind the
 //! `LUAU_ALLOW_V10PLUS` env var; by default v10+ is rejected with a clear error
 //! rather than emitting plausible-but-wrong code.
 //!
@@ -32,7 +32,7 @@ fn v12_default_rejects_optin_parses_to_eof() {
     assert_eq!(loopf[0], 0x0c, "fixture must be bytecode version 12");
 
     // 1) DEFAULT (no opt-in): v12 must be rejected, and the message must name the
-    //    version and the opt-in switch — never a silent garbage decode.
+    //    version and the opt-in switch - never a silent garbage decode.
     std::env::remove_var("LUAU_ALLOW_V10PLUS");
     let err = luau_core::parser::parse(&callheavy)
         .expect_err("v12 must be rejected by default, not decoded to garbage");

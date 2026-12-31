@@ -14,9 +14,11 @@ use luau_core::{decompile_with_options, DecompileOptions, V10PlusMode};
 use std::path::PathBuf;
 
 fn bytecode() -> Option<Vec<u8>> {
-    let Some(p) = std::env::var_os("LUAU_FLATFOR_NESTED_BC").map(PathBuf::from) else {
-        return None;
-    };
+    let p = std::env::var_os("LUAU_FLATFOR_NESTED_BC").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(
+            "LOCAL_CORPUS_UNSET",
+        )
+    });
     std::fs::read(p).ok()
 }
 

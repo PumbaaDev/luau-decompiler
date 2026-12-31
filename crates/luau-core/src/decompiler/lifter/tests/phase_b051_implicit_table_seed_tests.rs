@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.51 — when a main-proto register is used as a SET*/GET*
+//! Phase B0.51 - when a main-proto register is used as a SET*/GET*
 //! table target without ever being written (typical of module-style
 //! `local M = {}; M.foo = ...; return M` patterns where NEWTABLE is
 //! unmapped in this shuffle variant), the lifter must implicitly
@@ -13,15 +13,15 @@
 //! resulting prefix into a constructor.
 //!
 //! Exhaustive coverage:
-//!   1. `is_undeclared_non_param` classifier — FirstDecl case.
-//!   2. `is_undeclared_non_param` classifier — param case (returns false).
-//!   3. `is_undeclared_non_param` classifier — after declare (returns false).
+//!   1. `is_undeclared_non_param` classifier - FirstDecl case.
+//!   2. `is_undeclared_non_param` classifier - param case (returns false).
+//!   3. `is_undeclared_non_param` classifier - after declare (returns false).
 //!   4. End-to-end: SETTABLEKS on unwritten R0 emits `local v0 = {}`.
 //!   5. End-to-end: B0.47 collapses the seeded table + N field assigns
 //!      into a single constructor with all fields as Named entries.
 //!   6. End-to-end: upval-naming for the main proto that would have
 //!      inferred "game" for upval 0 does NOT overwrite the R0 seed.
-//!      (R0 is a register, not an upvalue — the B0.51 seed must win.)
+//!      (R0 is a register, not an upvalue - the B0.51 seed must win.)
 //!   7. End-to-end: B0.48 two-step absorb works through the seeded
 //!      module table (local F = function...end; v0.K = F pattern).
 //!   8. Regression guard: a proper NEWTABLE followed by SETTABLEKS
@@ -150,7 +150,7 @@ fn b051_main_proto_settableks_on_unwritten_r0_emits_local_seed() {
     // first SETTABLEKS.  B0.51 must implicitly seed `local v0 = {}`.
     //
     //   pc=0: NEWCLOSURE R1, proto(1)
-    //   pc=1: SETTABLEKS R0, R1, AUX=K0 ("arithmetic")  — R0 is Unknown!
+    //   pc=1: SETTABLEKS R0, R1, AUX=K0 ("arithmetic")  - R0 is Unknown!
     //   pc=2: AUX = 0
     //   pc=3: RETURN R0..R0
     //
@@ -171,7 +171,7 @@ fn b051_main_proto_settableks_on_unwritten_r0_emits_local_seed() {
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
-    // Must emit the module table — either as a seeded local (`local v0 = { ... }`)
+    // Must emit the module table - either as a seeded local (`local v0 = { ... }`)
     // or inlined directly into return (`return { ... }`). Both are valid;
     // the inline form is preferred when the table is used exactly once.
     let has_seed = out.contains("local v0 = {") || out.contains("return {");
@@ -190,7 +190,7 @@ fn b051_main_proto_settableks_on_unwritten_r0_emits_local_seed() {
     // MUST NOT emit a bare global write for v0.
     assert!(
         !out.contains("\nv0.arithmetic = "),
-        "MUST NOT emit `v0.arithmetic = ...` at column 0 — this means no \
+        "MUST NOT emit `v0.arithmetic = ...` at column 0 - this means no \
          `local v0 = {{}}` was emitted; got:\n{}",
         out
     );
@@ -260,7 +260,7 @@ fn b051_b047_collapses_seeded_table_multiple_fields() {
 fn b051_upval_naming_does_not_overwrite_r0_seed() {
     // Regression guard for hypothesis H1 (upval-name inheritance).
     // Even if the main proto has upvals that B0.43B would rename to
-    // "game", the R0 register itself must NOT inherit that name — R0
+    // "game", the R0 register itself must NOT inherit that name - R0
     // is a LOCAL register slot, not an upval slot.
     //
     // We provide 1 upval whose usage would make it "game", then
@@ -291,7 +291,7 @@ fn b051_upval_naming_does_not_overwrite_r0_seed() {
         "RETURN R0 must resolve to the seeded local, not `game`; got:\n{}",
         out
     );
-    // Correct seed must appear — either as intermediate local or inlined return.
+    // Correct seed must appear - either as intermediate local or inlined return.
     let has_seed = out.contains("local v0 = {") || out.contains("return {");
     assert!(
         has_seed,
@@ -368,7 +368,7 @@ fn b051_proper_newtable_does_not_duplicate_seed() {
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
-    // The table must appear exactly once — either as a local seed
+    // The table must appear exactly once - either as a local seed
     // (`local v0 = {` / `local tbl = {`) or inlined into return (`return {`).
     // B0.104 allows table inlining for single-use tables.
     let seed_count = out.matches("local v0 = {").count()
@@ -385,7 +385,7 @@ fn b051_proper_newtable_does_not_duplicate_seed() {
 fn b051_param_register_never_seeds() {
     // Regression guard: a proto whose first SETTABLEKS targets a
     // PARAMETER register (e.g. R0 when num_params >= 1) must NOT
-    // trigger the B0.51 seed — params are pre-declared and reading
+    // trigger the B0.51 seed - params are pre-declared and reading
     // them is legitimate.
     let code = vec![
         insn_ad(OP_NEWCLOSURE, 1, 1),
@@ -403,7 +403,7 @@ fn b051_param_register_never_seeds() {
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
-    // MUST NOT emit a seed for a param register — `arg1.handler = ...`
+    // MUST NOT emit a seed for a param register - `arg1.handler = ...`
     // is a legitimate "parameter has field assigned" pattern, not a
     // module table.
     assert!(
@@ -460,7 +460,7 @@ fn b051_helper_seeds_on_stale_primitive_in_reg() {
     // We drive this directly via the public entry-point: build a tiny
     // proto where R0 holds Bool(false) from a LOADB, then SETTABLEKS
     // targets R0.  The LOADB must use C!=0 (boolean chain) so the
-    // lifter emits `local v0 = false` first — which then shows the
+    // lifter emits `local v0 = false` first - which then shows the
     // reassignment OR gets shadowed.
     //
     // For a direct unit check we inspect the helper itself via the
@@ -484,7 +484,7 @@ fn b051_helper_seeds_on_stale_primitive_in_reg() {
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
-    // Table must appear — either as `local v0 = {}` (or collapsed into
+    // Table must appear - either as `local v0 = {}` (or collapsed into
     // a constructor with a field) or inlined into return. Absence would
     // mean the stale primitive blocked the seed and a bare `v0.foo = ...`
     // orphaned assign leaked.

@@ -6,8 +6,8 @@
 //! `if x and x:IsA(T) then keep else make end` compiles to two `JUMPIFNOT`s
 //! that BOTH skip to the else: the first tests `x`, the second tests the
 //! `x:IsA(T)` call result. Lifted one jump at a time the outer jump owns the
-//! `if x` and the inner jump — whose target is the else, one past the arm's end
-//! — was dropped, parking the call as a dead `local t = x:IsA(T)` and running
+//! `if x` and the inner jump - whose target is the else, one past the arm's end
+//! - was dropped, parking the call as a dead `local t = x:IsA(T)` and running
 //! the arm body unconditionally. The type check was silently lost (measured on
 //! `rc_0051` SfxMixer, and the corpus-wide `dropped_arm_value` shape).
 //!
@@ -62,7 +62,7 @@ fn chunk_of(code: Vec<u32>, constants: Vec<Constant>, num_params: u8) -> Chunk {
 }
 
 /// The guard-if must sit inside a larger span that is lifted inline (a loop
-/// body, or, as here, an outer arm) — that is the only place the fold runs and
+/// body, or, as here, an outer arm) - that is the only place the fold runs and
 /// the only place the drop happens; a bare top-level if/else is structured as
 /// its own region and handled elsewhere. So the shape is:
 ///

@@ -22,6 +22,7 @@ fn oracle_dir() -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
         manifest.join("../../goal/v12oracle/bc"),
+        PathBuf::from("LOCAL_CORPUS_UNSET"),
     ];
     candidates.into_iter().find(|p| p.is_dir())
 }

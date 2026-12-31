@@ -1,0 +1,29 @@
+[package]
+name = "fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz targets for the Luau decompiler core"
+
+# Standalone on purpose: the root workspace excludes this crate so
+# `cargo test --workspace` stays green on the default members only.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+luau-core = { path = "../crates/luau-core" }
+
+[[bin]]
+name = "fuzz_raw_bytes"
+path = "fuzz_targets/fuzz_raw_bytes.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_structured_bytecode"
+path = "fuzz_targets/fuzz_structured_bytecode.rs"
+test = false
+doc = false

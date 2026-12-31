@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! `opmap-db` — inspect and populate the measured-permutation database.
+//! `opmap-db` - inspect and populate the measured-permutation database.
 //!
 //! Everything here except `import` is read-only. That is the point: a decompile
 //! can consult this database but can never write to it, so no amount of bad

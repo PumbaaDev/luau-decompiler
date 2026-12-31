@@ -177,7 +177,7 @@ fn lower_function_declaration(prog: &mut Program, fd: &fm::FunctionDeclaration) 
         };
     }
     let final_target = if let Some(m) = method {
-        // foo:bar(...) — declared with implicit `self` parameter.
+        // foo:bar(...) - declared with implicit `self` parameter.
         let method_name = token_ident(m);
         if let Some(p) = prog.protos.get_mut(proto_idx) {
             p.param_names.insert(0, "self".into());

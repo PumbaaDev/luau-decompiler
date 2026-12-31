@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
 //! PUC-Rio Lua 5.1 bytecode (`\x1bLuaQ`) reader and transcoder.
 //!
@@ -35,11 +34,17 @@
 //!   GETTABLEN, SETTABLEKS, SETTABLEN, ADDK.., JUMPXEQK*) and otherwise are
 //!   loaded into scratch registers just above the proto's frame.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
 use anyhow::{bail, Context, Result};
 
 use super::opcodes::LuauOpcode;
 use super::opmap::OpcodeMap;
+use super::partial::Truncated;
+use super::reserved;
 use super::types::*;
+use crate::limits::{self, DecodeLimits, LimitError};
 
 /// The four signature bytes every PUC-Rio Lua chunk starts with.
 pub const LUA_SIGNATURE: &[u8; 4] = b"\x1bLua";
@@ -298,10 +303,36 @@ struct Header {
 /// 200; a hostile file could otherwise recurse until the stack overflows.
 const MAX_DEPTH: usize = 200;
 
+/// Transcoded instructions one chunk may emit: this many, plus
+/// [`EMIT_PER_SOURCE_INSTRUCTION`] for every 5.1 instruction read. LOADNIL
+/// alone expands one word into 256, so without a bound relative to the input a
+/// small file turns into gigabytes. Real code expands about one to two times.
+const EMIT_FLOOR: usize = 1 << 20;
+const EMIT_PER_SOURCE_INSTRUCTION: usize = 16;
+
+/// Instructions the structural scans (loop pairing, SELF deferral) may visit in
+/// one function, per instruction and as a floor. Both scans are quadratic on
+/// hostile code. Once the fuel is spent the remaining loops and SELFs are
+/// transcoded instruction by instruction, which is exact, only less structured.
+const SCAN_FUEL_PER_INSTRUCTION: usize = 16;
+const SCAN_FUEL_FLOOR: usize = 1 << 20;
+
+/// Debug locals are assigned registers by a linear sweep when their start pcs
+/// are in order (as `luac` writes them). Out-of-order tables need a quadratic
+/// scan, which is only run up to this many entries.
+const MAX_UNORDERED_LOCALS: usize = 4096;
+
+/// Upvalue slots 0..=255 as a bit set.
+type UpvalSet = [u64; 4];
+
 struct Reader<'a> {
     data: &'a [u8],
     off: usize,
     h: Header,
+    limits: DecodeLimits,
+    /// Functions and instructions read so far, over the whole chunk.
+    functions: usize,
+    instructions: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -355,15 +386,22 @@ impl<'a> Reader<'a> {
         let v = v as u64;
         let room = (self.data.len() - self.off) as u64 / min_bytes.max(1) as u64;
         if v > room {
-            bail!(
+            // A count pointing past the end is a cut or corrupt container.
+            return Err(anyhow::Error::new(Truncated(format!(
                 "{} count {} exceeds the {} bytes left at offset {}",
                 what,
                 v,
                 self.data.len() - self.off,
                 self.off
-            );
+            ))));
         }
         Ok(v as usize)
+    }
+
+    /// The fewest bytes one function can occupy: the source name, two line
+    /// numbers, four one-byte fields and six element counts.
+    fn min_function_bytes(&self) -> usize {
+        self.h.size_t_size + 8 * self.h.int_size + 4
     }
 
     fn string(&mut self, what: &str) -> Result<Option<String>> {
@@ -438,6 +476,9 @@ impl<'a> Reader<'a> {
         }
         Ok(Reader {
             data,
+            limits: limits::current_limits(),
+            functions: 0,
+            instructions: 0,
             off: 12,
             h: Header {
                 little_endian,
@@ -450,9 +491,17 @@ impl<'a> Reader<'a> {
     }
 
     fn function(&mut self, depth: usize) -> Result<Proto51> {
-        if depth > MAX_DEPTH {
-            bail!("Lua 5.1 functions nested deeper than {}", MAX_DEPTH);
+        let depth_cap = MAX_DEPTH.min(self.limits.max_nesting_depth);
+        if depth > depth_cap {
+            return Err(anyhow::Error::new(LimitError::NestingDepthExceeded {
+                depth,
+                max_nesting_depth: depth_cap,
+            })
+            .context(format!("Lua 5.1 functions nested deeper than {depth_cap}")));
         }
+        self.functions += 1;
+        limits::check_chunk_limits(self.data.len(), self.functions)?;
+        limits::budget_tick()?;
         let source = self.string("source name")?;
         let line_defined = self.int("linedefined")?;
         let last_line_defined = self.int("lastlinedefined")?;
@@ -462,14 +511,26 @@ impl<'a> Reader<'a> {
         let max_stack = self.u8("maxstacksize")?;
 
         let ncode = self.count("instruction", 4)?;
-        let mut code = Vec::with_capacity(ncode);
+        limits::check_proto_limits(ncode, 0)?;
+        self.instructions = self.instructions.saturating_add(ncode);
+        if self.instructions > self.limits.max_total_instructions {
+            return Err(anyhow::Error::new(LimitError::TooManyInstructions {
+                count: self.instructions,
+                max: self.limits.max_total_instructions,
+            })
+            .context("cumulative instruction count exceeds max_total_instructions"));
+        }
+        let mut code = reserved(ncode, "instructions")?;
         for _ in 0..ncode {
+            limits::budget_tick()?;
             code.push(self.uint(4, "instruction")? as u32);
         }
 
         let nk = self.count("constant", 1)?;
-        let mut constants = Vec::with_capacity(nk);
+        limits::check_proto_limits(0, nk)?;
+        let mut constants = reserved(nk, "constants")?;
         for i in 0..nk {
+            limits::budget_tick()?;
             let t = self.u8("constant type")?;
             let k = match t {
                 0 => Constant::Nil,
@@ -481,8 +542,8 @@ impl<'a> Reader<'a> {
             constants.push(k);
         }
 
-        let np = self.count("child function", 1)?;
-        let mut protos = Vec::with_capacity(np);
+        let np = self.count("child function", self.min_function_bytes())?;
+        let mut protos = reserved(np, "child functions")?;
         for i in 0..np {
             protos.push(
                 self.function(depth + 1)
@@ -491,20 +552,20 @@ impl<'a> Reader<'a> {
         }
 
         let nline = self.count("line info", self.h.int_size)?;
-        let mut line_info = Vec::with_capacity(nline);
+        let mut line_info = reserved(nline, "line info entries")?;
         for _ in 0..nline {
             line_info.push(self.int("line info")?);
         }
-        let nloc = self.count("local variable", 1)?;
-        let mut locvars = Vec::with_capacity(nloc);
+        let nloc = self.count("local variable", self.h.size_t_size + 2 * self.h.int_size)?;
+        let mut locvars = reserved(nloc, "local variables")?;
         for _ in 0..nloc {
             let name = self.string("local name")?.unwrap_or_default();
             let s = self.int("local startpc")?;
             let e = self.int("local endpc")?;
             locvars.push((name, s, e));
         }
-        let nupn = self.count("upvalue name", 1)?;
-        let mut upvalue_names = Vec::with_capacity(nupn);
+        let nupn = self.count("upvalue name", self.h.size_t_size)?;
+        let mut upvalue_names = reserved(nupn, "upvalue names")?;
         for _ in 0..nupn {
             upvalue_names.push(self.string("upvalue name")?.unwrap_or_default());
         }
@@ -529,6 +590,12 @@ impl<'a> Reader<'a> {
 
 /// Read a Lua 5.1 chunk into its raw (untranslated) main function.
 pub fn read(data: &[u8]) -> Result<Proto51> {
+    Ok(read_counted(data)?.0)
+}
+
+/// [`read`], also returning the number of instructions in the whole chunk.
+fn read_counted(data: &[u8]) -> Result<(Proto51, usize)> {
+    limits::check_input_limits(data)?;
     let mut r = Reader::header(data)?;
     let main = r.function(0).context("reading Lua 5.1 main function")?;
     if r.off != data.len() {
@@ -537,15 +604,55 @@ pub fn read(data: &[u8]) -> Result<Proto51> {
             data.len() - r.off
         );
     }
-    Ok(main)
+    Ok((main, r.instructions))
+}
+
+/// State shared by every function of one transcode.
+struct Shared {
+    /// Instructions emitted by the functions finished so far.
+    emitted: usize,
+    max_emitted: usize,
+    max_per_proto: usize,
+    /// Per function: the upvalues it assigns, directly or through closures.
+    upval_writes: HashMap<*const Proto51, UpvalSet>,
+}
+
+impl Shared {
+    fn new(source_instructions: usize) -> Self {
+        let limits = limits::current_limits();
+        let by_input = source_instructions
+            .saturating_mul(EMIT_PER_SOURCE_INSTRUCTION)
+            .saturating_add(EMIT_FLOOR);
+        Shared {
+            emitted: 0,
+            max_emitted: limits.max_total_instructions.min(by_input),
+            max_per_proto: limits.max_instructions_per_proto,
+            upval_writes: HashMap::new(),
+        }
+    }
+
+    /// Hold the function being emitted (`len` words so far) to both caps.
+    fn check_emitted(&self, len: usize) -> Result<()> {
+        let total = self.emitted.saturating_add(len);
+        let (count, max) = if len > self.max_per_proto {
+            (len, self.max_per_proto)
+        } else if total > self.max_emitted {
+            (total, self.max_emitted)
+        } else {
+            return Ok(());
+        };
+        Err(anyhow::Error::new(LimitError::TooManyInstructions { count, max })
+            .context("transcoded Lua 5.1 code exceeds the instruction cap"))
+    }
 }
 
 /// Parse a Lua 5.1 chunk and transcode it into the Luau [`Chunk`] model, in
 /// canonical Luau opcode numbering (see the module docs).
 pub fn parse(data: &[u8]) -> Result<Chunk> {
-    let main = read(data)?;
+    let (main, source_instructions) = read_counted(data)?;
+    let mut shared = Shared::new(source_instructions);
     let mut protos = Vec::new();
-    let main_idx = flatten(&main, &mut protos, 0)?;
+    let main_idx = flatten(&main, &mut protos, 0, &mut shared)?;
     Ok(Chunk {
         version: TRANSCODED_VERSION,
         types_version: 0,
@@ -557,23 +664,25 @@ pub fn parse(data: &[u8]) -> Result<Chunk> {
 
 /// Children first (post-order), like the Luau compiler, so every child index
 /// is smaller than its parent's.
-fn flatten(p: &Proto51, out: &mut Vec<Proto>, depth: usize) -> Result<u32> {
+fn flatten(p: &Proto51, out: &mut Vec<Proto>, depth: usize, shared: &mut Shared) -> Result<u32> {
     if depth > MAX_DEPTH {
         bail!("Lua 5.1 functions nested deeper than {}", MAX_DEPTH);
     }
     let mut children = Vec::with_capacity(p.protos.len());
     for (i, c) in p.protos.iter().enumerate() {
         children.push(
-            flatten(c, out, depth + 1).with_context(|| format!("child function {}", i))?,
+            flatten(c, out, depth + 1, shared)
+                .with_context(|| format!("child function {}", i))?,
         );
     }
-    let t = transcode(p, &children).with_context(|| {
+    let t = transcode(p, &children, shared).with_context(|| {
         format!(
             "transcoding Lua 5.1 function at line {} (flattened index {})",
             p.line_defined,
             out.len()
         )
     })?;
+    shared.emitted = shared.emitted.saturating_add(t.code.len());
     out.push(t);
     Ok((out.len() - 1) as u32)
 }
@@ -627,26 +736,51 @@ fn writes_reg(w: u32, r: u32) -> bool {
     writes(w).is_some_and(|(lo, hi)| lo <= r && r <= hi)
 }
 
-/// Does `p` (or anything it closes over transitively) assign upvalue `u`?
-fn proto_writes_upval(p: &Proto51, u: u32, depth: usize) -> bool {
+fn set_slot(set: &mut UpvalSet, slot: u32) {
+    if slot < 256 {
+        set[(slot / 64) as usize] |= 1 << (slot % 64);
+    }
+}
+
+fn has_slot(set: &UpvalSet, slot: u32) -> bool {
+    slot < 256 && set[(slot / 64) as usize] & (1 << (slot % 64)) != 0
+}
+
+/// Which upvalues `p` assigns, itself or through a closure it creates.
+///
+/// Memoized per function, so one entry answers every (function, upvalue index)
+/// query. Without it, functions that each close over the same child more than
+/// once cost 2^depth walks.
+fn upval_writes(
+    p: &Proto51,
+    depth: usize,
+    memo: &mut HashMap<*const Proto51, UpvalSet>,
+) -> Result<UpvalSet> {
+    let key = std::ptr::from_ref(p);
+    if let Some(&set) = memo.get(&key) {
+        return Ok(set);
+    }
     if depth > MAX_DEPTH {
-        return true;
+        return Ok([u64::MAX; 4]); // unknown: assume written (captures by REF)
     }
     let code = &p.code;
+    let mut set: UpvalSet = [0; 4];
     for (i, &w) in code.iter().enumerate() {
+        limits::budget_tick()?;
         match Op51::from_u8(op_of(w)) {
-            Some(Op51::SetUpval) if b_of(w) == u => return true,
+            Some(Op51::SetUpval) => set_slot(&mut set, b_of(w)),
             Some(Op51::Closure) => {
-                let bx = bx_of(w) as usize;
-                if let Some(child) = p.protos.get(bx) {
-                    for j in 0..child.nups as usize {
-                        if let Some(&pw) = code.get(i + 1 + j) {
-                            if op_of(pw) == Op51::GetUpval as u8
-                                && b_of(pw) == u
-                                && proto_writes_upval(child, j as u32, depth + 1)
-                            {
-                                return true;
-                            }
+                let Some(child) = p.protos.get(bx_of(w) as usize) else {
+                    continue;
+                };
+                let written = upval_writes(child, depth + 1, memo)?;
+                if written == [0; 4] {
+                    continue;
+                }
+                for j in 0..child.nups as usize {
+                    if let Some(&pw) = code.get(i + 1 + j) {
+                        if op_of(pw) == Op51::GetUpval as u8 && has_slot(&written, j as u32) {
+                            set_slot(&mut set, b_of(pw));
                         }
                     }
                 }
@@ -654,7 +788,37 @@ fn proto_writes_upval(p: &Proto51, u: u32, depth: usize) -> bool {
             _ => {}
         }
     }
-    false
+    memo.insert(key, set);
+    Ok(set)
+}
+
+/// The register of every debug local. 5.1 locvars carry none: a local's
+/// register is the number of earlier locals still active where it starts
+/// (declaration order). `None` when an out-of-order table is too large to scan.
+fn local_registers(locvars: &[(String, i64, i64)]) -> Option<Vec<usize>> {
+    if locvars.windows(2).all(|w| w[0].1 <= w[1].1) {
+        // Starts only move forward, so a local that has ended stays ended.
+        let mut active_ends = BinaryHeap::new();
+        let regs = locvars.iter().map(|&(_, start, end)| {
+            while active_ends.peek().is_some_and(|&Reverse(e)| e <= start) {
+                active_ends.pop();
+            }
+            let reg = active_ends.len();
+            active_ends.push(Reverse(end));
+            reg
+        });
+        return Some(regs.collect());
+    }
+    if locvars.len() > MAX_UNORDERED_LOCALS {
+        return None;
+    }
+    let regs = locvars.iter().enumerate().map(|(idx, &(_, start, _))| {
+        locvars[..idx]
+            .iter()
+            .filter(|&&(_, s, e)| s <= start && e > start)
+            .count()
+    });
+    Some(regs.collect())
 }
 
 /// VM successors of the instruction at `i` (lvm.c semantics).
@@ -890,7 +1054,7 @@ struct DeferredSelf {
 }
 
 /// Transcode one Lua 5.1 function into a Luau [`Proto`].
-fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
+fn transcode(p: &Proto51, children: &[u32], shared: &mut Shared) -> Result<Proto> {
     let code = &p.code;
     let n = code.len();
     if n == 0 {
@@ -905,6 +1069,7 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
         if reach[i] {
             continue;
         }
+        limits::budget_tick()?;
         reach[i] = true;
         for s in successors(p, i)? {
             if s == n as i64 {
@@ -944,6 +1109,9 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
             }
         }
     }
+    let mut scan_fuel = n
+        .saturating_mul(SCAN_FUEL_PER_INSTRUCTION)
+        .saturating_add(SCAN_FUEL_FLOOR);
     for &i in &order {
         let w = code[i];
         if Op51::from_u8(op_of(w)) != Some(Op51::ForPrep) {
@@ -961,7 +1129,11 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
             && t as i64 + 1 + sbx_of(tw) as i64 == i as i64 + 1
             && prep_count[t] == 1
             && a + 3 <= 255
-            && (i + 1..t).all(|j| !reach[j] || (a..=a + 3).all(|r| !writes_reg(code[j], r)));
+            && t - i <= scan_fuel
+            && {
+                scan_fuel -= t - i;
+                (i + 1..t).all(|j| !reach[j] || (a..=a + 3).all(|r| !writes_reg(code[j], r)))
+            };
         if paired {
             numeric_prep[i] = Some(t);
             numeric_loop[t] = Some(i);
@@ -1011,7 +1183,10 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
             }
         }
     }
-    for &i in &order {
+    // The same edges by target (`jump_edges` is already ordered by source).
+    let mut edges_by_target = jump_edges.clone();
+    edges_by_target.sort_unstable_by_key(|&(_, t)| t);
+    for (pos, &i) in order.iter().enumerate() {
         let w = code[i];
         if Op51::from_u8(op_of(w)) != Some(Op51::SelfOp) {
             continue;
@@ -1027,20 +1202,24 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
             continue;
         }
         // The matching CALL: first transcoded CALL/TAILCALL with the same A.
-        let Some(&j) = order.iter().find(|&&j| {
-            j > i
-                && matches!(
-                    Op51::from_u8(op_of(code[j])),
-                    Some(Op51::Call | Op51::TailCall)
-                )
-                && a_of(code[j]) == a
-        }) else {
+        let after = &order[pos + 1..];
+        let found = after.iter().take(scan_fuel).position(|&j| {
+            matches!(
+                Op51::from_u8(op_of(code[j])),
+                Some(Op51::Call | Op51::TailCall)
+            ) && a_of(code[j]) == a
+        });
+        let Some(len) = found else {
+            scan_fuel = scan_fuel.saturating_sub(after.len());
             continue;
         };
+        // Finding the CALL and checking the window each cost `len` steps.
+        scan_fuel = scan_fuel.saturating_sub(len.saturating_mul(2) + 1);
+        let j = after[len];
         if deferred_at_call[j].is_some() {
             continue;
         }
-        let clean_writes = order.iter().filter(|&&x| x > i && x < j).all(|&x| {
+        let clean_writes = after[..len].iter().all(|&x| {
             !writes_reg(code[x], a)
                 && !writes_reg(code[x], a + 1)
                 && !writes_reg(code[x], b)
@@ -1049,15 +1228,24 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
                     Some(Op51::Return | Op51::TailCall)
                 )
         });
+        if !clean_writes {
+            continue;
+        }
+        // No jump leaves the window, and none enters it from outside.
         let inside = |x: usize| x > i && x <= j;
-        let clean_edges = jump_edges.iter().all(|&(f, t)| {
-            let f_in = f > i && f < j;
-            // no jump leaves the window, none enters it from outside
-            (f_in && inside(t)) || (!f_in && !inside(t)) || (f == i && t == i + 1)
-        });
+        let from_lo = jump_edges.partition_point(|&(f, _)| f <= i);
+        let from_hi = jump_edges.partition_point(|&(f, _)| f < j);
+        let none_leaves = jump_edges[from_lo..from_hi.max(from_lo)]
+            .iter()
+            .all(|&(_, t)| inside(t));
+        let into_lo = edges_by_target.partition_point(|&(_, t)| t <= i);
+        let into_hi = edges_by_target.partition_point(|&(_, t)| t <= j);
+        let none_enters = edges_by_target[into_lo..into_hi.max(into_lo)]
+            .iter()
+            .all(|&(f, t)| (f > i && f < j) || (f == i && t == i + 1));
         // the window must be straight-line reachable from the SELF itself
         let falls_in = next_reach[i] <= j;
-        if clean_writes && clean_edges && falls_in {
+        if none_leaves && none_enters && falls_in {
             deferred_at_call[j] = Some(DeferredSelf { a, b, k });
             self_deferred[i] = true;
         }
@@ -1084,11 +1272,11 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
             for j in 0..child.nups as usize {
                 if let Some(&pw) = code.get(i + 1 + j) {
                     let r = b_of(pw) as usize;
-                    if op_of(pw) != Op51::GetUpval as u8
-                        && r < 256
-                        && proto_writes_upval(child, j as u32, 1)
-                    {
-                        upval_written_by_child[r] = true;
+                    if op_of(pw) != Op51::GetUpval as u8 && r < 256 {
+                        let written = upval_writes(child, 1, &mut shared.upval_writes)?;
+                        if has_slot(&written, j as u32) {
+                            upval_written_by_child[r] = true;
+                        }
                     }
                 }
             }
@@ -1100,8 +1288,8 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
     let mut cx = Ctx {
         p,
         em: Emitter {
-            code: Vec::with_capacity(n + n / 4 + 4),
-            lines: Vec::with_capacity(n + n / 4 + 4),
+            code: reserved(n + n / 4 + 4, "transcoded instructions")?,
+            lines: reserved(n + n / 4 + 4, "transcoded line numbers")?,
             fixups: Vec::new(),
             labels: Vec::new(),
             line: 0,
@@ -1116,6 +1304,7 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
     let mut pc_map = vec![usize::MAX; n + 1];
 
     for &i in &order {
+        limits::budget_tick()?;
         let w = code[i];
         pc_map[i] = cx.em.code.len();
         cx.em.line = p.line_info.get(i).copied().unwrap_or(0) as i32;
@@ -1459,6 +1648,9 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
                 cx.em.plain_jump(Tgt::Orig(f));
             }
         }
+        // One 5.1 word emits a bounded run (at most a few hundred), so checking
+        // once per instruction bounds the overshoot.
+        shared.check_emitted(cx.em.code.len())?;
     }
 
     // The sink: falling off the end of 5.1 code is undefined; luac never does
@@ -1526,14 +1718,9 @@ fn transcode(p: &Proto51, children: &[u32]) -> Result<Proto> {
     let debug_info = if p.locvars.is_empty() && p.upvalue_names.is_empty() {
         None
     } else {
-        // 5.1 locvars carry no register: a local's register is the number of
-        // earlier locals still active where it starts (declaration order).
-        let mut locals = Vec::with_capacity(p.locvars.len());
-        for (idx, (name, s, e)) in p.locvars.iter().enumerate() {
-            let reg = p.locvars[..idx]
-                .iter()
-                .filter(|(_, ps, pe)| *ps <= *s && *pe > *s)
-                .count();
+        let regs = local_registers(&p.locvars).unwrap_or_default();
+        let mut locals = reserved(regs.len(), "debug locals")?;
+        for ((name, s, e), reg) in p.locvars.iter().zip(regs) {
             if reg > 255 {
                 continue;
             }
@@ -2010,6 +2197,129 @@ mod tests {
         let src = crate::decompile(&chunk).expect("decompile");
         assert!(!src.contains("lifter error"), "statement replaced by a comment:\n{src}");
         assert!(src.contains("g - g"), "g = g - g was dropped:\n{src}");
+    }
+
+    // ── hostile shapes ──
+
+    /// A function of a chunk for the hostile-shape tests.
+    #[derive(Clone)]
+    struct F {
+        nups: u8,
+        code: Vec<u32>,
+        children: Vec<F>,
+    }
+
+    fn word(op: Op51, a: u32, b: u32, c: u32) -> u32 {
+        op as u32 | a << 6 | c << 14 | b << 23
+    }
+
+    fn word_bx(op: Op51, a: u32, bx: u32) -> u32 {
+        op as u32 | a << 6 | bx << 14
+    }
+
+    fn hostile_chunk(main: &F) -> Vec<u8> {
+        fn put(o: &mut Vec<u8>, f: &F) {
+            let int = |o: &mut Vec<u8>, v: usize| o.extend_from_slice(&(v as i32).to_le_bytes());
+            o.extend_from_slice(&0u64.to_le_bytes()); // no source name
+            int(o, 0);
+            int(o, 0);
+            o.extend_from_slice(&[f.nups, 0, 0, 250]);
+            int(o, f.code.len());
+            for w in &f.code {
+                o.extend_from_slice(&w.to_le_bytes());
+            }
+            int(o, 0); // constants
+            int(o, f.children.len());
+            for c in &f.children {
+                put(o, c);
+            }
+            for _ in 0..3 {
+                int(o, 0); // lineinfo, locvars, upvalue names
+            }
+        }
+        let mut out = b"\x1bLuaQ\x00\x01\x04\x08\x04\x08\x00".to_vec();
+        put(&mut out, main);
+        out
+    }
+
+    fn ret() -> u32 {
+        word(Op51::Return, 0, 1, 0)
+    }
+
+    fn limit_error(err: &anyhow::Error) -> &LimitError {
+        err.chain()
+            .find_map(|e| e.downcast_ref::<LimitError>())
+            .unwrap_or_else(|| panic!("not a limit error: {err:#}"))
+    }
+
+    #[test]
+    fn loadnil_amplification_is_capped() {
+        // 8,000 words that each expand to 250: 2 million from 32 KiB.
+        let mut code = vec![word(Op51::LoadNil, 0, 249, 0); 8_000];
+        code.push(ret());
+        let data = hostile_chunk(&F { nups: 0, code, children: Vec::new() });
+        let err = parse(&data).expect_err("bomb must be refused");
+        assert!(matches!(limit_error(&err), LimitError::TooManyInstructions { .. }), "{err:#}");
+        // An ordinary LOADNIL range still transcodes.
+        let code = vec![word(Op51::LoadNil, 0, 9, 0), ret()];
+        let data = hostile_chunk(&F { nups: 0, code, children: Vec::new() });
+        assert_eq!(parse(&data).unwrap().protos[0].code.len(), 11);
+    }
+
+    #[test]
+    fn shared_child_closure_chain_is_linear() {
+        // Each level closes over its one child twice, so an unmemoized walk
+        // visits 2^60 functions. The innermost one assigns its upvalue.
+        let capture = word(Op51::GetUpval, 0, 0, 0);
+        let closure = word_bx(Op51::Closure, 1, 0);
+        let mut f = F {
+            nups: 1,
+            code: vec![word(Op51::SetUpval, 0, 0, 0), ret()],
+            children: Vec::new(),
+        };
+        for _ in 0..60 {
+            f = F {
+                nups: 1,
+                code: vec![closure, capture, closure, capture, ret()],
+                children: vec![f],
+            };
+        }
+        let main = F {
+            nups: 0,
+            code: vec![closure, word(Op51::Move, 0, 0, 0), ret()],
+            children: vec![f],
+        };
+        let chunk = parse(&hostile_chunk(&main)).expect("finishes and transcodes");
+        // The assignment 61 levels down makes main capture R0 by reference.
+        let main_code = &chunk.protos[chunk.main_proto as usize].code;
+        assert!(main_code.contains(&abc(OP_CAPTURE, CAPTURE_REF, 0, 0)), "{main_code:?}");
+    }
+
+    #[test]
+    fn decode_limits_apply_to_functions_and_nesting() {
+        let leaf = F { nups: 0, code: vec![ret()], children: Vec::new() };
+        let mid = F { nups: 0, code: vec![ret()], children: vec![leaf.clone()] };
+        let data = hostile_chunk(&F { nups: 0, code: vec![ret()], children: vec![mid] });
+        assert_eq!(parse(&data).unwrap().protos.len(), 3);
+        let base = DecodeLimits::default();
+        let refused = |limits: DecodeLimits| {
+            crate::limits::with_limits(limits, || parse(&data)).expect_err("over the cap")
+        };
+        let err = refused(DecodeLimits { max_protos: 2, ..base });
+        assert!(matches!(limit_error(&err), LimitError::TooManyProtos { .. }), "{err:#}");
+        let err = refused(DecodeLimits { max_nesting_depth: 1, ..base });
+        assert!(matches!(limit_error(&err), LimitError::NestingDepthExceeded { .. }), "{err:#}");
+        let err = refused(DecodeLimits { max_total_instructions: 2, ..base });
+        assert!(matches!(limit_error(&err), LimitError::TooManyInstructions { .. }), "{err:#}");
+    }
+
+    #[test]
+    fn local_registers_sweep_matches_the_definition() {
+        let locals: Vec<(String, i64, i64)> = [(0, 9), (0, 3), (1, 9), (3, 5), (4, 9), (6, 9)]
+            .iter()
+            .map(|&(s, e)| (String::new(), s, e))
+            .collect();
+        assert_eq!(local_registers(&locals), Some(vec![0, 1, 2, 2, 3, 3]));
     }
 
     #[test]

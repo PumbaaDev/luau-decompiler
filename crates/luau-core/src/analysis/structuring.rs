@@ -31,7 +31,7 @@ pub enum Region {
     },
 
     /// A branch region whose only result is the value some register carries
-    /// where control flow reconverges — `a and b`, `a or b`, `a and b or c`,
+    /// where control flow reconverges - `a and b`, `a or b`, `a and b or c`,
     /// and any `if` that merely selects between values.
     ///
     /// Unlike `IfThenElse` the arms are NOT required to be disjoint, which is
@@ -90,7 +90,7 @@ pub enum Region {
     /// `structure_control_flow` claims every block inside a matched for-body as
     /// `handled` before its natural-loop check runs, so an inner loop's header
     /// is skipped and no `WhileDo`/`WhileTrue` region is ever produced for it.
-    /// `structure_numeric_for_body` — which structures for-bodies instead — had
+    /// `structure_numeric_for_body` - which structures for-bodies instead - had
     /// no back-edge recognizer at all, so the inner loop degenerated into a
     /// forward `if` plus a `continue` and its body ran once per outer iteration.
     ///
@@ -164,7 +164,7 @@ pub enum Region {
     /// ```text
     ///   B0: GETUPVAL R2 U0 ; JUMPXEQKNIL U0 == nil  -> M   ; U0 == nil exits
     ///   B1:                  JUMPXEQKNIL arg ~= nil  -> T   ; both set  goes to T
-    ///   M : <continuation — the fall-through path>
+    ///   M : <continuation - the fall-through path>
     ///   ...
     ///   T : <guarded body, ends in RETURN>
     /// ```
@@ -174,14 +174,14 @@ pub enum Region {
     /// reaches `tail` (`T`). Because `T` sits PAST `M` in PC order and is reached
     /// only through the whole chain, the plain `IfThenElse` structurer collapses
     /// each guard to a flat (empty) then-block and orphans `T` as a bare `Linear`
-    /// region — which, emitted before the continuation and ending in its own
+    /// region - which, emitted before the continuation and ending in its own
     /// `return`, makes the live continuation look dead and get truncated by DCE
     /// (`calls_not_emitted`). This variant keeps the guard so the lifter emits
     /// `if <g0 and g1 and ...> then <tail> end` ahead of the continuation.
     GuardedTailIf {
         /// Guard blocks in evaluation order. The bool is `true` when the edge
         /// that ADVANCES the chain toward the tail is the guard's branch (taken)
-        /// edge, `false` when it is the fall-through edge — this selects whether
+        /// edge, `false` when it is the fall-through edge - this selects whether
         /// the lifter conjoins the branch's fall-through condition or its
         /// negation.
         guards: Vec<(usize, bool)>,
@@ -189,7 +189,7 @@ pub enum Region {
         /// returns or stays inside the set.
         tail: Vec<usize>,
         /// The shared continuation every guard's exit edge lands on. NOT a
-        /// member here — it keeps its own region and is lifted exactly once.
+        /// member here - it keeps its own region and is lifted exactly once.
         merge: usize,
     },
 
@@ -381,7 +381,7 @@ pub fn structure_control_flow(cfg: &ControlFlowGraph, proto: &Proto) -> Vec<Regi
             // walking the body pc range directly, independent of CFG blocks,
             // and producing a Vec<Region> that mirrors the nested structure.
             //
-            // Phase B0.6: extended to GenericFor — same rationale. An inner
+            // Phase B0.6: extended to GenericFor - same rationale. An inner
             // for-loop inside a generic-for body was silently dropped by
             // `lift_instruction_range`'s empty for-opcode match arm; now we
             // pre-structure the body the same way and the lifter's new
@@ -444,7 +444,7 @@ pub fn structure_control_flow(cfg: &ControlFlowGraph, proto: &Proto) -> Vec<Regi
             // header. False loops arise when the dominator tree creates
             // spurious back-edges from forward-only code.
             if !is_real_loop(code, cfg, lp) {
-                // Not a real loop — let it fall through to if/else or linear
+                // Not a real loop - let it fall through to if/else or linear
                 // detection below instead of being misclassified as a loop.
             } else {
                 let mut body_vec: Vec<usize> = lp.body.iter().copied().collect();
@@ -485,13 +485,13 @@ pub fn structure_control_flow(cfg: &ControlFlowGraph, proto: &Proto) -> Vec<Regi
                     let s0_in_loop = lp.body.contains(&block.successors[0]);
                     let s1_in_loop = lp.body.contains(&block.successors[1]);
                     if s0_in_loop && !s1_in_loop || !s0_in_loop && s1_in_loop {
-                        // Exactly one successor exits — genuine while-do
+                        // Exactly one successor exits - genuine while-do
                         regions.push(Region::WhileDo {
                             header: block_id,
                             body_blocks: body_vec.clone(),
                         });
                     } else {
-                        // Both in loop or both out (unusual) — treat as while-true
+                        // Both in loop or both out (unusual) - treat as while-true
                         regions.push(Region::WhileTrue {
                             header: block_id,
                             body_blocks: body_vec.clone(),
@@ -538,7 +538,7 @@ pub fn structure_control_flow(cfg: &ControlFlowGraph, proto: &Proto) -> Vec<Regi
                 block_id,
                 &loop_headers_all,
             ) {
-                // Decline if an enclosing region already claimed any member —
+                // Decline if an enclosing region already claimed any member -
                 // re-lifting a claimed block would duplicate it.
                 let free =
                     !handled.contains(&vj.join) && vj.arms.iter().all(|b| !handled.contains(b));
@@ -593,17 +593,17 @@ pub fn structure_control_flow(cfg: &ControlFlowGraph, proto: &Proto) -> Vec<Regi
         // falling through to the continuation. `find_merge_point` reports that
         // shared terminal as the merge (it is trivially reachable from every
         // arm), so the return block is parked as the "merge", emitted last in
-        // RPO — after the function's real trailing `return` — and then dropped
+        // RPO - after the function's real trailing `return` - and then dropped
         // as unreachable. The whole guard vanishes. Measured on lv_0919
         // `CheckOcclusion`: the three-raycast occlusion guard was silently gone.
         //
         // Recognising the chain and emitting each link as its own guard
         // (`if a then return end  if b then return end  ...`) is semantically
-        // exact and keeps the shared return in every link. Gated tight — a
+        // exact and keeps the shared return in every link. Gated tight - a
         // chain of at least two links, every non-entry link a BARE conditional
         // or a sole-predecessor link with a PURE preamble (lifted once, in
         // order), sharing one TERMINAL return block,
-        // with a distinct continuation — so it never touches the both-arm-write
+        // with a distinct continuation - so it never touches the both-arm-write
         // merge shape (neither arm is directly terminal there) or a genuine
         // two-return if (both arms terminal).
         if block.successors.len() == 2 {
@@ -638,7 +638,7 @@ pub fn structure_control_flow(cfg: &ControlFlowGraph, proto: &Proto) -> Vec<Regi
                     handled.insert(bid);
                 }
                 handled.insert(terminal);
-                // `cont` is intentionally left unhandled — the continuation is a
+                // `cont` is intentionally left unhandled - the continuation is a
                 // sibling region, lifted on its own.
                 let _ = cont;
                 continue;
@@ -1124,10 +1124,10 @@ fn try_match_for_loop(code: &[u32], block_start: usize, _loops: &[NaturalLoop]) 
     //
     //   FORNPREP: VM `pc++; if skip_loop { pc += D; }`. The skip branch lands
     //             PAST the FORNLOOP (at skip_target = prep_pc + 1 + D). The
-    //             FORNLOOP sits one slot BEFORE that — loop_pc = prep_pc + D.
+    //             FORNLOOP sits one slot BEFORE that - loop_pc = prep_pc + D.
     //
     //   FORGPREP: VM `pc++; pc += D;` (unconditional). Lands directly AT the
-    //             FORGLOOP — loop_pc = prep_pc + 1 + D.
+    //             FORGLOOP - loop_pc = prep_pc + 1 + D.
     //
     // Getting this wrong blocks structural recognition of numeric-for entirely:
     // the `code[loop_end_pc] == FORNLOOP` check fails, try_match_for_loop returns
@@ -1209,7 +1209,7 @@ fn collect_region_blocks(
         result.push(node);
         if let Some(block) = cfg.blocks.get(&node) {
             for &succ in &block.successors {
-                // Don't cross the merge point — and don't step OVER it either.
+                // Don't cross the merge point - and don't step OVER it either.
                 // A branch arm ends where control flow reconverges, so an edge
                 // landing at or beyond the merge belongs to the continuation,
                 // not to the arm. Without the `>=` test a short-circuit ladder
@@ -1234,7 +1234,7 @@ fn collect_region_blocks(
 /// a value in a register, so folding them into a short-circuit condition is
 /// faithful (Lua evaluates the right operand of `and` only when the left held).
 /// Deliberately excludes CALL, NAMECALL, every SET*, closure/upvalue capture,
-/// table allocation and RETURN — anything with an observable effect.
+/// table allocation and RETURN - anything with an observable effect.
 /// One earlier link of a compound `if` condition. The link's own
 /// fall-through condition is `c`; the link contributes `c'` (= `c`, or
 /// `not c` when `negate`) joined to the rest of the chain by `or` / `and`.
@@ -1877,7 +1877,7 @@ fn is_conditional_branch_op(op: LuauOpcode) -> bool {
     )
 }
 
-/// Is `block` a pure guard — every instruction before its terminator only parks
+/// Is `block` a pure guard - every instruction before its terminator only parks
 /// a value, and the terminator is a reconstructable conditional branch?
 fn is_pure_guard_block(code: &[u32], block: &BasicBlock) -> bool {
     let branch_pc = match block.branch_pc {
@@ -1917,7 +1917,7 @@ fn block_ends_in_return(code: &[u32], block: &BasicBlock) -> bool {
 /// compiler placed AFTER the shared continuation. See `Region::GuardedTailIf`.
 ///
 /// Returns `(guards, tail_blocks, merge)` on a match. The chain must be at least
-/// two guards long — a single guard branching to an out-of-line tail is already
+/// two guards long - a single guard branching to an out-of-line tail is already
 /// structured correctly as `if/else` (both arms present, nothing orphaned); it
 /// is only when the FIRST guard's advance edge lands on a SECOND guard that the
 /// plain structurer flattens the inner guard to nothing and orphans the tail.
@@ -1975,7 +1975,7 @@ pub(crate) fn try_match_guarded_tail_if(
             } else if s1 == m_try && s0 != m_try {
                 (s0, false)
             } else {
-                break; // neither, or both, exit to M — not this shape
+                break; // neither, or both, exit to M - not this shape
             };
             guards.push((cur, advance_is_taken));
 
@@ -2076,7 +2076,7 @@ pub(crate) fn try_match_guarded_tail_if(
         // so it has to be excluded structurally, not caught after the fact.
         //
         // A single straight-line block has no structuring decision to get wrong,
-        // so its lift is lossless by construction — which is exactly the shape
+        // so its lift is lossless by construction - which is exactly the shape
         // that motivated this region: `lv_0124 Update`'s out-of-line tail is the
         // one-block `ClientCall("RetrievePlayerStat", arg2); self:Set(...);
         // return` continuation, while the big guarded body is the `merge` the
@@ -2110,7 +2110,7 @@ fn block_is_terminal_return(cfg: &ControlFlowGraph, code: &[u32], block_id: usiz
     }
 }
 
-/// Is `block_id` a BARE conditional block — one whose only real instruction is
+/// Is `block_id` a BARE conditional block - one whose only real instruction is
 /// its two-way conditional branch (no preamble to lift, so no side effect can
 /// be lost when it is emitted as a guard condition)?
 fn block_is_bare_conditional(cfg: &ControlFlowGraph, block_id: usize) -> bool {
@@ -2120,7 +2120,7 @@ fn block_is_bare_conditional(cfg: &ControlFlowGraph, block_id: usize) -> bool {
     block.successors.len() == 2 && block.branch_pc == Some(block.start)
 }
 
-/// Is `block_id` an interior OR-chain link whose test needs a PURE preamble —
+/// Is `block_id` an interior OR-chain link whose test needs a PURE preamble -
 /// e.g. `if item == nil or not t[item.id] then ... return end`, where the second
 /// link computes `t[item.id]` (GETTABLEKS + GETTABLE) before its branch?
 ///
@@ -2141,7 +2141,7 @@ fn block_is_bare_conditional(cfg: &ControlFlowGraph, block_id: usize) -> bool {
 /// link, the plain if/else structurer turns the guard into
 /// `if item ~= nil then local x = t[item.id] end return true`, and the shared
 /// `hint(...); return false` body is emitted dead after `return true` and removed
-/// by DCE — the `calls_not_emitted` class.
+/// by DCE - the `calls_not_emitted` class.
 fn is_pure_preamble_chain_link(
     cfg: &ControlFlowGraph,
     code: &[u32],
@@ -2251,8 +2251,8 @@ fn terminal_is_bare_return(cfg: &ControlFlowGraph, code: &[u32], terminal: usize
 /// may carry any preamble, e.g. the calls whose results the chain tests. No link
 /// may already be handled.
 ///
-/// Returns `(chain, terminal, continuation)`. The narrow gate — exactly one
-/// terminal successor per link, chain length >= 2, bare interior links — keeps
+/// Returns `(chain, terminal, continuation)`. The narrow gate - exactly one
+/// terminal successor per link, chain length >= 2, bare interior links - keeps
 /// it clear of the both-arm-write merge (neither arm terminal) and the genuine
 /// two-return `if` (both arms terminal).
 fn find_or_chain_return_guard(
@@ -2284,7 +2284,7 @@ fn or_chain_return_guard_with(
     if eb.successors.len() != 2 {
         return None;
     }
-    // Exactly one of the entry's successors must be a terminal return block —
+    // Exactly one of the entry's successors must be a terminal return block -
     // that is the shared guard body `T`.
     let s0 = eb.successors[0];
     let s1 = eb.successors[1];
@@ -2332,7 +2332,7 @@ fn or_chain_return_guard_with(
         } else if cs1 == terminal {
             cs0
         } else {
-            // This link does not target the shared return — the chain ended at
+            // This link does not target the shared return - the chain ended at
             // the previous link, and `cur` is the continuation.
             break;
         };
@@ -2349,7 +2349,7 @@ fn or_chain_return_guard_with(
     // edge into `T` comes from a chain link. `T` is claimed (handled) by this
     // region, so an edge from anywhere else would lose its target. That happens
     // when the walk stops at a link it cannot accept but which still branches to
-    // `T` — AdoptMe `DropBabyHelper.refresh_button_visibility` (`if not a or b ==
+    // `T` - AdoptMe `DropBabyHelper.refresh_button_visibility` (`if not a or b ==
     // nil or #b == 0 then hide() return end show()`): the third link's LENGTH
     // preamble is not whitelisted, so it became the continuation and its
     // `#b == 0 -> hide()` arm silently vanished. Bare-only chains are unchanged.
@@ -2366,13 +2366,13 @@ fn or_chain_return_guard_with(
     //
     // This is the line between the bug and a correctly-structured guard. When
     // the shared terminal is an EARLY return that sits before more code (a real
-    // trailing `return`, a loop, another guard), RPO emits it last — after that
-    // later code's own return — where it is unreachable and dropped, and the
+    // trailing `return`, a loop, another guard), RPO emits it last - after that
+    // later code's own return - where it is unreachable and dropped, and the
     // whole guard vanishes (lv_0919: `if a or b or c then return false end`
     // before the occlusion loop). When the terminal IS the function's natural
     // end (an `if a and b then body end` whose falsy arms fall through to the
     // trailing `return nil`), emitting it last is correct and the generic
-    // if/else already nests it properly — reshaping it here would DROP those
+    // if/else already nests it properly - reshaping it here would DROP those
     // nil-guards (measured on lv_0463 `find`). So fire only when a block starts
     // AFTER the terminal, i.e. the terminal is stranded rather than final.
     if !cfg.blocks.keys().any(|&b| b > terminal) {
@@ -3453,7 +3453,7 @@ fn is_real_loop(code: &[u32], cfg: &ControlFlowGraph, lp: &NaturalLoop) -> bool 
         let e = insn_e(insn);
 
         match op {
-            // Explicit backward jump opcodes — these are always real loops
+            // Explicit backward jump opcodes - these are always real loops
             LuauOpcode::JumpBack => return true,
             LuauOpcode::ForNLoop | LuauOpcode::ForGLoop | LuauOpcode::Deprecated61 => return true,
 
@@ -3714,7 +3714,7 @@ fn has_tail_exit_guard(code: &[u32], latch: usize) -> bool {
 ///     within the range (B0.5, Shape A).
 ///   - `Region::InlineIfThenInLoop { cond_pc, body }` for each forward
 ///     conditional jump whose target range contains one of the above
-///     nested for-loops (B0.5, Shape B — prevents the JumpIf*'s target
+///     nested for-loops (B0.5, Shape B - prevents the JumpIf*'s target
 ///     from being misread as an out-of-range forward jump = spurious
 ///     `if cond then break end`).
 ///   - `Region::Linear { start, end }` for the surrounding straight-line code.
@@ -3790,7 +3790,7 @@ pub(crate) fn structure_numeric_for_body(
         // Matched before every loop shape below: those all key off a for-prep
         // or a back edge, and a value join contains neither.
         // The enclosing loop's own header is the first block of its body, and
-        // it has already been claimed by the region that called us — so unlike
+        // it has already been claimed by the region that called us - so unlike
         // at top level it is a legitimate value-join entry here. Headers of
         // loops NESTED in this body still need protecting.
         let headers_here: BTreeSet<usize> = loop_headers
@@ -4327,7 +4327,7 @@ pub(crate) fn structure_numeric_for_body(
         //   (1) a JUMPBACK latch, reached directly (`while true do`, or a guard
         //       shape this scan did not recognise);
         //   (2) a forward conditional whose target is preceded by a JUMPBACK
-        //       landing at or before the conditional — the classic
+        //       landing at or before the conditional - the classic
         //       `while c do BODY end` layout.
         let shape_c = match op {
             LuauOpcode::JumpBack if insn_d(insn) < 0 => {
@@ -4722,7 +4722,7 @@ fn forward_conditional_jump(op: LuauOpcode, pc: usize, insn: u32) -> Option<(usi
 ///
 /// Used to decide whether an if-arm should be wrapped in an
 /// `InlineIfThenInLoop` region. Only positive cases (nested for-loop found)
-/// trigger the wrap — cases without any nested for-loop continue to lift
+/// trigger the wrap - cases without any nested for-loop continue to lift
 /// via the Linear segment and the lifter's in-line if-then handling in
 /// `lift_instruction_range`.
 pub(crate) fn range_contains_nested_for(code: &[u32], start: usize, end: usize) -> bool {

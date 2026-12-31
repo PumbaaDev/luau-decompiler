@@ -1,0 +1,81 @@
+:root {
+  --bg: #0b1020;
+  --panel: #111827;
+  --line: #1f2937;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  color-scheme: dark;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); }
+button, select, input, textarea {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid #334155; border-radius: 4px; padding: 3px 8px;
+}
+button { cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: #0369a1; border-color: var(--accent); }
+.app { display: flex; flex-direction: column; height: 100%; }
+.toolbar, .status, .tabs, .cfg-bar, .row { display: flex; align-items: center; gap: 8px; }
+.toolbar { flex-wrap: wrap; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.toolbar label { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+.toolbar input[type=number] { width: 76px; }
+.spacer { flex: 1; }
+.muted { color: var(--muted); }
+.warn { color: #f59e0b; }
+.error { color: #fca5a5; }
+.body { flex: 1; display: flex; min-height: 0; }
+.sidebar { width: 210px; overflow: auto; border-right: 1px solid var(--line); padding: 6px; }
+.sidebar h2, .modal h2 { font-size: 12px; margin: 2px 4px 6px; color: var(--muted); text-transform: uppercase; }
+.sidebar ul { list-style: none; margin: 0; padding: 0; }
+.sidebar ul ul { padding-left: 12px; }
+.tree-row { display: flex; align-items: center; }
+.tree-row button { border: 0; background: none; padding: 2px 4px; }
+.tree-row .twisty { width: 18px; }
+.tree-row .node { flex: 1; text-align: left; font-family: ui-monospace, Consolas, monospace; white-space: nowrap; }
+.tree-row .node.selected { background: #1e3a5f; }
+.content { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.tabs { flex-wrap: wrap; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+.tab { background: none; border-color: transparent; }
+.tab.selected { border-color: var(--accent); background: var(--panel); }
+.banner { padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: pre-wrap; max-height: 30%; overflow: auto; }
+.work { flex: 1; display: flex; min-height: 0; }
+.pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.tab-source .pane-disasm, .tab-source .pane-cfg,
+.tab-disasm .pane-source, .tab-disasm .pane-cfg,
+.tab-cfg .pane-source, .tab-cfg .pane-disasm,
+.tab-split .pane-disasm { display: none; }
+.tab-split .pane-source { border-right: 1px solid var(--line); }
+.editor { flex: 1; min-height: 0; }
+.cm-editor { height: 100%; background: var(--bg); }
+.cm-scroller { font-family: ui-monospace, Consolas, monospace; }
+.cm-editor .cm-gutters { background: var(--bg); color: #475569; border: 0; }
+.cm-editor .cm-activeLine { background: #ffffff0a; }
+.cm-editor .cm-block-line { background: #38bdf833; }
+.cm-editor .cm-panels { background: var(--panel); color: var(--text); }
+.cm-editor .cm-button { background: var(--panel); }
+.cm-searchMatch { background: #f59e0b55; }
+.cfg-bar { padding: 4px 8px; flex-wrap: wrap; }
+.cfg-host { flex: 1; position: relative; min-height: 0; overflow: hidden; }
+.cfg-svg { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; }
+.cfg-block { cursor: pointer; }
+.cfg-block.cfg-active .cfg-ring { stroke: var(--accent); stroke-width: 3px; }
+.cfg-lod-low .cfg-ins { display: none; }
+.cfg-minimap {
+  position: absolute; right: 8px; bottom: 8px; width: 160px; height: 120px;
+  background: #020617cc; border: 1px solid #334155; border-radius: 4px; pointer-events: none;
+}
+.cfg-minimap:empty { display: none; }
+.status { flex-shrink: 0; min-width: 0; padding: 3px 10px; border-top: 1px solid var(--line); color: var(--muted); white-space: nowrap; overflow: hidden; }
+.overlay { position: fixed; inset: 0; background: #020617cc; display: flex; align-items: center; justify-content: center; z-index: 10; }
+.overlay.drop { border: 2px dashed var(--accent); font-size: 20px; pointer-events: none; }
+.modal { width: min(640px, 92vw); background: var(--panel); border: 1px solid #334155; border-radius: 8px; padding: 12px; }
+.modal textarea { width: 100%; height: 200px; font-family: ui-monospace, Consolas, monospace; margin-bottom: 8px; }
+@media (max-width: 760px) {
+  .sidebar { width: 130px; }
+  .tab-split { flex-direction: column; }
+  .tab-split .pane-source { border-right: 0; border-bottom: 1px solid var(--line); }
+}

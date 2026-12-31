@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C10V — extend `is_generic_vn` to cover decompiler-generated prefixes
+//! Phase C10V - extend `is_generic_vn` to cover decompiler-generated prefixes
 //! beyond `v\d+`: `result\d+`, `fn\d+`, `tbl\d+`, `arg\d+`.
 //!
 //! Concrete corpus counts that motivate the change (the reference build 1776658242):
@@ -69,7 +69,7 @@ fn drops_dead_arg_empty_table() {
 
 #[test]
 fn keeps_used_result_local() {
-    // `local result5 = {}; return result5` — still referenced, must survive.
+    // `local result5 = {}; return result5` - still referenced, must survive.
     let mut stmts = vec![local_empty_table("result5"), ret_name("result5")];
     eliminate_dead_key_eq_value_locals(&mut stmts);
     assert_eq!(stmts.len(), 2, "used local must not drop: {:?}", stmts);
@@ -103,7 +103,7 @@ fn keeps_bare_prefix_without_digits() {
 
 #[test]
 fn keeps_result_with_downstream_reassignment() {
-    // `local result2 = {}; result2 = something` — dropping would turn the
+    // `local result2 = {}; result2 = something` - dropping would turn the
     // second line into a global write. The `no_downstream_write` guard
     // inside the pass must keep the local even when unread.
     let mut stmts = vec![

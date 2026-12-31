@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase B0.52P5 — exhaustive per-opcode lifter coverage tests.
+//! Phase B0.52P5 - exhaustive per-opcode lifter coverage tests.
 //!
 //! One `#[test]` per canonical LuauOpcode (LOP_* enumerator) sourced
 //! directly from `luau/Common/include/Luau/Bytecode.h`:
@@ -23,18 +23,18 @@
 //!
 //! Canonical opcode byte constants below come from the `LuauOpcode` enum in
 //! `crates/luau-core/src/parser/opcodes.rs` (non-shuffled, which matches
-//! `Chunk.version = 6` with an identity opmap — the lifter uses the raw
+//! `Chunk.version = 6` with an identity opmap - the lifter uses the raw
 //! `op & 0xFF` byte as the opcode when no shuffle is applied).
 //!
 //! This file is named after Phase B0.52P5 because it is the first phase to
 //! establish whole-opcode regression coverage (previous phases covered
-//! specific pattern classes — numeric-for, short-circuit, bounds-check, …).
+//! specific pattern classes - numeric-for, short-circuit, bounds-check, …).
 
 use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
 
 // ───────────────────────────────────────────────────────────────────────────
-// Opcode byte constants — mirror of `LuauOpcode as u8`.  Matches source of
+// Opcode byte constants - mirror of `LuauOpcode as u8`.  Matches source of
 // truth: `Common/include/Luau/Bytecode.h` in the Luau repo.
 // ───────────────────────────────────────────────────────────────────────────
 const OP_NOP: u8 = 0;
@@ -121,11 +121,11 @@ const OP_JUMPXEQKN: u8 = 80;
 const OP_JUMPXEQKS: u8 = 81;
 const OP_IDIV: u8 = 76;
 const OP_IDIVK: u8 = 77;
-// Atom-based userdata field access (bytecode v9+) — these three opcodes are
+// Atom-based userdata field access (bytecode v9+) - these three opcodes are
 // present in Luau master but have no canonical u8 byte value in
 // `crates/luau-core/src/parser/opcodes.rs`.  For corpus-safety coverage we
 // pick bytes beyond the documented canonical range (84+) which the lifter
-// treats via the `Unknown` dispatch arm — the tests still verify the
+// treats via the `Unknown` dispatch arm - the tests still verify the
 // graceful-fallback path.
 const OP_GETUDATAKS: u8 = 101;
 const OP_SETUDATAKS: u8 = 102;
@@ -227,14 +227,14 @@ fn decompile(chunk: &Chunk) -> String {
 /// dispatch arm (or graceful-fallback path) is stable.
 ///
 /// Returned source may be empty for trivial protos where the lifter folds
-/// the entire body away — that is a valid no-panic result, so the label is
+/// the entire body away - that is a valid no-panic result, so the label is
 /// purely diagnostic.  Shape assertions on the output live in individual
 /// tests that have a meaningful shape to check.
 fn run_and_get_source(chunk: &Chunk, _label: &str) -> String {
     decompile(chunk)
 }
 
-/// Assert non-empty output — used in the subset of tests whose input is
+/// Assert non-empty output - used in the subset of tests whose input is
 /// guaranteed to produce a non-trivial body (e.g. an explicit `return expr`).
 fn assert_emits_something(chunk: &Chunk, label: &str) -> String {
     let out = run_and_get_source(chunk, label);
@@ -261,7 +261,7 @@ fn lop_nop_does_not_panic() {
 
 #[test]
 fn lop_break_does_not_panic() {
-    // BREAK: debugger break — must be tolerated by the lifter.
+    // BREAK: debugger break - must be tolerated by the lifter.
     let code = vec![insn_abc(OP_BREAK, 0, 0, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let _ = run_and_get_source(&chunk, "BREAK");
@@ -385,7 +385,7 @@ fn lop_closeupvals_does_not_panic() {
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0));
-    // CLOSEUPVALS is invisible in source — no-panic only.
+    // CLOSEUPVALS is invisible in source - no-panic only.
     let _ = run_and_get_source(&chunk, "CLOSEUPVALS");
 }
 
@@ -979,7 +979,7 @@ fn lop_fornprep_and_fornloop_emit_numeric_for() {
 
 #[test]
 fn lop_forgprep_does_not_panic() {
-    // FORGPREP + FORGLOOP pair — preceded by a MOVE to seed iterator regs
+    // FORGPREP + FORGLOOP pair - preceded by a MOVE to seed iterator regs
     let code = vec![
         insn_ad(OP_LOADN, 0, 0),
         insn_ad(OP_LOADN, 1, 0),
@@ -1024,7 +1024,7 @@ fn lop_forgprep_inext_does_not_panic() {
 
 #[test]
 fn lop_deprecated61_does_not_panic() {
-    // LOP__Deprecated (was LOP_FORGLOOPINEXT) — AD format, no AUX.
+    // LOP__Deprecated (was LOP_FORGLOOPINEXT) - AD format, no AUX.
     let code = vec![insn_ad(OP_DEPRECATED61, 0, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let _ = run_and_get_source(&chunk, "Deprecated61");
@@ -1049,7 +1049,7 @@ fn lop_forgprep_next_does_not_panic() {
 
 #[test]
 fn lop_nativecall_does_not_panic() {
-    // NATIVECALL is a pseudo-instruction — the lifter treats it like a NOP.
+    // NATIVECALL is a pseudo-instruction - the lifter treats it like a NOP.
     let code = vec![
         insn_abc(OP_NATIVECALL, 0, 0, 0),
         insn_abc(OP_RETURN, 0, 1, 0),
@@ -1083,7 +1083,7 @@ fn lop_prepvarargs_does_not_panic() {
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0));
-    // PREPVARARGS is invisible in source — no-panic only.
+    // PREPVARARGS is invisible in source - no-panic only.
     let _ = run_and_get_source(&chunk, "PREPVARARGS");
 }
 
@@ -1131,10 +1131,10 @@ fn lop_fastcall_does_not_panic() {
 
 #[test]
 fn lop_coverage_does_not_panic() {
-    // COVERAGE — pseudo-instruction with 24-bit hit count.
+    // COVERAGE - pseudo-instruction with 24-bit hit count.
     let code = vec![insn_e(OP_COVERAGE, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
-    // COVERAGE is invisible in source — no-panic only.
+    // COVERAGE is invisible in source - no-panic only.
     let _ = run_and_get_source(&chunk, "COVERAGE");
 }
 
@@ -1342,7 +1342,7 @@ fn lop_idivk_does_not_panic() {
 // ── Atom-based userdata field access (bytecode v9+) ────────────────────────
 // These opcodes appear in the upstream Luau header but do not have canonical
 // u8 byte values assigned in this decompiler's `LuauOpcode` enum.  They map
-// through the `Unknown` dispatch arm — the test verifies graceful fallback.
+// through the `Unknown` dispatch arm - the test verifies graceful fallback.
 
 #[test]
 fn lop_getudataks_graceful_fallback() {
@@ -1374,7 +1374,7 @@ fn lop_setudataks_graceful_fallback() {
         1,
     ));
     // Since B0.69, opcode 102 is handled as RbxExt102 (OR-k), which silently
-    // stores to R1 — a dead register here.  Empty output is valid (no panic).
+    // stores to R1 - a dead register here.  Empty output is valid (no panic).
     run_and_get_source(&chunk, "SETUDATAKS");
 }
 
@@ -1529,7 +1529,7 @@ fn getimport_non_identifier_string_emits_quoted() {
     // so the handler falls through to the K[D] direct fallback.
     let code = vec![
         insn_ad(OP_GETIMPORT, 1, 0),
-        0x0000_0000u32, // AUX (doesn't matter — import resolution fails)
+        0x0000_0000u32, // AUX (doesn't matter - import resolution fails)
         insn_abc(OP_RETURN, 1, 2, 0),
     ];
     let chunk = make_chunk(make_proto(

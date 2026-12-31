@@ -6,7 +6,7 @@
 //!
 //! Synthetic instruction streams are fine for testing a walk or a conflict
 //! rule, but they are useless for testing anything that depends on *detection
-//! quality* — a hand-written stream has none of the structure the detectors
+//! quality* - a hand-written stream has none of the structure the detectors
 //! look for, so they read almost nothing off it and every threshold appears to
 //! fail. The fixtures here are two probe-set programs compiled by upstream
 //! `luau-compile`, so a test exercising the database lookup sees the same kind
@@ -14,7 +14,7 @@
 //!
 //! The permutation helper is the inverse of `alignment::align_pair`: it walks
 //! the canonical stream and relabels opcode bytes, leaving AUX words and every
-//! operand bit untouched — exactly the transformation a client's opcode shuffle
+//! operand bit untouched - exactly the transformation a client's opcode shuffle
 //! applies.
 
 use super::alignment::{canonical_to_internal, UNMAPPED};

@@ -3,7 +3,7 @@
 
 //! A register captured by REFERENCE is the same variable for every write
 //! between its CAPTURE and the CLOSEUPVALS that releases it. Writes in that
-//! span must be emitted as assignments to the captured binding — never
+//! span must be emitted as assignments to the captured binding - never
 //! copy-propagated away, never shadow-declared under a fresh name.
 //!
 //! Found via the 218-defect census (docs/DEFECT_CENSUS_218.md, mechanism 1b).
@@ -12,7 +12,7 @@
 //! ```text
 //!  78: LOADNIL    R12
 //!  80: NEWCLOSURE R14 P0
-//!  83: CAPTURE    ref 12          ; child U2 — child does U2:Disconnect()
+//!  83: CAPTURE    ref 12          ; child U2 - child does U2:Disconnect()
 //! ...
 //! 102: CALL       R16 ...         ; RenderStepped:Connect(closure)
 //! 103: MOVE       R12 R16         ; conn = <result>   ← THE WRITE
@@ -20,7 +20,7 @@
 //! ```
 //!
 //! The capture guard correctly declared `local result3` and the child read
-//! `result3:Disconnect()` — but the MOVE at 103 copy-propagated the call
+//! `result3:Disconnect()` - but the MOVE at 103 copy-propagated the call
 //! result past the binding (`regs[12] = Name("RenderStepped")`, no statement),
 //! so `result3` was never assigned: the connection could never disconnect,
 //! and the semantic checker flagged `declared_never_assigned`.
@@ -169,7 +169,7 @@ fn write_into_open_ref_capture_hits_the_declared_binding() {
         out.lines()
             .any(|l| l.trim_start().starts_with(&assign_prefix)),
         "the Connect-result store must be an assignment to the captured \
-         binding `{conn_name}` — parking or shadow-declaring it strands the \
+         binding `{conn_name}` - parking or shadow-declaring it strands the \
          closure's upvalue at nil:\n{out}"
     );
 }
@@ -225,7 +225,7 @@ fn write_after_closeupvals_is_not_redirected() {
             !out.lines()
                 .any(|l| l.trim_start().starts_with(&assign_prefix)),
             "a write AFTER the CLOSEUPVALS is a rebindable slot, not the \
-             captured variable — it must not be forced into `{conn_name}`:\n{out}"
+             captured variable - it must not be forced into `{conn_name}`:\n{out}"
         );
     }
 }

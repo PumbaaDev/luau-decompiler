@@ -1,29 +1,96 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
+use std::borrow::Cow;
+
+use crate::limits::{self, BoundedWriter};
 use crate::parser::opcodes::{builtin_name, LuauOpcode};
 use crate::parser::types::*;
 
-/// Disassemble an entire chunk into human-readable text
-pub fn disassemble(chunk: &Chunk, show_debug: bool) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "; Luau bytecode v{} | {} protos | {} strings\n\n",
-        chunk.version,
-        chunk.protos.len(),
-        chunk.strings.len()
-    ));
+/// Longest preview of one string constant or name. A chunk can reference one
+/// huge string from every instruction, so no line may copy it whole.
+pub(crate) const PREVIEW_MAX_BYTES: usize = 256;
 
-    for (i, proto) in chunk.protos.iter().enumerate() {
-        let is_main = i == chunk.main_proto as usize;
-        disassemble_proto(&mut out, chunk, proto, i, is_main, show_debug);
-        out.push('\n');
+/// Last line of a listing that was cut by the output or work limit.
+const TRUNCATED: &str = "; [TRUNCATED] listing stopped at the output or work limit\n";
+
+/// `text`, or its start followed by `...`, at most [`PREVIEW_MAX_BYTES`] long.
+pub(crate) fn preview(text: &str) -> Cow<'_, str> {
+    if text.len() <= PREVIEW_MAX_BYTES {
+        return Cow::Borrowed(text);
     }
-    out
+    let mut end = PREVIEW_MAX_BYTES - 3;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}...", &text[..end]))
+}
+
+/// A listing that stops growing at `max_output_bytes` or when the work budget
+/// trips, and says so.
+struct Listing {
+    out: String,
+    used: BoundedWriter,
+    limit: usize,
+    stopped: bool,
+}
+
+impl Listing {
+    fn new(limit: usize) -> Self {
+        Self {
+            out: String::new(),
+            used: BoundedWriter::new(limit.saturating_sub(TRUNCATED.len())),
+            limit,
+            stopped: false,
+        }
+    }
+
+    /// Append `text` whole, or stop the listing. `false` once stopped.
+    fn push(&mut self, text: &str) -> bool {
+        if !self.stopped && (limits::budget_tick().is_err() || self.used.push_str(text).is_err()) {
+            self.stopped = true;
+        }
+        if !self.stopped {
+            self.out.push_str(text);
+        }
+        !self.stopped
+    }
+
+    fn finish(mut self) -> String {
+        if self.stopped && self.out.len() + TRUNCATED.len() <= self.limit {
+            self.out.push_str(TRUNCATED);
+        }
+        self.out
+    }
+}
+
+/// Disassemble an entire chunk into human-readable text
+///
+/// Bounded by the current [`limits::DecodeLimits::max_output_bytes`] and work
+/// budget: a listing that hits either ends with a `[TRUNCATED]` line.
+pub fn disassemble(chunk: &Chunk, show_debug: bool) -> String {
+    limits::with_ambient_budget(|| {
+        let mut out = Listing::new(limits::current_limits().max_output_bytes);
+        out.push(&format!(
+            "; Luau bytecode v{} | {} protos | {} strings\n\n",
+            chunk.version,
+            chunk.protos.len(),
+            chunk.strings.len()
+        ));
+
+        for (i, proto) in chunk.protos.iter().enumerate() {
+            let is_main = i == chunk.main_proto as usize;
+            disassemble_proto(&mut out, chunk, proto, i, is_main, show_debug);
+            if !out.push("\n") {
+                break;
+            }
+        }
+        out.finish()
+    })
 }
 
 fn disassemble_proto(
-    out: &mut String,
+    out: &mut Listing,
     chunk: &Chunk,
     proto: &Proto,
     index: usize,
@@ -36,13 +103,13 @@ fn disassemble_proto(
             .as_deref()
             .unwrap_or(if is_main { "<main>" } else { "<anonymous>" });
 
-    out.push_str(&format!(
+    out.push(&format!(
         "; === Proto {} \"{}\" {} ===\n",
         index,
-        name,
+        preview(name),
         if is_main { "(main)" } else { "" }
     ));
-    out.push_str(&format!(
+    out.push(&format!(
         "; params={} stack={} upvalues={} vararg={} line={}\n",
         proto.num_params,
         proto.max_stack_size,
@@ -53,18 +120,20 @@ fn disassemble_proto(
 
     // Constants
     if !proto.constants.is_empty() {
-        out.push_str(&format!("; constants ({}):\n", proto.constants.len()));
+        out.push(&format!("; constants ({}):\n", proto.constants.len()));
         for (i, k) in proto.constants.iter().enumerate() {
-            out.push_str(&format!(";   K{}: {}\n", i, k.display(&chunk.strings)));
+            if !out.push(&format!(";   K{}: {}\n", i, constant_preview(k, &chunk.strings))) {
+                return;
+            }
         }
     }
 
     // Child protos
     if !proto.child_protos.is_empty() {
-        out.push_str(&format!("; child protos: {:?}\n", proto.child_protos));
+        out.push(&format!("; child protos: {:?}\n", proto.child_protos));
     }
 
-    out.push('\n');
+    out.push("\n");
 
     // Instructions
     let code = &proto.code;
@@ -101,14 +170,16 @@ fn disassemble_proto(
 
         let desc = format_instruction(proto, &chunk.strings, op, a, b, c, d, e, aux);
         let raw_byte = insn_op(insn);
-        out.push_str(&format!(
+        if !out.push(&format!(
             "  {:>4}: [0x{:02X}] {}{:<16} {}\n",
             pc,
             raw_byte,
             line_str,
             op.name(),
             desc
-        ));
+        )) {
+            return;
+        }
 
         pc += 1;
         if op.has_aux() {
@@ -118,7 +189,7 @@ fn disassemble_proto(
     }
 }
 
-fn format_instruction(
+pub(crate) fn format_instruction(
     proto: &Proto,
     strings: &[String],
     op: LuauOpcode,
@@ -507,12 +578,30 @@ fn format_instruction(
     }
 }
 
+/// [`Constant::display`] with every string cut to a preview.
+fn constant_preview(k: &Constant, strings: &[String]) -> String {
+    match k {
+        Constant::String(s) => format!(
+            "\"{}\"",
+            preview(&preview(s).replace('\\', "\\\\").replace('"', "\\\""))
+        ),
+        Constant::Import(path) => {
+            let parts: Vec<Cow<'_, str>> = decode_import(*path)
+                .iter()
+                .filter_map(|&id| strings.get(id as usize).map(|s| preview(s)))
+                .collect();
+            preview(&parts.join(".")).into_owned()
+        }
+        other => other.display(strings),
+    }
+}
+
 fn const_str(proto: &Proto, idx: u32) -> String {
     proto
         .constants
         .get(idx as usize)
         .map(|k| match k {
-            Constant::String(s) => format!("\"{}\"", s),
+            Constant::String(s) => format!("\"{}\"", preview(s)),
             Constant::Number(n) => {
                 if *n == (*n as i64) as f64 && n.is_finite() {
                     format!("{}", *n as i64)
@@ -538,21 +627,21 @@ fn const_str_or_string(proto: &Proto, strings: &[String], idx: u32) -> String {
     // Primary: proto.constants with 0-based indexing (matches Luau VM: VM_KV(aux))
     if let Some(k) = proto.constants.get(idx as usize) {
         return match k {
-            Constant::String(s) => format!("\"{}\"", s),
+            Constant::String(s) => format!("\"{}\"", preview(s)),
             _ => const_str(proto, idx),
         };
     }
 
     // Fallback 1: chunk.strings with 0-based indexing
     if let Some(s) = strings.get(idx as usize) {
-        return format!("\"{}\"", s);
+        return format!("\"{}\"", preview(s));
     }
 
     // Fallback 2: proto.constants with 1-based indexing (idx-1)
     if idx > 0 {
         if let Some(k) = proto.constants.get((idx as usize) - 1) {
             if let Constant::String(s) = k {
-                return format!("\"{}\"", s);
+                return format!("\"{}\"", preview(s));
             }
         }
     }
@@ -560,7 +649,7 @@ fn const_str_or_string(proto: &Proto, strings: &[String], idx: u32) -> String {
     // Fallback 3: chunk.strings with 1-based indexing (idx-1)
     if idx > 0 {
         if let Some(s) = strings.get((idx as usize) - 1) {
-            return format!("\"{}\"", s);
+            return format!("\"{}\"", preview(s));
         }
     }
 
@@ -571,4 +660,19 @@ fn pc_placeholder() -> i32 {
     // Used as a placeholder since we don't have actual PC in the format function
     // The actual target address should be computed by the caller
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_are_short_and_cut_on_a_char_boundary() {
+        assert_eq!(preview("abc"), "abc");
+        let long = "\u{e9}".repeat(4000);
+        let cut = preview(&long);
+        assert!(cut.len() <= PREVIEW_MAX_BYTES && cut.ends_with("..."));
+        let quoted = constant_preview(&Constant::String("\"".repeat(4000)), &[]);
+        assert!(quoted.len() <= PREVIEW_MAX_BYTES + 2, "{}", quoted.len());
+    }
 }

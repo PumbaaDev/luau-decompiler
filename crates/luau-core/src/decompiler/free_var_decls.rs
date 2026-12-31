@@ -4,7 +4,7 @@
 //! Declare captured upvalues that no scope ever declares.
 //!
 //! ── THE BUG ─────────────────────────────────────────────────────────────
-//! Measured on a 1,273-file corpus: **556 files, 2,118 occurrences** — 98.8%
+//! Measured on a 1,273-file corpus: **556 files, 2,118 occurrences** - 98.8%
 //! of every provably-wrong defect found. One root cause, hit repeatedly.
 //!
 //! A closure that captures a parent local gets the reference but never the
@@ -40,11 +40,11 @@
 //! ── WHY THIS IS SOUND ───────────────────────────────────────────────────
 //! The pass only declares a name when ALL of these hold:
 //!
-//!   1. it is an assignment target somewhere in the chunk — a name that is
+//!   1. it is an assignment target somewhere in the chunk - a name that is
 //!      only ever *read* is far more likely a global we do not know about,
 //!      and declaring it would shadow that global to nil, which is a
 //!      regression rather than a fix;
-//!   2. no scope binds it — not a local, parameter, loop variable, or
+//!   2. no scope binds it - not a local, parameter, loop variable, or
 //!      function name anywhere in the chunk;
 //!   3. it is not a known Luau or Roblox global.
 //!
@@ -156,7 +156,7 @@ pub(crate) fn is_known_global(name: &str) -> bool {
 /// Is this a name the decompiler invented, rather than one recovered from
 /// debug info or the constant table?
 ///
-/// Matches `v0`, `v30`, `upval_3`, `cap_1`, `arg_2` — shapes no real Luau or
+/// Matches `v0`, `v30`, `upval_3`, `cap_1`, `arg_2` - shapes no real Luau or
 /// Roblox global ever has. That matters: a read-only name of this shape is
 /// provably ours, so declaring it cannot shadow anything that exists.
 fn is_generated_name(name: &str) -> bool {
@@ -177,14 +177,14 @@ fn is_generated_name(name: &str) -> bool {
 struct Scan {
     bound: BTreeSet<String>,
     assigned: BTreeSet<String>,
-    /// Read but never written. Only actionable for generated names — see
+    /// Read but never written. Only actionable for generated names - see
     /// [`is_generated_name`].
     read: BTreeSet<String>,
     /// Read at least once OUTSIDE any closure body.
     ///
     /// This is the discriminant that separates a genuine captured upvalue from
     /// a value the lifter dropped. A capture, by definition, is a reference
-    /// from inside a nested function to a name in an enclosing scope — so a
+    /// from inside a nested function to a name in an enclosing scope - so a
     /// real capture is read INSIDE a closure. A name read at chunk top level
     /// that nothing ever assigns is not a capture; it is a hole.
     ///
@@ -206,16 +206,16 @@ pub fn declare_free_vars(body: &mut Vec<Stat>, globals: &std::collections::HashS
 
     // Two sources, with deliberately different admission rules.
     //
-    //   assigned  — any name written but never bound. Writing to an
+    //   assigned  - any name written but never bound. Writing to an
     //               undeclared name is an upvalue whose declaration was lost.
     //
-    //   read-only — ONLY names the decompiler invented (`v30`, `upval_3`).
+    //   read-only - ONLY names the decompiler invented (`v30`, `upval_3`).
     //               An upvalue a closure merely reads is still an upvalue,
     //               and this is the majority case: the first version of this
     //               pass skipped all read-only names and left 48 of 53
     //               defects standing. But an unrecognised name that is only
     //               read could be a real global, and declaring that would
-    //               shadow it to nil — turning working output into broken
+    //               shadow it to nil - turning working output into broken
     //               output. Restricting to generated shapes removes that
     //               risk entirely, since nothing real is ever named `v30`.
     let mut free: BTreeSet<String> = scan
@@ -239,7 +239,7 @@ pub fn declare_free_vars(body: &mut Vec<Stat>, globals: &std::collections::HashS
     //   * a value the lifter dropped                          -> declaring is WRONG
     //
     // The second case is worse than the defect it replaces, because it is
-    // silent. `undefined_local` cannot see it — the name IS declared — so the
+    // silent. `undefined_local` cannot see it - the name IS declared - so the
     // output parses while every use evaluates to nil.
     //
     // Measured cost of getting this wrong: on a 628-script corpus a check that
@@ -254,13 +254,13 @@ pub fn declare_free_vars(body: &mut Vec<Stat>, globals: &std::collections::HashS
     //         Honey.Count = v12      -- declared at chunk top, never assigned
     //     end
     //
-    // — so 25 badge counts silently became nil.
+    // - so 25 badge counts silently became nil.
     //
     // ── THE DISCRIMINANT ────────────────────────────────────────────────
     // A capture is BY DEFINITION a reference from inside a nested function to a
     // name in an enclosing scope. So a real capture is read INSIDE a closure.
     // A generated name read at chunk top level that nothing ever assigns is not
-    // a capture — it is a hole where the lifter dropped a value.
+    // a capture - it is a hole where the lifter dropped a value.
     //
     // Declaring holes hides them. Leaving them undeclared keeps them visible to
     // `undefined_local`, which is the honest outcome: still broken, but broken
@@ -585,6 +585,7 @@ pub(super) fn count_name_stat(stat: &Stat, name: &str) -> usize {
 
 pub(super) fn count_name_expr(expr: &Expr, name: &str) -> usize {
     match expr {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).map(|v| count_name_expr(v, name)).sum(),
         Expr::Name(n) => usize::from(n == name),
         Expr::Field { object, .. } => count_name_expr(object, name),
         Expr::Index { object, key } => count_name_expr(object, name) + count_name_expr(key, name),
@@ -649,7 +650,7 @@ fn scan_stat(stat: &Stat, out: &mut Scan) {
             for t in targets {
                 // A bare `Name` target is an assignment to that identifier.
                 // `a.b = x` and `a[k] = x` assign to a FIELD of `a`, which
-                // still requires `a` to exist — recorded as a read below.
+                // still requires `a` to exist - recorded as a read below.
                 if let Expr::Name(n) = t {
                     out.assigned.insert(n.clone());
                 } else {
@@ -733,8 +734,9 @@ fn scan_stat(stat: &Stat, out: &mut Scan) {
 
 fn scan_expr(expr: &Expr, out: &mut Scan) {
     match expr {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).for_each(|v| scan_expr(v, out)),
         // Reads are recorded separately from writes. They are only ever
-        // actionable for decompiler-generated names — see the admission
+        // actionable for decompiler-generated names - see the admission
         // rules in `declare_free_vars`.
         Expr::Name(n) => {
             out.read.insert(n.clone());
@@ -837,7 +839,7 @@ mod tests {
         assert!(matches!(&body[0], Stat::Local { names, .. } if names == &vec!["v7".to_string()]));
     }
 
-    /// Writing to a real global must NOT be shadowed — that would turn
+    /// Writing to a real global must NOT be shadowed - that would turn
     /// working output into broken output.
     #[test]
     fn never_shadows_known_globals() {
@@ -853,7 +855,7 @@ mod tests {
         );
     }
 
-    /// An UNRECOGNISED name that is only read is left alone — it may be a
+    /// An UNRECOGNISED name that is only read is left alone - it may be a
     /// global we do not know about, and declaring it would shadow it to nil.
     #[test]
     fn unknown_read_only_name_is_left_alone() {
@@ -871,8 +873,8 @@ mod tests {
 
     // ── Read-only generated names: WHERE the read happens decides ─────────
     //
-    // These two tests differ in exactly one thing — whether the read sits
-    // inside a closure — and they must disagree about the outcome. That
+    // These two tests differ in exactly one thing - whether the read sits
+    // inside a closure - and they must disagree about the outcome. That
     // difference IS the pass's central judgement, so it is pinned from both
     // sides.
     //
@@ -880,7 +882,7 @@ mod tests {
     // `undefined_local` from 48 to 0 and was reported as a fix; it was
     // masking. The check that free_var_decls cannot hide from
     // (`declared_never_assigned`) later put the corpus clean rate at 13.7%,
-    // not the 94.9% claimed while the masking was in place — 532 of 628 files
+    // not the 94.9% claimed while the masking was in place - 532 of 628 files
     // carried values that were declared and then never assigned.
 
     /// A generated name read ONLY from inside a closure is a captured upvalue
@@ -904,17 +906,17 @@ mod tests {
             declared,
             vec!["v30".to_string()],
             "a name referenced from inside a nested function, and bound by no \
-             scope, is a capture — declaring it is the whole point of the pass"
+             scope, is a capture - declaring it is the whole point of the pass"
         );
     }
 
-    /// The same name read at chunk top level is NOT a capture — a capture is by
+    /// The same name read at chunk top level is NOT a capture - a capture is by
     /// definition a reference from inside a nested function. It is a hole where
     /// the lifter dropped a value, and it must stay undeclared so
     /// `undefined_local` keeps reporting it.
     ///
     /// Declaring it would be worse than the defect it replaces, because the
-    /// output would parse while every use evaluated to nil — silently.
+    /// output would parse while every use evaluated to nil - silently.
     #[test]
     fn generated_name_read_at_top_level_stays_undeclared() {
         let mut body = vec![Stat::Local {
@@ -928,7 +930,7 @@ mod tests {
         let declared = declare_free_vars(&mut body, &std::collections::HashSet::new());
         assert!(
             declared.is_empty(),
-            "declared {:?} — a top-level read-only name is a dropped value, not \
+            "declared {:?} - a top-level read-only name is a dropped value, not \
              a capture. Declaring it hides the defect instead of fixing it.",
             declared
         );

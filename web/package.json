@@ -1,0 +1,42 @@
+{
+  "name": "luau-playground",
+  "private": true,
+  "version": "0.4.0",
+  "license": "AGPL-3.0-only",
+  "author": "PumbaaDev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PumbaaDev/luau-decompiler.git",
+    "directory": "web"
+  },
+  "homepage": "https://github.com/PumbaaDev/luau-decompiler",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "tsc": "tsc --noEmit",
+    "samples": "node scripts/build_samples.mjs",
+    "test": "node --test scripts/test_abi.mjs scripts/test_modes.mjs",
+    "mock": "node scripts/mock_server.mjs"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6",
+    "@codemirror/language": "^6",
+    "@codemirror/search": "^6",
+    "@codemirror/state": "^6",
+    "@codemirror/view": "^6",
+    "@lezer/highlight": "^1",
+    "d3-selection": "^3",
+    "d3-zoom": "^3",
+    "elkjs": "^0.9.3",
+    "preact": "^10"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2",
+    "@types/d3-selection": "^3",
+    "@types/d3-zoom": "^3",
+    "typescript": "^5",
+    "vite": "^6"
+  }
+}

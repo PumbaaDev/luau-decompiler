@@ -17,7 +17,7 @@
 //! ```
 //!
 //! The B0.52 guard skipped the store whenever the destination register was
-//! declared, non-empty, and not currently an upvalue alias — leaving stale
+//! declared, non-empty, and not currently an upvalue alias - leaving stale
 //! expressions in R0/R1. The CALL then lifted as `(X < Y)(X)`, a statement
 //! beginning with `(`, which the Luau compiler rejects as ambiguous syntax.
 //! Same signature in 5 more corpus files (bases like `(new74 + new74)`,
@@ -71,7 +71,7 @@ fn insn_abc(op: u8, a: u8, b: u8, c: u8) -> u32 {
 ///
 /// The comparison reads R1/R2 while landing in R0, so `store_complex` keeps
 /// it inline (no self-mutation). If pc 15 is then dropped, the CALL lifts the
-/// stale parenthesized comparison as its callee — the compile-gate shape.
+/// stale parenthesized comparison as its callee - the compile-gate shape.
 fn make_repro_chunk() -> Chunk {
     let code = vec![
         insn_abc(OP_GETUPVAL, 0, 1, 0),
@@ -123,7 +123,7 @@ fn make_repro_chunk() -> Chunk {
     }
 }
 
-/// No emitted statement may begin with `(` — that is precisely the shape the
+/// No emitted statement may begin with `(` - that is precisely the shape the
 /// Luau compiler rejects ("ambiguous syntax") and it can only arise here if a
 /// GETUPVAL was dropped and the CALL read a stale parenthesized expression.
 #[test]

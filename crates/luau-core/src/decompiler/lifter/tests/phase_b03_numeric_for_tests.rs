@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.3 regression tests — lifter-only numeric-for reconstruction.
+//! Phase B0.3 regression tests - lifter-only numeric-for reconstruction.
 //!
 //! These tests lock in the Luau v6 FORNPREP register layout:
 //!     R(A+0) = limit
@@ -361,7 +361,7 @@ fn nested_for_inner_body_references_both_loop_variables() {
 }
 
 /// Descending-step numeric-for (mirrors what `numeric_for_step` would
-/// look like BEFORE the compiler unrolls it — useful for locking in
+/// look like BEFORE the compiler unrolls it - useful for locking in
 /// step extraction, since step=-1 lives at R(A+1)).
 ///
 /// ```lua
@@ -419,7 +419,7 @@ fn descending_for_preserves_negative_step() {
 }
 
 // ────────────────────────────────────────────────────────────────────────
-// Phase B0.5 regression tests — extended body sub-structuring.
+// Phase B0.5 regression tests - extended body sub-structuring.
 //
 // Two targeted shapes:
 //   (A) `for k, v in ... do` nested inside `for i = ... do`
@@ -433,7 +433,7 @@ fn descending_for_preserves_negative_step() {
 //   (B) A forward conditional jump whose target crosses a nested
 //       for-loop inside a numeric-for body now surfaces as a real
 //       `Stat::If` wrapping a nested for-loop, instead of a spurious
-//       `if cond then break end` (the B0.4 failure mode — the structurer
+//       `if cond then break end` (the B0.4 failure mode - the structurer
 //       sliced the Linear range on the inner FORNPREP and the
 //       conditional's target ended up past the Linear segment end,
 //       causing `lift_instruction_range`'s "forward jump beyond range"
@@ -451,7 +451,7 @@ const OP_JUMPIFLE: u8 = 28;
 const OP_GETIMPORT: u8 = 12;
 
 /// Builds FORGLOOP AUX: low 24 bits = nresults (loop var count).
-/// Bit 31 = inext flag (we leave it off — plain FORGPREP form).
+/// Bit 31 = inext flag (we leave it off - plain FORGPREP form).
 fn forgloop_aux(nresults: u32) -> u32 {
     nresults & 0x7FFFFFFF
 }
@@ -717,14 +717,14 @@ fn b05_numfor_in_if_in_numfor_emits_two_numeric_fors_wrapped_in_if() {
     // target > end (11) and falls into the "forward jump beyond range"
     // branch, which in a loop context emits `if cond then break end`.
     // Final output: outer for-loop body contains a SPURIOUS break
-    // followed by the inner for-loop — semantically wrong.
+    // followed by the inner for-loop - semantically wrong.
     //
     // Phase B0.5 fix: extend `structure_numeric_for_body` to recognize
     // forward conditional jumps whose target range contains a nested
     // for-loop. Emit a new `Region::InlineIfThenInLoop` that wraps the
     // nested body (Linear + NumericFor/GenericFor). The lifter extracts
     // the condition via `extract_branch_condition` and emits a real
-    // `Stat::If` containing the inner for-loop — no spurious breaks.
+    // `Stat::If` containing the inner for-loop - no spurious breaks.
     let chunk = build_numfor_in_if_in_numfor();
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
@@ -798,7 +798,7 @@ fn b05_nested_numeric_for_still_works() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Phase B0.6 — generic-for body sub-structuring.
+// Phase B0.6 - generic-for body sub-structuring.
 //
 // Mirror of Phase B0.4/B0.5 for the GenericFor case. Before B0.6,
 // `Region::GenericFor` used `lift_instruction_range` for its body,
@@ -806,7 +806,7 @@ fn b05_nested_numeric_for_still_works() {
 // match arm for any nested for-loops and silently dropped them.
 //
 // These tests cover:
-//   1. Nested `for i = ...` inside `for k, v in ...` (Shape C — mirror of B0.4)
+//   1. Nested `for i = ...` inside `for k, v in ...` (Shape C - mirror of B0.4)
 //   2. Nested `for k2, v2 in ...` inside `for k, v in ...` (Shape D)
 //
 // ─────────────────────────────────────────────────────────────────────
@@ -938,10 +938,10 @@ fn b06_genfor_nested_in_numfor_still_works() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Phase B0.7 — `absorb_iterator_setup` multi-iterator fallback.
+// Phase B0.7 - `absorb_iterator_setup` multi-iterator fallback.
 //
 // Root cause: Pre-B0.7, `absorb_iterator_setup` returned a single
-// `Expr` — either the absorbed call result (common shape:
+// `Expr` - either the absorbed call result (common shape:
 // `local v = pairs(t); FORGPREP`) or a bare `reg_expr(regs, a)` when
 // absorption failed. For `for k, v in next, t do` / `for k, v in f, s do`
 // style source, the Luau compiler compiles the three-value iterator
@@ -949,7 +949,7 @@ fn b06_genfor_nested_in_numfor_still_works() {
 // (or MOVE + MOVE + LOADNIL), with NO preceding CALL. The old
 // fallback only carried R(A) (the generator) through, so the state
 // register was lost entirely, rendering `for k, v in next do`
-// (wrong — no table argument).
+// (wrong - no table argument).
 //
 // Phase B0.7 fix: `absorb_iterator_setup` now returns `Vec<Expr>`.
 // On fallback, it builds an explicit 1..=3 element iterator tuple
@@ -1009,12 +1009,12 @@ fn find_genfor_iterators_len(stmts: &[Stat]) -> Option<usize> {
     None
 }
 
-/// Build the bytecode for (Shape E — B0.7):
+/// Build the bytecode for (Shape E - B0.7):
 ///
 /// A synthetic `for k, v in arg0, arg1 do sum = sum + v end` where the
 /// iterator triple is placed directly into R3/R4/R5 via MOVE+MOVE+LOADNIL
 /// with no preceding CALL. This mirrors the compiler output for
-/// `for k, v in next, t do` — the key property is that **no Stat** is
+/// `for k, v in next, t do` - the key property is that **no Stat** is
 /// emitted between function entry and FORGPREP (LOADN for Number,
 /// MOVE of a Name, and LOADNIL are all inlinable stores), so the
 /// `absorb_iterator_setup` `stmts.last()` path takes the None branch
@@ -1022,7 +1022,7 @@ fn find_genfor_iterators_len(stmts: &[Stat]) -> Option<usize> {
 ///
 /// IMPORTANT: This fixture uses 2 params (R0=arg0, R1=arg1) and MOVEs
 /// them into DISTINCT iterator registers (R3=arg0, R4=arg1), so that
-/// Phase B0.8's same-Name dedup does NOT fire — this is intentional,
+/// Phase B0.8's same-Name dedup does NOT fire - this is intentional,
 /// as the test exercises the genuine multi-iterator case where the
 /// generator and state hold DIFFERENT names.
 ///
@@ -1040,7 +1040,7 @@ fn find_genfor_iterators_len(stmts: &[Stat]) -> Option<usize> {
 ///   2: MOVE     R4, R1         (state = arg1;     Name → propagate, no stmt)
 ///   3: LOADNIL  R5             (control = nil;    inlinable → no stmt)
 ///   4: FORGPREP A=3, D=+1      (loop_pc = 4 + 1 + 1 = 6)
-///   5: ADD      R2, R2, R7     (sum = sum + v; body — R7 = loop var v)
+///   5: ADD      R2, R2, R7     (sum = sum + v; body - R7 = loop var v)
 ///   6: FORGLOOP A=3, D=-2      (back to pc 5)
 ///   7: AUX      nresults = 2
 ///   8: RETURN   R2..R2
@@ -1066,7 +1066,7 @@ fn b07_forgprep_without_preceding_call_emits_multi_iterator() {
     // Pre-B0.7 behavior: `absorb_iterator_setup` returned a single
     // `Expr`. When no preceding CALL was available to absorb, it
     // fell through to `reg_expr(regs, a)` and returned ONLY the
-    // generator register — losing the state register entirely.
+    // generator register - losing the state register entirely.
     // Source output: `for k, v in arg0 do end` (wrong: missing
     // state argument).
     //
@@ -1075,13 +1075,13 @@ fn b07_forgprep_without_preceding_call_emits_multi_iterator() {
     // explicit iterator tuple, trimming trailing Nil/Unknown.
     // This fixture uses 2 DISTINCT params (R0=arg0, R1=arg1):
     //   regs[3] = Name("arg0") [generator]
-    //   regs[4] = Name("arg1") [state — DIFFERENT name]
-    //   regs[5] = Nil          [control — trimmed]
+    //   regs[4] = Name("arg1") [state - DIFFERENT name]
+    //   regs[5] = Nil          [control - trimmed]
     // Phase B0.8 dedup does NOT fire (arg0 ≠ arg1).
     // Result: iterators = [arg0, arg1] (len == 2).
     //
     // Expected output shape: `for <var1>, <var2> in arg0, arg1 do ... end`
-    // — the comma between the two iterators is the smoking gun that
+    // - the comma between the two iterators is the smoking gun that
     // the multi-iter fallback fired.
     let chunk = build_forgprep_without_preceding_call();
     let mut ctx = DecompileContext::new(&chunk);
@@ -1109,7 +1109,7 @@ fn b07_forgprep_without_preceding_call_emits_multi_iterator() {
 fn b07_forgprep_without_preceding_call_end_to_end_source() {
     // End-to-end source check for the Phase B0.7 fix.
     //
-    // The rendered source must contain `for ... in <x>, <y> do` — the
+    // The rendered source must contain `for ... in <x>, <y> do` - the
     // comma between the iterators proves the multi-iterator fallback
     // produced a Vec with >= 2 elements (the old single-Expr fallback
     // would render as `for ... in <x> do`, no comma).
@@ -1151,7 +1151,7 @@ fn b07_forgprep_without_preceding_call_end_to_end_source() {
     );
 }
 
-/// Build the bytecode for (Shape F — B0.7 filter test):
+/// Build the bytecode for (Shape F - B0.7 filter test):
 ///
 /// Like Shape E but with a NEWCLOSURE at R4 referencing a non-existent
 /// child proto (D=16), which the lifter compiles into an
@@ -1178,7 +1178,7 @@ fn b07_forgprep_without_preceding_call_end_to_end_source() {
 /// PC layout (2 params: R0=arg0, R1=arg1):
 ///   0: LOADN       R2, 0
 ///   1: MOVE        R3, R0      (generator = arg0)
-///   2: MOVE        R4, R1      (state     = arg1 — DIFFERENT name)
+///   2: MOVE        R4, R1      (state     = arg1 - DIFFERENT name)
 ///   3: NEWCLOSURE  R5 D=16     (control   = unresolved closure placeholder)
 ///   4: FORGPREP    A=3 D=+1    (loop_pc = 4+1+1 = 6)
 ///   5: ADD         R2, R2, R7
@@ -1215,7 +1215,7 @@ fn b07_fallback_rejects_function_placeholder_in_control_slot() {
     // With the whitelist (Name/Field/Index/Call/MethodCall/Varargs
     // only), Expr::Function is rejected. The fixture has R[A]=arg0
     // and R[A+1]=arg1 (DIFFERENT names), so B0.8 dedup does not
-    // fire — the state survives. Only the closure at R[A+2] is
+    // fire - the state survives. Only the closure at R[A+2] is
     // trimmed, leaving exactly 2 iterators: [arg0, arg1].
     let chunk = build_forgprep_with_unresolved_closure_control();
     let mut ctx = DecompileContext::new(&chunk);
@@ -1226,7 +1226,7 @@ fn b07_fallback_rejects_function_placeholder_in_control_slot() {
     assert_eq!(
         iterators_len, 2,
         "B0.7 filter: Function placeholder at control slot must be \
-         rejected by the whitelist — expected exactly 2 iterators \
+         rejected by the whitelist - expected exactly 2 iterators \
          (generator + state with different names), got {}:\n{:#?}",
         iterators_len, stmts,
     );
@@ -1261,7 +1261,7 @@ fn b07_pairs_call_absorption_still_works() {
     // Phase B0.7 must NOT regress the common absorption path. When
     // a CALL precedes FORGPREP (e.g. `local v = pairs(t); FORGPREP`),
     // the absorbed call expression must still be the ONLY iterator
-    // — not a 3-element tuple of `[call, state_garbage, control_garbage]`.
+    // - not a 3-element tuple of `[call, state_garbage, control_garbage]`.
     //
     // Re-runs the exact Shape-A fixture from Phase B0.5.
     let chunk = build_genfor_in_numfor();
@@ -1271,12 +1271,12 @@ fn b07_pairs_call_absorption_still_works() {
     let iterators_len = find_genfor_iterators_len(&stmts)
         .expect("B0.7: Shape-A fixture must still produce a Stat::GenericFor");
     // Shape-A fixture uses `MOVE R5, R0 ; LOADNIL R6 ; LOADNIL R7 ; FORGPREP`
-    // — there is no preceding CALL, so absorb fails and the fallback
+    // - there is no preceding CALL, so absorb fails and the fallback
     // runs. regs[5] = Name("arg0"), regs[6] = Nil, regs[7] = Nil.
     // Fallback result: iterators = [Name("arg0")] (Nil state is trimmed,
     // which also forces Nil control to be trimmed).
     //
-    // This is the single-iterator bare-name case — the old pre-B0.7
+    // This is the single-iterator bare-name case - the old pre-B0.7
     // behavior produced `for k, v in v5 do`, the B0.7 behavior now
     // produces `for k, v in arg0 do`. Both have a 1-element iter vec.
     assert_eq!(
@@ -1288,7 +1288,7 @@ fn b07_pairs_call_absorption_still_works() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Phase B0.8 — duplicate-Name dedup in GenericFor iterator fallback.
+// Phase B0.8 - duplicate-Name dedup in GenericFor iterator fallback.
 //
 // Root cause (observed on `06038f010d557365_10830b.luac`):
 // Both GETIMPORT R[A] and GETGLOBAL R[A+1] resolve to `Name("pairs")`
@@ -1299,14 +1299,14 @@ fn b07_pairs_call_absorption_still_works() {
 // Fix: in the fallback, if `regs[A+1]` is `Name(s)` and `regs[A]` is
 // also `Name(g)` where g == s, drop `regs[A+1]`. Symmetric check for
 // the control slot against both previous entries. This is scoped to
-// `Expr::Name` only — Field/Index/Call/MethodCall are not compared
+// `Expr::Name` only - Field/Index/Call/MethodCall are not compared
 // (no PartialEq on Expr; broader equality is out of scope for B0.8).
 //
 // The dedup MUST NOT fire on `Name("next"), Name("t")` or any pair of
 // different names (B0.7 primary fix must be preserved).
 // ─────────────────────────────────────────────────────────────────────
 
-/// Build the bytecode for (Shape G — B0.8 duplicate-dedup test):
+/// Build the bytecode for (Shape G - B0.8 duplicate-dedup test):
 ///
 /// Two GETIMPORT instructions both resolving to the same name ("pairs"),
 /// placed consecutively at R2 and R3, followed by LOADNIL at R4 and
@@ -1369,7 +1369,7 @@ fn b08_duplicate_name_in_state_slot_is_deduped() {
         .expect("B0.8: expected a Stat::GenericFor in lifted body");
     assert_eq!(
         iterators_len, 1,
-        "B0.8: duplicate-Name state must be deduped — expected 1 \
+        "B0.8: duplicate-Name state must be deduped - expected 1 \
          iterator (generator only), got {}:\n{:#?}",
         iterators_len, stmts,
     );
@@ -1401,14 +1401,14 @@ fn b08_duplicate_name_source_renders_without_comma() {
 #[test]
 fn b08_b07_next_t_fix_is_preserved() {
     // Phase B0.8 dedup must NOT fire when generator and state hold
-    // DIFFERENT names — this is the B0.7 primary fix pattern
+    // DIFFERENT names - this is the B0.7 primary fix pattern
     // (`for k, v in next, t do`) where the generator and state are
     // distinct identifiers.
     //
     // The Shape-E fixture (updated for B0.8 compatibility) uses 2 params:
     //   R[A  =3] = MOVE R3, R0  → Name("arg0")  (generator)
-    //   R[A+1=4] = MOVE R4, R1  → Name("arg1")  (state — DIFFERENT)
-    //   R[A+2=5] = LOADNIL R5   → Nil             (control — trimmed)
+    //   R[A+1=4] = MOVE R4, R1  → Name("arg1")  (state - DIFFERENT)
+    //   R[A+2=5] = LOADNIL R5   → Nil             (control - trimmed)
     //
     // arg0 ≠ arg1 → B0.8 same_name check returns false → dedup does
     // NOT fire → iterators = [arg0, arg1], len == 2.
@@ -1438,11 +1438,11 @@ fn b08_non_equal_names_are_preserved() {
     // This uses the `build_numfor_in_genfor` Shape-C fixture.  In that
     // fixture the outer FORGPREP (A=2) has:
     //   R2 = MOVE R2, R0     → Name("arg0")  (generator)
-    //   R3 = LOADNIL R3      → Nil             (state — trimmed by whitelist)
-    //   R4 = LOADNIL R4      → Nil             (control — trimmed)
+    //   R3 = LOADNIL R3      → Nil             (state - trimmed by whitelist)
+    //   R4 = LOADNIL R4      → Nil             (control - trimmed)
     //
     // So we get iterators = [Name("arg0")], len == 1 (Nil trimmed, not deduped).
-    // That's correct — no duplicate, no spurious trim. This is the "different
+    // That's correct - no duplicate, no spurious trim. This is the "different
     // non-Name state" guard.  The B0.8 dedup only fires on same-Name pairs,
     // never on Nil state.
     let chunk = build_numfor_in_genfor();
@@ -1487,7 +1487,7 @@ fn make_proto_with_import(
     }
 }
 
-/// Shape H — B0.9: GETIMPORT "pairs" + MOVE R[A+1],arg0 + LOADNIL R[A+2]
+/// Shape H - B0.9: GETIMPORT "pairs" + MOVE R[A+1],arg0 + LOADNIL R[A+2]
 ///           + FORGPREP A.
 ///
 /// ```lua
@@ -1524,7 +1524,7 @@ fn build_forgprep_pairs_fold() -> Chunk {
     ))
 }
 
-/// Shape I — B0.9: same as Shape H but with "ipairs" as the import name.
+/// Shape I - B0.9: same as Shape H but with "ipairs" as the import name.
 fn build_forgprep_ipairs_fold() -> Chunk {
     let code = vec![
         insn_ad(OP_LOADN, 1, 0),
@@ -1547,8 +1547,8 @@ fn build_forgprep_ipairs_fold() -> Chunk {
     ))
 }
 
-/// Shape J — B0.9: same structure but "next" as the import name.
-/// B0.9 must NOT fold "next" — `for k, v in next, t do` is valid Luau
+/// Shape J - B0.9: same structure but "next" as the import name.
+/// B0.9 must NOT fold "next" - `for k, v in next, t do` is valid Luau
 /// and `next(t)` has different semantics, so the tuple must be preserved.
 fn build_forgprep_next_no_fold() -> Chunk {
     let code = vec![
@@ -1576,7 +1576,7 @@ fn build_forgprep_next_no_fold() -> Chunk {
 
 #[test]
 fn b09_pairs_folds_to_call_syntax() {
-    // B0.9: Shape H — GETIMPORT "pairs" + MOVE arg0 → should fold to
+    // B0.9: Shape H - GETIMPORT "pairs" + MOVE arg0 → should fold to
     // [Call(Name("pairs"), [Name("arg0")])], i.e. iterators.len() == 1.
     let chunk = build_forgprep_pairs_fold();
     let mut ctx = DecompileContext::new(&chunk);
@@ -1594,7 +1594,7 @@ fn b09_pairs_folds_to_call_syntax() {
 #[test]
 fn b09_pairs_source_renders_as_call() {
     // B0.9: the rendered source for Shape H must contain `pairs(` in the
-    // `for ... in ... do` clause — never `pairs, arg0`.
+    // `for ... in ... do` clause - never `pairs, arg0`.
     let chunk = build_forgprep_pairs_fold();
     let mut ctx = DecompileContext::new(&chunk);
     let source = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
@@ -1621,7 +1621,7 @@ fn b09_pairs_source_renders_as_call() {
 
 #[test]
 fn b09_ipairs_folds_to_call_syntax() {
-    // B0.9: Shape I — GETIMPORT "ipairs" + MOVE arg0 → fold to
+    // B0.9: Shape I - GETIMPORT "ipairs" + MOVE arg0 → fold to
     // [Call(Name("ipairs"), [Name("arg0")])], len == 1.
     let chunk = build_forgprep_ipairs_fold();
     let mut ctx = DecompileContext::new(&chunk);
@@ -1638,7 +1638,7 @@ fn b09_ipairs_folds_to_call_syntax() {
 
 #[test]
 fn b09_next_is_not_folded() {
-    // B0.9: Shape J — GETIMPORT "next" + MOVE arg0 → must NOT fold.
+    // B0.9: Shape J - GETIMPORT "next" + MOVE arg0 → must NOT fold.
     // `for k, v in next, t do` is valid Luau; `next(t)` is semantically
     // different. The fold whitelist excludes "next".
     let chunk = build_forgprep_next_no_fold();
@@ -1649,14 +1649,14 @@ fn b09_next_is_not_folded() {
         .expect("B0.9: Shape J must produce a GenericFor statement");
     assert_eq!(
         iterators_len, 2,
-        "B0.9: `next, t` must NOT fold — must remain 2-iterator tuple, got len={}",
+        "B0.9: `next, t` must NOT fold - must remain 2-iterator tuple, got len={}",
         iterators_len,
     );
 }
 
 #[test]
 fn b09_arbitrary_fn_not_folded() {
-    // B0.9: Shape E (updated, distinct params arg0/arg1) — neither is in
+    // B0.9: Shape E (updated, distinct params arg0/arg1) - neither is in
     // the fold whitelist ["pairs", "ipairs"], so the tuple must survive.
     // This is also the B0.7 non-regression fixture.
     let chunk = build_forgprep_without_preceding_call();
@@ -1667,7 +1667,7 @@ fn b09_arbitrary_fn_not_folded() {
         .expect("B0.9: Shape-E (arg0 generator) must still produce GenericFor");
     assert_eq!(
         iterators_len, 2,
-        "B0.9: arbitrary function name (`arg0`) must NOT fold — \
+        "B0.9: arbitrary function name (`arg0`) must NOT fold - \
          only `pairs`/`ipairs` are whitelisted, got len={}",
         iterators_len,
     );
@@ -1707,7 +1707,7 @@ fn b09_b07_b08_wins_preserved() {
 
 // ─── Phase B0.10 tests ───────────────────────────────────────────────────
 
-// Phase B0.10 fixture — Shape K:
+// Phase B0.10 fixture - Shape K:
 // A simple GenericFor where the body accumulates `sum += k` (reads a loop var).
 //
 // ```lua
@@ -1735,7 +1735,7 @@ fn b09_b07_b08_wins_preserved() {
 //   2: LOADNIL R3           (state = nil)
 //   3: LOADNIL R4           (control = nil)
 //   4: FORGPREP A=2, D=+1   (loop_pc = 4+1+1 = 6)
-//   5: ADD   R1, R1, R5     (body: sum += k — writes R1, reads R5)
+//   5: ADD   R1, R1, R5     (body: sum += k - writes R1, reads R5)
 //   6: FORGLOOP A=2, D=-2   (back to PC=5)
 //   7: forgloop_aux(2)      (2 loop vars)
 //   8: RETURN R1, 2
@@ -1759,7 +1759,7 @@ fn build_forgprep_body_reads_loop_vars() -> Chunk {
     make_chunk(make_proto(code, 1, 8, "loop_body_reads_loop_vars"))
 }
 
-// Phase B0.10 fixture — Shape L:
+// Phase B0.10 fixture - Shape L:
 // Same shape as K but with DebugInfo providing original names "item"/"qty"
 // for the loop variable registers R5/R6.
 fn build_forgprep_body_with_debug_names() -> Chunk {
@@ -1803,7 +1803,7 @@ fn b10_genfor_loop_vars_seeded_in_body() {
     // Phase B0.10: loop variable registers (A+3, A+4) must be seeded into
     // `regs` after `var_names` is computed and before body lifting starts.
     // Without the seed, `reg_expr(regs, 5)` produces `v5` even though
-    // `Stat::GenericFor.vars` declares `k` — a header/body name mismatch.
+    // `Stat::GenericFor.vars` declares `k` - a header/body name mismatch.
     //
     // Shape K fixture: body ADD reads R5 (k) and R6 (v).
     // Asserts: source for-body must NOT contain raw register references
@@ -1820,7 +1820,7 @@ fn b10_genfor_loop_vars_seeded_in_body() {
     // The body expression must reference loop vars by name, not raw "v5"/"v6"
     assert!(
         !source.contains("v5") && !source.contains("v6"),
-        "B0.10 Shape-K: body must not reference raw register names v5/v6 — \
+        "B0.10 Shape-K: body must not reference raw register names v5/v6 - \
          loop var seeding failed. Got:\n{}",
         source
     );
@@ -1845,7 +1845,7 @@ fn b10_genfor_loop_vars_with_debug_names_in_body() {
     // them under those names, not as "v5"/"v6".
     //
     // Shape L fixture: R5 → "item", R6 → "qty" via debug info.
-    // The body ADD reads R5 and R6 — must appear as "item" and "qty".
+    // The body ADD reads R5 and R6 - must appear as "item" and "qty".
     let chunk = build_forgprep_body_with_debug_names();
     let mut ctx = DecompileContext::new(&chunk);
     let source = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
@@ -1933,8 +1933,8 @@ fn b10_b09_regression_genfor_absorption_still_works() {
 
 // ─── Phase B0.11 tests ───────────────────────────────────────────────────
 //
-// Phase B0.11 establishes that `ctx.reg_name(proto, reg, pc)` — which
-// already consults `proto.debug_info.locals` — correctly propagates
+// Phase B0.11 establishes that `ctx.reg_name(proto, reg, pc)` - which
+// already consults `proto.debug_info.locals` - correctly propagates
 // original local/parameter names to the decompiled output for all four
 // critical paths:
 //   1. Function parameters (seeded at lift_proto entry, PC=0)
@@ -1944,11 +1944,11 @@ fn b10_b09_regression_genfor_absorption_still_works() {
 //
 // All production Roblox corpus has debug_info=None (Roblox strips debug
 // info at compile time), so these tests exercise synthetic fixtures only.
-// Corpus impact of B0.11 is intentionally zero — the phase closes the
+// Corpus impact of B0.11 is intentionally zero - the phase closes the
 // documented gap and proves the pipeline is correct when debug info IS
 // present (e.g. local toolchain output or future Roblox debug builds).
 
-// Phase B0.11 fixture — Shape M:
+// Phase B0.11 fixture - Shape M:
 // Two-parameter function that sums player + score.
 // With debug info naming both parameters.
 //
@@ -1988,7 +1988,7 @@ fn build_param_debug_names() -> Chunk {
     make_chunk(make_proto_with_debug(code, 2, 3, "sum_debug", locals))
 }
 
-// Phase B0.11 fixture — Shape N:
+// Phase B0.11 fixture - Shape N:
 // GETIMPORT followed by CALL; debug_info names the CALL result register.
 //
 // ```lua
@@ -2002,7 +2002,7 @@ fn build_param_debug_names() -> Chunk {
 //   0: GETIMPORT R0, K[1]   (R0 = someFunc import)
 //   1: AUX (0x40000000)
 //   2: CALL R0, 1, 2        (result = someFunc(); B=1→0args, C=2→1result)
-//   3: ADD  R1, R0, R0      (R1 = result + result — reads R0 TWICE)
+//   3: ADD  R1, R0, R0      (R1 = result + result - reads R0 TWICE)
 //   4: RETURN R1, 2, 0
 //
 // The ADD reads R0 twice so count_name_reads("result") = 2 across the stmts,
@@ -2042,7 +2042,7 @@ fn build_call_result_debug_name() -> Chunk {
     })
 }
 
-// Phase B0.11 fixture — Shape O:
+// Phase B0.11 fixture - Shape O:
 // NumericFor with debug info naming the loop variable.
 // Same bytecode as build_numeric_for_simple but adds a DebugInfo entry
 // for the loop variable register R4 (= A+2 = 2+2, FORNPREP A=2).
@@ -2190,7 +2190,7 @@ fn b11_numfor_loop_var_from_debug_info() {
 
 #[test]
 fn b11_debug_scope_enforcement_write_site() {
-    // Phase B0.11: ctx.reg_name applies live-range enforcement — it returns the
+    // Phase B0.11: ctx.reg_name applies live-range enforcement - it returns the
     // debug name only when pc is in [start_pc, end_pc).  A CALL result at a PC
     // OUTSIDE the live range of a LocalVar for the same register must NOT use
     // that debug name.
@@ -2201,16 +2201,16 @@ fn b11_debug_scope_enforcement_write_site() {
     //   CALL at PC=5 (after a second GETIMPORT+CALL sequence) → no LocalVar at PC=5
     //     → ctx.reg_name(proto, 0, 5) → 5 NOT in [2,4) → fallback (not "result")
     //
-    // We verify: the debug name "result" appears exactly ONCE — from the first
-    // CALL — and not from the second CALL (which should use a synthesized name).
+    // We verify: the debug name "result" appears exactly ONCE - from the first
+    // CALL - and not from the second CALL (which should use a synthesized name).
     //
     // Code layout:
     //   0: GETIMPORT R0, K[1]   (load someFunc)
     //   1: AUX
-    //   2: CALL R0, 1, 2        (result = someFunc() — PC=2 in [2,4) → "result")
+    //   2: CALL R0, 1, 2        (result = someFunc() - PC=2 in [2,4) → "result")
     //   3: GETIMPORT R0, K[1]   (load someFunc again)
     //   4: AUX
-    //   5: CALL R0, 1, 2        (second call — PC=5 NOT in [2,4) → fallback)
+    //   5: CALL R0, 1, 2        (second call - PC=5 NOT in [2,4) → fallback)
     //   6: RETURN R0, 2
     let code = vec![
         insn_ad(OP_GETIMPORT, 0, 1),  // 0
@@ -2250,7 +2250,7 @@ fn b11_debug_scope_enforcement_write_site() {
         source
     );
     // The second CALL (PC=5, outside scope) must NOT re-use "result" as the
-    // local name — it should get a different synthesized name.
+    // local name - it should get a different synthesized name.
     // Count occurrences: exactly 1 "result" assignment expected.
     let assign_count = source.matches("result").count();
     // "result" appears in `local result = ...` (1 decl) and in `return result` (1 use)
@@ -2296,13 +2296,13 @@ fn b11_b10_loop_var_body_names_non_regress() {
 // ─── Phase B0.50 audit: debug_info.locals in production Roblox bytecode ──
 //
 // Phase B0.50 investigates whether production Roblox ModuleScripts retain
-// `debug_info.locals` — the Luau-compiler-emitted local-name table that
+// `debug_info.locals` - the Luau-compiler-emitted local-name table that
 // `ctx.reg_name` already consumes (per B0.11).  Direct corpus probe via
 // `/api/info` on 7 representative bytecode dumps (CameraInput,
 // CameraModule, ClickToMoveController, VRVehicleCamera, modulescript,
 // rbxcharsounds, vrnav) returns `has_debug_info=false` for all 550 protos.
 //
-// CONCLUSION (2026-04-15): production Roblox strips debug info — the
+// CONCLUSION (2026-04-15): production Roblox strips debug info - the
 // `debug_info.locals` wire-up in B0.11 is CORRECT but DORMANT on real
 // corpus.  No code change needed.  If/when Roblox ships a "debug build"
 // flag or local toolchain output lands in the corpus, names will flow
@@ -2317,7 +2317,7 @@ fn b11_b10_loop_var_body_names_non_regress() {
 fn b050_audit_parser_emits_debug_info_when_present_in_bytecode() {
     // Invariant: when a Proto is constructed with a populated DebugInfo,
     // its `debug_info` field is `Some(...)` and `locals` round-trips.
-    // This is the contract that `reg_name` relies on — if this test fails,
+    // This is the contract that `reg_name` relies on - if this test fails,
     // the decode path at parser/mod.rs:324-355 is broken.
     let locals = vec![
         LocalVar {
@@ -2356,8 +2356,8 @@ fn b050_audit_production_roblox_default_state_is_none() {
     // Invariant: the DEFAULT state of a Proto (constructed without debug
     // info) has `debug_info = None`.  This mirrors every production
     // Roblox ModuleScript probed on 2026-04-15 (7 corpus dumps, 550 protos,
-    // 0 with debug_info).  If this ever flips — e.g. because Roblox ships a
-    // debug build — the /api/info endpoint will reflect that and we'll
+    // 0 with debug_info).  If this ever flips - e.g. because Roblox ships a
+    // debug build - the /api/info endpoint will reflect that and we'll
     // want to revisit the reg_name pipeline empirically.
     let code = vec![insn_abc(OP_RETURN, 0, 1, 0)];
     let proto = make_proto(code, 0, 2, "audit_none");

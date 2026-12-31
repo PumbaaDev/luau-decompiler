@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C4 bonus — Konstant V2.1 crasher regression fixtures.
+//! Phase C4 bonus - Konstant V2.1 crasher regression fixtures.
 //!
 //! Konstant V2.1 (the decompiler this project aims to beat) is known to crash
 //! or emit `KONSTANTERROR`-style artifacts on a small set of specific input
 //! patterns.  This file locks in regression coverage for three of them:
 //!
-//!   F1 — `while true do x() break end` followed by a trailing assignment.
+//!   F1 - `while true do x() break end` followed by a trailing assignment.
 //!        Konstant's `while true do ... break end` → `return` rewrite is
 //!        defeated by the trailing statement; our output must keep both
 //!        the while-break and the trailing stmt verbatim.
 //!
-//!   F2 — A closure built inside a table literal inside a for-loop body
+//!   F2 - A closure built inside a table literal inside a for-loop body
 //!        (`for i do local t = { run = function() return i end } t.run() end`).
 //!        Known Konstant crasher; our output must simply *parse*.
 //!
-//!   F3 — Expression-reuse pattern that forces Konstant's
+//!   F3 - Expression-reuse pattern that forces Konstant's
 //!        `-- Expression was reused: ...` annotation: a single local is read
 //!        twice downstream, which Konstant can't represent, so it inlines
 //!        twice and comments the second copy.  Our output must keep the
@@ -27,8 +27,8 @@
 //! The ideal flow is source-code → `luau_compile` (Rust crate or CLI) → raw
 //! bytecode → `luau_core::decompile_with_opmap`.  No such compiler bridge
 //! exists in this workspace today (no Luau compiler dep is wired in).  The
-//! next-best option — replicated across every existing lifter test in
-//! `crates/luau-core/src/decompiler/lifter/tests/` — is to hand-craft a
+//! next-best option - replicated across every existing lifter test in
+//! `crates/luau-core/src/decompiler/lifter/tests/` - is to hand-craft a
 //! minimal `Chunk` whose code stream reproduces the pattern we care about,
 //! then drive the lifter via the public `decompile_proto` + `DecompileContext`
 //! entry points.  This exercises the same code path as
@@ -145,7 +145,7 @@ fn assert_output_is_clean(label: &str, source: &str) {
 
     // Guard 3: output must parse as Luau.  `parse_fallible` never panics; it
     // returns a result-with-errors that we inspect for parse errors.  We
-    // allow zero errors — anything else means our emitter produced
+    // allow zero errors - anything else means our emitter produced
     // syntactically invalid source.
     let parse_result = full_moon::parse_fallible(source, full_moon::LuaVersion::luau());
     let errors = parse_result.errors();
@@ -157,7 +157,7 @@ fn assert_output_is_clean(label: &str, source: &str) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// F1 — while true do x() break end + trailing assignment
+// F1 - while true do x() break end + trailing assignment
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Source we're modelling:
@@ -166,11 +166,11 @@ fn assert_output_is_clean(label: &str, source: &str) {
 //
 // Hand-crafted bytecode (main proto, 0 params, upvalue `x` via GETUPVAL):
 //     pc0: GETUPVAL    R0, 0            ; R0 = x
-//     pc1: CALL        R0, 1, 1         ; x() — 0 args, 0 results
-//     pc2: JUMP        +1               ; break — jump past JUMPBACK
+//     pc1: CALL        R0, 1, 1         ; x() - 0 args, 0 results
+//     pc2: JUMP        +1               ; break - jump past JUMPBACK
 //     pc3: JUMPBACK    -3               ; loop back to pc0 (would be the
 //                                      ;   while-true re-entry if no break)
-//     pc4: LOADN       R0, 0            ; `_ = 0` — assign K0 target, which
+//     pc4: LOADN       R0, 0            ; `_ = 0` - assign K0 target, which
 //                                      ;   on emission is rendered as
 //                                      ;   an assignment to the `_` binding
 //                                      ;   (we bind R0 to `_` for clarity)
@@ -199,7 +199,7 @@ fn f1_while_true_break_with_trailing_assignment() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// F2 — function inside table inside for-loop
+// F2 - function inside table inside for-loop
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Source we're modelling:
@@ -218,8 +218,8 @@ fn f1_while_true_break_with_trailing_assignment() {
 //     pc2: LOADN   R2, 1     ; start
 //     pc3: FORNPREP R0, +7   ; jump to FORNLOOP if loop is empty
 //     pc4: NEWTABLE R3, 0, 1 ; build {}, key count hint 1 (AUX=0)
-//     pc5: (AUX)  0          ; NEWTABLE AUX word — array-size hint
-//     pc6: NEWCLOSURE R4, 0  ; child proto 0 — function() return i end
+//     pc5: (AUX)  0          ; NEWTABLE AUX word - array-size hint
+//     pc6: NEWCLOSURE R4, 0  ; child proto 0 - function() return i end
 //     pc7: CAPTURE  1, 2     ; capture R2 (i) as upvalue by value
 //     pc8: SETTABLEKS R4, R3, 0  ; t.run = closure ; AUX=K0 "run"
 //     pc9: (AUX)   0
@@ -277,7 +277,7 @@ fn f2_function_inside_table_inside_for_loop() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// F3 — expression reuse forces Konstant's `KONSTANTERROR`
+// F3 - expression reuse forces Konstant's `KONSTANTERROR`
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Source we're modelling:
@@ -289,7 +289,7 @@ fn f2_function_inside_table_inside_for_loop() {
 // Here `a` is read twice downstream (x = a * 2, y = a / 3).  Konstant
 // eagerly inlines `a`'s RHS and then has nothing to emit for the second
 // read, so it inserts a `-- Expression was reused` / KONSTANTERROR
-// annotation.  Our decompiler must keep `a` as a named local — the fact
+// annotation.  Our decompiler must keep `a` as a named local - the fact
 // that `count_name_reads(a) >= 2` blocks the single-use inlining pass.
 //
 // Bytecode: `b` and `c` as upvalues (simplest source of two distinct
@@ -308,7 +308,7 @@ fn f2_function_inside_table_inside_for_loop() {
 // guards all pass) but it duplicates work, which is the same semantic bug
 // Konstant tries to paper over with `-- Expression was reused`.  The fix
 // lives in `count_name_reads` / `inline_single_use_temps` in
-// `crates/luau-core/src/decompiler/lifter/naming.rs` — a real multi-read
+// `crates/luau-core/src/decompiler/lifter/naming.rs` - a real multi-read
 // detection pass is out-of-scope for this fixture commit.  Un-ignore once
 // the lifter preserves `a` as a named binding.
 #[test]
@@ -347,7 +347,7 @@ fn f3_expression_reuse_keeps_local_binding() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Sanity check — the test infrastructure itself produces parse-able output
+// Sanity check - the test infrastructure itself produces parse-able output
 // for a trivial empty proto.  If this ever fails, the entire suite is
 // mis-wired (e.g. full_moon version skew) and the three fixtures above are
 // meaningless.
@@ -357,14 +357,14 @@ fn sanity_empty_proto_parses() {
     let code = vec![insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0), Vec::new());
     let source = run_decompile(&chunk);
-    // A proto that just returns may emit an empty body — wrap in a stub
+    // A proto that just returns may emit an empty body - wrap in a stub
     // function to give full_moon something to chew on, since a totally
     // empty string is valid Luau anyway.
     let wrapped = format!("local function _stub()\n{source}\nend\n");
     let parse_result = full_moon::parse_fallible(&wrapped, full_moon::LuaVersion::luau());
     assert!(
         parse_result.errors().is_empty(),
-        "sanity check failed — full_moon can't parse even the trivial wrapper:\n{wrapped}\n{:#?}",
+        "sanity check failed - full_moon can't parse even the trivial wrapper:\n{wrapped}\n{:#?}",
         parse_result.errors(),
     );
 }

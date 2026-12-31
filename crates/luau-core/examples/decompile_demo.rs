@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! End-to-end decompiler demo — no external toolchain required.
+//! End-to-end decompiler demo - no external toolchain required.
 //!
 //! The `luau-decompiler` CLI consumes *standard* Luau bytecode (v3–9), such as
 //! the output of the official `luau-compile --binary` or a Luau runtime's

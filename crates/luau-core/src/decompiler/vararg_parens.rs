@@ -95,6 +95,7 @@ fn expr(e: &mut Expr, keep: bool) {
         return;
     }
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values_mut(parts).for_each(|v| expr(v, false)),
         Expr::Call { func, args } => {
             expr(func, true);
             list(args, true);

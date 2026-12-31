@@ -1,10 +1,10 @@
-# Luau bytecode v10-v14 support — IMPLEMENTED 2026-09-21
+# Luau bytecode v10-v14 support - IMPLEMENTED 2026-09-21
 
 The parser now IMPLEMENTS the container for Luau bytecode versions v10-v14, but by
 DEFAULT still accepts only **3..=9**; v10-v14 are admitted only when the env var
 `LUAU_ALLOW_V10PLUS` is set (see the opcode-divergence caveat below). Ground truth
 came from the Luau VM loader `VM/src/lvmload.cpp` (`loadsafe`) and
-`Common/include/Luau/Bytecode.h`, not from byte-diffing — the earlier byte-diff
+`Common/include/Luau/Bytecode.h`, not from byte-diffing - the earlier byte-diff
 guess ("2-byte chunk trailer", "one unknown nested field") was wrong; the real
 structure is below.
 
@@ -43,7 +43,7 @@ with an actionable message; `LUAU_ALLOW_V10PLUS=1` decodes:
   rippling new `Constant` variants through every match site; faithful for real code
   (Roblox corpus contains none of CLASS_SHAPE/VECTORD).
 - **Per-proto layout**:
-  - **v12+**: each proto is *length-prefixed* — a leading `varint protoSize` before
+  - **v12+**: each proto is *length-prefixed* - a leading `varint protoSize` before
     `maxstacksize`. Record `proto_start` after reading it.
   - after debug info, **v11 ONLY**: a feedback-vector description
     (`varint slotCount`, then per slot `u8 kind` (LFT_CALLTARGET=0) + `varint pc`).

@@ -5,8 +5,15 @@ pub mod analysis;
 pub mod ast;
 pub mod decompiler;
 pub mod disasm;
+pub mod limits;
 pub mod parser;
 pub mod roundtrip;
+pub mod toggles;
+
+pub use toggles::cfg_export::{cfg_dot, cfg_json, cfg_mermaid};
+pub use toggles::detail::{decompile_detail, DecompileDetail};
+pub use toggles::naming::verify_lexical_resolution;
+pub use toggles::{NamingMode, StringInterpMode, TypesEnv};
 
 use anyhow::Result;
 
@@ -70,7 +77,7 @@ impl Drop for GroundTruthGuard {
 /// The two fields are different KINDS of knowledge, not two sources of the same
 /// kind. `prior` is a pooled tally of guesses from other scripts; `exact` is a
 /// permutation that was measured. When an exact entry applies, the prior is
-/// ignored entirely — averaging a measurement with guesses can only make it
+/// ignored entirely - averaging a measurement with guesses can only make it
 /// worse.
 #[derive(Default)]
 pub struct DecodePlan<'a> {
@@ -126,7 +133,7 @@ pub fn fresh_overrides_cache(cache_canon: u8, fresh_canon: u8) -> bool {
     cache_is_jumpxeq
 }
 
-/// Merge a fresh-heuristic opmap with a cached opmap — CACHE WINS on conflict.
+/// Merge a fresh-heuristic opmap with a cached opmap - CACHE WINS on conflict.
 ///
 /// The cache represents distilled consensus from many prior scripts (already
 /// filtered through consolidate_cache's 80% agreement check), so it's more
@@ -166,7 +173,7 @@ fn merge_cache_first(fresh: &[u8; 256], cached: &[u8; 256]) -> [u8; 256] {
         } else if v != cur && fresh_overrides_cache(cur, v) {
             // Fresh's structural detection overrides cache's permissive heuristic.
             // Un-assign the displaced canonical so it remains available elsewhere
-            // (either fresh places it at its correct byte, or it stays unmapped —
+            // (either fresh places it at its correct byte, or it stays unmapped -
             // both preferable to leaving the wrong byte locked in the cache).
             assigned_std[cur as usize] = false;
             merged[idx] = v;
@@ -184,7 +191,7 @@ fn merge_cache_first(fresh: &[u8; 256], cached: &[u8; 256]) -> [u8; 256] {
 ///
 /// Rationale: cross-shuffle cache pollution. Different scripts can come from
 /// different Roblox client shuffles, and the fingerprint-keyed variant cache
-/// isn't always perfect — small scripts with identical short-prefix fingerprints
+/// isn't always perfect - small scripts with identical short-prefix fingerprints
 /// can end up sharing a variant even when their true shuffles differ. In that
 /// case `merge_cache_first` forces the wrong mapping. `merge_fresh_first` lets
 /// each script's own evidence override cache assumptions.
@@ -223,7 +230,7 @@ mod merge_tests {
     use super::{build_consensus_map, merge_cache_first, select_best_variant};
 
     /// The core bug: fresh says byte 0x0E is MINUS, cache says 0x2B is MINUS.
-    /// Cache must win — fresh's wrong assignment must be dropped entirely.
+    /// Cache must win - fresh's wrong assignment must be dropped entirely.
     #[test]
     fn cache_wins_on_conflict_same_std_opcode() {
         let mut fresh = [255u8; 256];
@@ -284,11 +291,11 @@ mod merge_tests {
     #[test]
     fn fresh_overrides_cache_jumpxeq_to_deprecated61() {
         let mut fresh = [255u8; 256];
-        fresh[0x35] = 61; // Deprecated61 (ForGLoopINext) — from pair detector
-        fresh[0x65] = 60; // ForGPrepINext — pair detected both
+        fresh[0x35] = 61; // Deprecated61 (ForGLoopINext) - from pair detector
+        fresh[0x65] = 60; // ForGPrepINext - pair detected both
 
         let mut cached = [255u8; 256];
-        cached[0x35] = 79; // JumpXEqKB — wrong, from earlier small script
+        cached[0x35] = 79; // JumpXEqKB - wrong, from earlier small script
 
         let merged = merge_cache_first(&fresh, &cached);
         assert_eq!(
@@ -302,10 +309,10 @@ mod merge_tests {
     #[test]
     fn fresh_overrides_cache_jumpxeq_to_forgprep_inext() {
         let mut fresh = [255u8; 256];
-        fresh[0x40] = 60; // ForGPrepINext — from pair detector
+        fresh[0x40] = 60; // ForGPrepINext - from pair detector
 
         let mut cached = [255u8; 256];
-        cached[0x40] = 78; // JumpXEqKNil — false positive
+        cached[0x40] = 78; // JumpXEqKNil - false positive
 
         let merged = merge_cache_first(&fresh, &cached);
         assert_eq!(
@@ -341,12 +348,12 @@ mod merge_tests {
         va[0x07] = 4; // LOADN
         va[0x9F] = 21; // CALL
         va[0x82] = 22; // RETURN
-                       // Variant B: maps 0x03 → LOADN (4), 0xA9 → CALL (21) — different shuffle
+                       // Variant B: maps 0x03 → LOADN (4), 0xA9 → CALL (21) - different shuffle
         let mut vb = [255u8; 256];
         vb[0x03] = 4; // LOADN
         vb[0xA9] = 21; // CALL
         vb[0x82] = 22; // RETURN
-        vb[0x30] = 16; // extra mapping — bigger variant
+        vb[0x30] = 16; // extra mapping - bigger variant
 
         let variants = vec![va, vb];
 
@@ -373,20 +380,20 @@ mod merge_tests {
 
         let mut v2 = [255u8; 256];
         v2[0x82] = 22; // RETURN
-        v2[0x87] = 33; // ADD — agrees with v1
-        v2[0x43] = 35; // MUL — disagrees with v1 on 0x43
+        v2[0x87] = 33; // ADD - agrees with v1
+        v2[0x43] = 35; // MUL - disagrees with v1 on 0x43
 
         let mut v3 = [255u8; 256];
         v3[0x82] = 22; // RETURN
-        v3[0x26] = 33; // ADD — disagrees on which byte is ADD
-        v3[0x43] = 34; // SUB — agrees with v1
+        v3[0x26] = 33; // ADD - disagrees on which byte is ADD
+        v3[0x43] = 34; // SUB - agrees with v1
 
         let consensus = build_consensus_map(&[v1, v2, v3]);
-        // RETURN at 0x82: 3/3 votes — assigned
+        // RETURN at 0x82: 3/3 votes - assigned
         assert_eq!(consensus[0x82], 22);
-        // ADD at 0x87: 2/3 votes vs ADD at 0x26: 1/3 — 0x87 wins
+        // ADD at 0x87: 2/3 votes vs ADD at 0x26: 1/3 - 0x87 wins
         assert_eq!(consensus[0x87], 33);
-        // SUB at 0x43: 2/3 votes — assigned (MUL at 0x43 only 1/3)
+        // SUB at 0x43: 2/3 votes - assigned (MUL at 0x43 only 1/3)
         assert_eq!(consensus[0x43], 34);
 
         // Gap filling: v3 has 0x26→ADD (1 vote, below threshold). But v3 is
@@ -394,7 +401,7 @@ mod merge_tests {
         // being biggest: MUL (35) only in v2 at 0x43 (1 vote, below threshold
         // as SUB got 0x43). But v1 has no MUL. Add it to v1 to test gap fill.
         let mut v1b = v1;
-        v1b[0xAA] = 35; // MUL — unique to biggest variant, should be gap-filled
+        v1b[0xAA] = 35; // MUL - unique to biggest variant, should be gap-filled
         let consensus2 = build_consensus_map(&[v1b, v2, v3]);
         assert_eq!(consensus2[0x82], 22); // consensus
         assert_eq!(consensus2[0x87], 33); // consensus
@@ -415,9 +422,9 @@ mod merge_tests {
     #[test]
     fn override_is_narrow_to_jumpxeq_vs_forgloop_pair() {
         let mut fresh = [255u8; 256];
-        fresh[0x10] = 7; // GETGLOBAL — fresh wrong
+        fresh[0x10] = 7; // GETGLOBAL - fresh wrong
         let mut cached = [255u8; 256];
-        cached[0x10] = 79; // JumpXEqKB — cached, fresh has GETGLOBAL not Deprecated61
+        cached[0x10] = 79; // JumpXEqKB - cached, fresh has GETGLOBAL not Deprecated61
 
         let merged = merge_cache_first(&fresh, &cached);
         assert_eq!(
@@ -442,7 +449,7 @@ pub fn select_best_variant(bytecode: &[u8], variants: &[[u8; 256]]) -> Option<us
     }
     // Try to parse and solo-detect. If parsing fails, fall back to biggest.
     // (If only one variant, we still want to SCORE it so a wrong-shuffle single
-    // variant doesn't poison solo — see Phase B0.136 rationale below.)
+    // variant doesn't poison solo - see Phase B0.136 rationale below.)
     let chunk = match parser::parse(bytecode) {
         Ok(c) => c,
         Err(_) => {
@@ -562,7 +569,7 @@ pub fn build_consensus_map(variants: &[[u8; 256]]) -> [u8; 256] {
             .then_with(|| a.2.cmp(&b.2))
     });
 
-    // Step 3: Greedy assignment — pick highest-voted pairs that don't conflict
+    // Step 3: Greedy assignment - pick highest-voted pairs that don't conflict
     let mut byte_assigned = [false; 256];
     let mut opcode_assigned = [false; 256];
     let min_votes: u32 = if variants.len() >= 3 { 2 } else { 1 };
@@ -578,7 +585,7 @@ pub fn build_consensus_map(variants: &[[u8; 256]]) -> [u8; 256] {
         opcode_assigned[opcode as usize] = true;
     }
 
-    // Step 4: Gap filling — for opcodes still unmapped, use the remaining
+    // Step 4: Gap filling - for opcodes still unmapped, use the remaining
     // single-vote triples (which were skipped by the min_votes threshold).
     // This ensures rare opcodes (DIV, DIVK, AND) that only one variant
     // detected still get mapped, as long as their byte isn't already claimed.
@@ -670,7 +677,8 @@ pub fn check_source_size_bail(source_len: usize) -> Result<()> {
 pub fn bundled_opmap_db() -> Option<&'static parser::opmap_db::OpmapDb> {
     static DB: std::sync::OnceLock<Option<parser::opmap_db::OpmapDb>> = std::sync::OnceLock::new();
     DB.get_or_init(|| {
-        const JSON: &str = include_str!("../../../opmap_db/roblox_v9_live.json");
+        const JSON: &str =
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/opmap_db/roblox_v9_live.json"));
         parser::opmap_db::OpmapDb::parse(JSON)
             .ok()
             .map(|(db, _warnings)| db)
@@ -764,6 +772,35 @@ pub struct DecompileOptions<'a> {
     pub opmap_db: OpmapDbChoice<'a>,
     /// What to do with a v10-v14 chunk; see [`V10PlusMode`].
     pub v10plus: V10PlusMode,
+    /// Resource caps for untrusted input; see [`limits::DecodeLimits`].
+    pub limits: limits::DecodeLimits,
+    /// Annotate locals and parameters with inferred types.
+    pub types: bool,
+    /// The environment `types` infers against.
+    pub types_env: TypesEnv,
+    /// Recover backtick string interpolation from format chains.
+    pub string_interp: Option<StringInterpMode>,
+    /// How generated locals are named.
+    pub naming: NamingMode,
+}
+
+impl DecompileOptions<'_> {
+    fn flags(&self) -> toggles::Flags {
+        toggles::Flags {
+            types: self.types,
+            types_env: self.types_env,
+            string_interp: self.string_interp,
+            naming: self.naming,
+        }
+    }
+}
+
+/// Run `job` with the output toggles of `opts` active on this thread.
+///
+/// [`decompile_with_options`] does this itself. This is for hosts that decode
+/// through a plan ([`decompile_with_plan`]), which takes no options.
+pub fn with_output_toggles<R>(opts: &DecompileOptions<'_>, job: impl FnOnce() -> R) -> R {
+    toggles::with_flags(opts.flags(), job)
 }
 
 /// Best-effort recovery after `decompile` failed with `err` (crash class
@@ -1014,7 +1051,36 @@ fn disassemble_via_dbs(bytecode: &[u8], dbs: DbChain<'_>) -> Result<String> {
     }
 }
 
+/// Run one decode under the active cap table: the input cap, a work budget,
+/// then the output cap on the assembled source.
+///
+/// A budget the host already installed stays in force, with its step cap and
+/// cancel flag; only when there is none is one built from the active
+/// `max_steps`.
+fn run_bounded(
+    bytecode: &[u8],
+    decode: impl FnOnce() -> Result<(String, Option<[u8; 256]>)>,
+) -> Result<(String, Option<[u8; 256]>)> {
+    limits::check_input_limits(bytecode)?;
+    let (source, opmap) = limits::with_ambient_budget(decode)?;
+    limits::check_output_limits(&source)?;
+    Ok((source, opmap))
+}
+
+/// One decode: install the caller's cap table FIRST (the input cap is part of
+/// it), then run the routed decode bounded.
 fn decompile_routed(
+    bytecode: &[u8],
+    opts: &DecompileOptions<'_>,
+) -> Result<(String, Option<[u8; 256]>)> {
+    limits::with_limits(opts.limits, || {
+        run_bounded(bytecode, || {
+            toggles::with_flags(opts.flags(), || decompile_routed_inner(bytecode, opts))
+        })
+    })
+}
+
+fn decompile_routed_inner(
     bytecode: &[u8],
     opts: &DecompileOptions<'_>,
 ) -> Result<(String, Option<[u8; 256]>)> {
@@ -1054,13 +1120,15 @@ pub fn decompile_with_opmap(
     cached_opmap: Option<&[u8; 256]>,
 ) -> Result<(String, Option<[u8; 256]>)> {
     match cached_opmap {
-        Some(prior) if !v10plus_gated(bytecode) => decompile_with_plan_inner(
-            bytecode,
-            &DecodePlan {
-                prior: Some(prior),
-                exact: None,
-            },
-        ),
+        Some(prior) if !v10plus_gated(bytecode) => run_bounded(bytecode, || {
+            decompile_with_plan_inner(
+                bytecode,
+                &DecodePlan {
+                    prior: Some(prior),
+                    exact: None,
+                },
+            )
+        }),
         _ => decompile_routed(bytecode, &DecompileOptions::default()),
     }
 }
@@ -1076,16 +1144,21 @@ pub fn decompile_with_opmap(
 /// A v10-v14 chunk is read as Roblox client bytecode when the supplied entry
 /// verifies against it (the `--opmap-db-entry` checks); otherwise the parser's
 /// environment gate decides, as before.
+///
+/// Takes no options, so the caps are the ones in force on this thread
+/// ([`limits::with_limits`], else the defaults).
 pub fn decompile_with_plan(
     bytecode: &[u8],
     plan: &DecodePlan<'_>,
 ) -> Result<(String, Option<[u8; 256]>)> {
-    if let Some(entry) = plan.exact {
-        if v10plus_gated(bytecode) && v10plus_entry_verifies(bytecode, entry) {
-            return with_roblox_policy(|| decompile_with_plan_inner(bytecode, plan));
+    run_bounded(bytecode, || {
+        if let Some(entry) = plan.exact {
+            if v10plus_gated(bytecode) && v10plus_entry_verifies(bytecode, entry) {
+                return with_roblox_policy(|| decompile_with_plan_inner(bytecode, plan));
+            }
         }
-    }
-    decompile_with_plan_inner(bytecode, plan)
+        decompile_with_plan_inner(bytecode, plan)
+    })
 }
 
 /// Environment switch that lets a caller take the output of a v10+ detector
@@ -1107,8 +1180,14 @@ fn decompile_with_plan_inner(
     plan: &DecodePlan<'_>,
 ) -> Result<(String, Option<[u8; 256]>)> {
     parser::partial::clear_notes();
+    // Per attempt: a rejected database plan must not leave its counts behind.
+    toggles::reset_counters();
     let (source, opmap) = decompile_with_plan_core(bytecode, plan)?;
-    let marker = parser::partial::marker_block(&parser::partial::take_notes());
+    let notes = parser::partial::take_notes();
+    for note in &notes {
+        toggles::warn(format!("partial decode: {note}"));
+    }
+    let marker = parser::partial::marker_block(&notes);
     Ok((format!("{marker}{source}"), opmap))
 }
 
@@ -1188,7 +1267,7 @@ fn decompile_with_plan_core(
         // Phase B0.31: Self-detect-first. Always try solo detection before applying
         // any prior. If solo detection produces >= SOLO_CONFIDENCE_THRESHOLD opcodes,
         // the script has enough structural evidence to detect its own shuffle
-        // reliably — skip the prior entirely to avoid cross-shuffle pollution.
+        // reliably - skip the prior entirely to avoid cross-shuffle pollution.
         //
         // Background: prior observational data showed Animate.lua (96KB) solo-detects
         // 87 opcodes with 17 unresolved and emits 104KB of readable decompile, but
@@ -1198,9 +1277,9 @@ fn decompile_with_plan_core(
         // disagree with large-script detections. Cross-seeding corrupts the
         // large-script pipeline.
         // Threshold tuning history:
-        //   80: too permissive — idx 35 (10830b) solo=80 had 18 unresolved vs 2 with prior
+        //   80: too permissive - idx 35 (10830b) solo=80 had 18 unresolved vs 2 with prior
         //   85: covered idx 45/46/47 at 86-87 solo, Phase B0.31 baseline (113 unresolved)
-        //   83: Phase B0.33 — after detect_jumpback FORGLOOP-aware fix, idx 33 solo=83
+        //   83: Phase B0.33 - after detect_jumpback FORGLOOP-aware fix, idx 33 solo=83
         //       dropped to 1 unresolved (vs 5 with polluted prior). Lowering to 83 lets
         //       idx 33 use its own authoritative detection, reaching 75 corpus unresolved.
         //       idx 35 still at solo=80 → remains below threshold → uses prior (no regression).
@@ -1211,7 +1290,7 @@ fn decompile_with_plan_core(
         // and the original rule then IGNORED the prior entirely for such files.
         // But "self-detects a lot" is not "self-detects correctly": a script can
         // map 83 bytes and still have its own detectors mis-assign a confusable
-        // one — e.g. detect_arithmetic greedily claiming the true GETGLOBAL byte
+        // one - e.g. detect_arithmetic greedily claiming the true GETGLOBAL byte
         // for MUL, which is exactly what left 282_Animate emitting `(v0*v172)()`
         // and failing to compile. Discarding the prior threw away the one piece
         // of evidence that had that byte right.
@@ -1219,7 +1298,7 @@ fn decompile_with_plan_core(
         // The rule the gate was really reaching for is CROSS-SHUFFLE protection:
         // the measured Animate collapse came from seeding a large script with a
         // cache read off a DIFFERENT client permutation. So gate on that directly
-        // — keep solo authoritative only when the prior looks like a different
+        // - keep solo authoritative only when the prior looks like a different
         // shuffle (fewer than MIN_ANCHOR_AGREE anchors land on the same byte). A
         // prior that IS this shuffle is strictly better evidence than one file's
         // solo guess and must be folded in; `detect_with_prior` locks its entries
@@ -1234,7 +1313,7 @@ fn decompile_with_plan_core(
 
         let detected_opmap = if solo_is_authoritative {
             // Large script, and the prior is a different (or unrecognisable)
-            // shuffle — self-detect and ignore the prior, as before.
+            // shuffle - self-detect and ignore the prior, as before.
             solo_detected
         } else if let Some(cached) = cached_opmap {
             // Either a small script, or a large one whose prior is the SAME
@@ -1290,14 +1369,14 @@ fn decompile_with_plan_core(
                     heuristic_count: detected_opmap.heuristic_count,
                     heuristic_evidence: detected_opmap.heuristic_evidence,
                     // Cache entries carry cross-script consensus, so the merged
-                    // map — not this file's detections alone — is the evidence
+                    // map - not this file's detections alone - is the evidence
                     // that existed before completion filled the rest.
                     pre_completion_map: cache_map,
                 };
                 (decompile_opmap, merged_count, cache_map)
             }
         } else {
-            // No cache — use the full detection for decompilation, return heuristic for caching.
+            // No cache - use the full detection for decompilation, return heuristic for caching.
             let mapped = detected_opmap.mapped_count;
             let cache_map = fresh_heuristic;
             (detected_opmap, mapped, cache_map)
@@ -1366,6 +1445,7 @@ fn decompile_with_plan_core(
         );
     }
     let main = &chunk.protos[main_idx];
+    toggles::note_protos(reachable_proto_count(&chunk));
     let mut ctx = decompiler::DecompileContext::new(&chunk);
     ctx.set_canonical_luau(is_canonical_luau);
     // A database entry may have OBSERVED that this client's compiler really
@@ -1404,9 +1484,10 @@ fn decompile_with_plan_core(
 
     // Safety: if the decompiled source is absurdly large, truncate it
     // to prevent memory issues. This typically means expression duplication.
-    const MAX_OUTPUT_CHARS: usize = 50_000_000; // 50MB — effectively unlimited
+    const MAX_OUTPUT_CHARS: usize = 50_000_000; // 50MB - effectively unlimited
     let source = if source.len() > MAX_OUTPUT_CHARS {
-        let mut truncated = source[..MAX_OUTPUT_CHARS].to_string();
+        let cut = source.floor_char_boundary(MAX_OUTPUT_CHARS);
+        let mut truncated = source[..cut].to_string();
         truncated.push_str(&format!(
             "\n-- TRUNCATED: output exceeded {} chars ({} total). Possible expression duplication.\n",
             MAX_OUTPUT_CHARS, source.len()
@@ -1416,6 +1497,9 @@ fn decompile_with_plan_core(
         source
     };
 
+    // The active `max_output_bytes`, before any header is assembled around it.
+    limits::BoundedWriter::new(limits::current_limits().max_output_bytes).push_str(&source)?;
+
     // Phase C1 stability guard: hard 20 MB ceiling on emitted source. Unlike
     // the larger truncation above (which is effectively a diagnostic), this
     // surfaces as a structured `Err(...)` so the caller (HTTP handler, CLI)
@@ -1423,6 +1507,25 @@ fn decompile_with_plan_core(
     // Runaway output past this point signals either a lifter regression or
     // a bytecode file we cannot reasonably process on the current build.
     check_source_size_bail(source.len())?;
+
+    let (short_protos, missing_calls) = crate::decompiler::call_recovery::snapshot();
+    if short_protos > 0 {
+        toggles::warn(format!(
+            "call recovery: {short_protos} proto(s) emitted {missing_calls} fewer call(s) \
+             than the bytecode contains"
+        ));
+    }
+    if let Some(line) = &dropped_line {
+        toggles::warn(line.trim().trim_start_matches("--").trim().to_string());
+    }
+    if let Some((_, _, unresolved, _, _, _)) = opmap_info.as_ref() {
+        if *unresolved > 0 {
+            toggles::warn(format!("{unresolved} unresolved instructions (unmapped opcodes)"));
+        }
+        if v10plus_inferred {
+            toggles::warn("untrusted decode: the v10+ opcode map was inferred, not measured".into());
+        }
+    }
 
     // Build the opcode map dump for diagnostics (shows shuffled→standard mapping)
     // Use the accurate unknown count from remap_chunk (which walks bytecode correctly,
@@ -1511,7 +1614,7 @@ fn decompile_with_plan_core(
         // Evidence line. Deliberately unconditional: the failure mode this
         // guards against is a wholly mis-detected shuffle producing output that
         // is clean, plausible and wrong with no marker of any kind. The
-        // "opcodes detected" count above cannot serve as that marker — it is
+        // "opcodes detected" count above cannot serve as that marker - it is
         // inflated by bijection filling of bytes this chunk never uses, so a
         // chunk where completion invented 45 mappings scores HIGHER than one
         // whose detectors covered everything it actually contains.
@@ -1651,7 +1754,7 @@ fn decompile_with_plan_core(
 /// Observe this chunk's INDEPENDENT opinion about the opcode shuffle, for
 /// pooling into a cross-script consensus (see [`parser::consensus`]).
 ///
-/// Returns `None` for bytecode that carries no Roblox shuffle — canonical Luau
+/// Returns `None` for bytecode that carries no Roblox shuffle - canonical Luau
 /// must never vote in a Roblox tally.
 ///
 /// Two properties make the returned ballot admissible as evidence, and both are
@@ -1667,7 +1770,7 @@ fn decompile_with_plan_core(
 ///   Completion invents mappings by bijection from what this one chunk happens
 ///   to contain; it is per-chunk guesswork with no evidence behind it. Letting
 ///   it into a shared tally would propagate one file's inventions to every
-///   later script — a strictly worse version of the bug being fixed.
+///   later script - a strictly worse version of the bug being fixed.
 pub fn observe_ballot(bytecode: &[u8]) -> Option<parser::consensus::Ballot> {
     if parser::lua51::is_lua_signature(bytecode) {
         return None; // canonical by construction: no shuffle to vote on
@@ -1702,7 +1805,7 @@ pub fn scan_opmap(bytecode: &[u8], cached_opmap: Option<&[u8; 256]>) -> Result<O
             parser::opmap::OpcodeMap::detect(&chunk)
         };
 
-        // Use heuristic map (pre-completion) — only high-confidence detections.
+        // Use heuristic map (pre-completion) - only high-confidence detections.
         // Safety-net merge in case validation dropped a cached entry.
         let result_map = if let Some(cached) = cached_opmap {
             merge_cache_first(&fresh_opmap.heuristic_map, cached)
@@ -1718,7 +1821,7 @@ pub fn scan_opmap(bytecode: &[u8], cached_opmap: Option<&[u8; 256]>) -> Result<O
 
 /// Quick peek at the bytecode version (first byte). Returns None if empty or error bytecode (version 0).
 pub fn bytecode_version(bytecode: &[u8]) -> Option<u8> {
-    bytecode.first().copied().filter(|&v| v >= 3 && v <= 8)
+    bytecode.first().copied().filter(|v| (3..=14).contains(v))
 }
 
 /// High-level API: disassemble raw bytecode into readable text.
@@ -1745,6 +1848,17 @@ pub fn disassemble(bytecode: &[u8], show_debug: bool) -> Result<String> {
 /// with [`V10PlusMode::DetectorFallback`], and left to the parser's
 /// environment gate with [`V10PlusMode::Off`].
 pub fn disassemble_with_options(
+    bytecode: &[u8],
+    show_debug: bool,
+    opts: &DecompileOptions<'_>,
+) -> Result<String> {
+    limits::with_limits(opts.limits, || {
+        limits::check_input_limits(bytecode)?;
+        disassemble_routed(bytecode, show_debug, opts)
+    })
+}
+
+fn disassemble_routed(
     bytecode: &[u8],
     show_debug: bool,
     opts: &DecompileOptions<'_>,
@@ -1796,6 +1910,16 @@ pub fn disassemble_with_opmap(bytecode: &[u8], cached_opmap: Option<&[u8; 256]>)
 /// database, then the bundled one, then detection, with the same v10+ gate.
 /// Where that decompile refuses the chunk, so does this.
 pub fn disassemble_with_opmap_options(
+    bytecode: &[u8],
+    opts: &DecompileOptions<'_>,
+) -> Result<String> {
+    limits::with_limits(opts.limits, || {
+        limits::check_input_limits(bytecode)?;
+        disassemble_with_opmap_routed(bytecode, opts)
+    })
+}
+
+fn disassemble_with_opmap_routed(
     bytecode: &[u8],
     opts: &DecompileOptions<'_>,
 ) -> Result<String> {
@@ -1852,7 +1976,7 @@ fn disassemble_with_opmap_inner(
         };
 
         header.push_str(&format!(
-            "; Luau bytecode v{} — remapped ({} opcodes)\n",
+            "; Luau bytecode v{} - remapped ({} opcodes)\n",
             chunk.version, decompile_map.mapped_count
         ));
         header.push_str("; SHUFFLE MAP: shuffled_byte -> standard_opcode (name)\n");
@@ -1879,19 +2003,19 @@ fn disassemble_with_opmap_inner(
         // numbering must be translated into the internal (Roblox) layout.
         let (_unknowns, _, _) = parser::opmap::OpcodeMap::canonical_luau().remap_chunk(&mut chunk);
         header.push_str(&format!(
-            "; Luau bytecode v{} — canonical (no shuffle; canonical opcode numbering translated)\n\n",
+            "; Luau bytecode v{} - canonical (no shuffle; canonical opcode numbering translated)\n\n",
             chunk.version
         ));
     } else if is_upstream_v10plus(&chunk) {
         let (_unknowns, _, _) =
             parser::opmap::OpcodeMap::upstream_luau(chunk.version).remap_chunk(&mut chunk);
         header.push_str(&format!(
-            "; Luau bytecode v{} — upstream (no shuffle; upstream opcode numbering translated)\n\n",
+            "; Luau bytecode v{} - upstream (no shuffle; upstream opcode numbering translated)\n\n",
             chunk.version
         ));
     } else {
         header.push_str(&format!(
-            "; Luau bytecode v{} — no remapping needed\n\n",
+            "; Luau bytecode v{} - no remapping needed\n\n",
             chunk.version
         ));
     }
@@ -1948,7 +2072,7 @@ fn disassemble_exact(
     let exact = parser::opmap::OpcodeMap::from_exact_map(entry.map);
 
     let mut header = format!(
-        "; Luau bytecode v{} — measured map \"{}\" ({} opcodes, no detectors run)\n",
+        "; Luau bytecode v{} - measured map \"{}\" ({} opcodes, no detectors run)\n",
         chunk.version, entry.id, exact.mapped_count
     );
     header.push_str("; SHUFFLE MAP: shuffled_byte -> standard_opcode (name)\n");
@@ -2088,7 +2212,7 @@ mod phase_c1_stability_tests {
 
     #[test]
     fn c1_source_size_bail_returns_ok_at_ceiling() {
-        // Exactly at the ceiling is allowed — we only bail strictly above.
+        // Exactly at the ceiling is allowed - we only bail strictly above.
         assert!(check_source_size_bail(0).is_ok());
         assert!(check_source_size_bail(1).is_ok());
         assert!(check_source_size_bail(PROTO_SOURCE_BAIL_BYTES).is_ok());
@@ -2603,16 +2727,104 @@ mod truncated_container_tests {
 }
 
 #[cfg(test)]
-mod attribution_tests {
-    use super::{banner, ATTRIBUTION, VERSION};
+mod resource_limit_tests {
+    use super::*;
+    use crate::limits::{DecodeLimits, DecompileBudget, LimitError};
+    use crate::parser::test_fixtures as fx;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    fn limit_error(err: &anyhow::Error) -> &LimitError {
+        err.chain()
+            .find_map(|e| e.downcast_ref::<LimitError>())
+            .unwrap_or_else(|| panic!("not a limit error: {err:#}"))
+    }
+
+    /// A decode that does nothing but spend `ticks` work units.
+    fn spin(ticks: usize) -> Result<(String, Option<[u8; 256]>)> {
+        for _ in 0..ticks {
+            limits::budget_tick()?;
+        }
+        Ok((String::new(), None))
+    }
 
     #[test]
-    fn attribution_banner_identifies_project_and_author() {
-        let header = banner();
-        assert!(ATTRIBUTION.contains("PumbaaDev"));
-        assert!(ATTRIBUTION.contains("github.com/PumbaaDev/luau-decompiler"));
-        assert!(header.starts_with("-- "));
-        assert!(header.contains(ATTRIBUTION));
-        assert!(header.contains(VERSION));
+    fn attribution_is_exact() {
+        assert_eq!(
+            ATTRIBUTION,
+            "PumbaDecompiler | PumbaaDev - https://github.com/PumbaaDev/luau-decompiler"
+        );
+    }
+
+    #[test]
+    fn bytecode_version_covers_three_to_fourteen() {
+        for v in 3..=14u8 {
+            assert_eq!(bytecode_version(&[v]), Some(v));
+        }
+        for v in [0u8, 1, 2, 15, 27, 255] {
+            assert_eq!(bytecode_version(&[v]), None);
+        }
+        assert_eq!(bytecode_version(&[]), None);
+    }
+
+    #[test]
+    fn plan_entry_points_enforce_the_active_caps() {
+        let data = fx::M04_MIRROR_FLOW;
+        let base = DecodeLimits::default();
+        let prior = [255u8; 256];
+        let calls: [&dyn Fn() -> Result<(String, Option<[u8; 256]>)>; 2] = [
+            &|| decompile_with_plan(data, &DecodePlan::default()),
+            &|| decompile_with_opmap(data, Some(&prior)),
+        ];
+        for call in calls {
+            let tight = DecodeLimits { max_input_bytes: 4, ..base };
+            let err = limits::with_limits(tight, call).expect_err("input cap");
+            assert!(matches!(limit_error(&err), LimitError::InputTooLarge { .. }), "{err:#}");
+            let tight = DecodeLimits { max_output_bytes: 8, ..base };
+            let err = limits::with_limits(tight, call).expect_err("output cap");
+            assert!(matches!(limit_error(&err), LimitError::OutputTooLarge { .. }), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn listings_enforce_the_input_cap_from_options() {
+        let opts = DecompileOptions {
+            limits: DecodeLimits { max_input_bytes: 4, ..DecodeLimits::default() },
+            ..DecompileOptions::default()
+        };
+        for listing in [
+            disassemble_with_options(fx::M04_MIRROR_FLOW, false, &opts),
+            disassemble_with_opmap_options(fx::M04_MIRROR_FLOW, &opts),
+        ] {
+            let err = listing.expect_err("input cap");
+            assert!(matches!(limit_error(&err), LimitError::InputTooLarge { .. }), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_host_budget_and_its_cancel_flag_survive_the_decode() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let host = DecompileBudget::with_cancel(1 << 40, cancel);
+        let err = limits::with_budget(host, || run_bounded(b"", || spin(2048)))
+            .expect_err("cancelled");
+        assert!(matches!(limit_error(&err), LimitError::Cancelled), "{err:#}");
+    }
+
+    #[test]
+    fn without_a_host_budget_the_active_max_steps_applies() {
+        let tight = DecodeLimits { max_steps: 1024, ..DecodeLimits::default() };
+        let err = limits::with_limits(tight, || run_bounded(b"", || spin(2048)))
+            .expect_err("steps");
+        assert!(matches!(limit_error(&err), LimitError::StepsExhausted { .. }), "{err:#}");
+    }
+
+    #[test]
+    fn a_looser_host_budget_cannot_override_the_limits_step_cap() {
+        let tight = DecodeLimits { max_steps: 1024, ..DecodeLimits::default() };
+        let host = DecompileBudget::new(1 << 40);
+        let err = limits::with_limits(tight, || {
+            limits::with_budget(host, || run_bounded(b"", || spin(2048)))
+        })
+        .expect_err("steps");
+        assert!(matches!(limit_error(&err), LimitError::StepsExhausted { .. }), "{err:#}");
     }
 }

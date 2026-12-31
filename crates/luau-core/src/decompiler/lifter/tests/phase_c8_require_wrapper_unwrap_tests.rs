@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C8 — require({K=X}) wrapper unwrap.
+//! Phase C8 - require({K=X}) wrapper unwrap.
 //!
 //! The C6b cold-corpus audit found a dominant pattern in ClientScript*.lua
 //! and framework-style files:
@@ -10,7 +10,7 @@
 //!     local Parent2 = require(Client)
 //!     Parent2.Play = ...
 //!
-//! The `{ K = X }` wrapper is a decompiler artifact — `require(table)` is a
+//! The `{ K = X }` wrapper is a decompiler artifact - `require(table)` is a
 //! Roblox runtime error, so the wrapper is never semantically correct. Any
 //! surviving case is either a decompiler artifact or broken code.
 //!
@@ -99,7 +99,7 @@ fn c8_require_single_field_wrapper_unwrapped() {
     // K[2] = Import(script.MyModule)       → id0=script(2), id1=MyModule(3)
     // K[3] = String("script")
     // K[4] = String("MyModule")
-    // K[5] = String("Gui")                 — wrapper field name
+    // K[5] = String("Gui")                 - wrapper field name
     //
     // R0 = require             GETIMPORT R0, K[0]
     // R3 = script.MyModule     GETIMPORT R3, K[2]
@@ -136,7 +136,7 @@ fn c8_require_single_field_wrapper_unwrapped() {
         "Gui".into(),
     ];
     let out = decompile(&chunk(proto(code, constants), strings));
-    // Wrapper should be gone — no `{ Gui = ...` inside require.
+    // Wrapper should be gone - no `{ Gui = ...` inside require.
     assert!(
         !out.contains("Gui ="),
         "wrapper `Gui = ...` must be unwrapped inside require:\n{}",
@@ -144,7 +144,7 @@ fn c8_require_single_field_wrapper_unwrapped() {
     );
     assert!(
         !out.contains("{"),
-        "no table literal expected in final output — require arg should be bare:\n{}",
+        "no table literal expected in final output - require arg should be bare:\n{}",
         out
     );
     // The MyModule identifier tail must appear somewhere (either as arg or result name).
@@ -158,7 +158,7 @@ fn c8_require_single_field_wrapper_unwrapped() {
 // ─── 2. non-require CALL with `{ K = R }` arg → NOT unwrapped ────────────────
 #[test]
 fn c8_non_require_call_wrapper_preserved() {
-    // Same shape but func is `print`. We must NOT unwrap the wrapper — it
+    // Same shape but func is `print`. We must NOT unwrap the wrapper - it
     // changes semantics for any function that actually takes tables.
     //
     // K[0] = Import(print)
@@ -196,7 +196,7 @@ fn c8_non_require_call_wrapper_preserved() {
         "Field".into(),
     ];
     let out = decompile(&chunk(proto(code, constants), strings));
-    // The wrapper must still appear somewhere in the output — C8 only fires
+    // The wrapper must still appear somewhere in the output - C8 only fires
     // for `require` calls. Either as `{ Field = ... }` inline or via a local.
     let has_wrapper = out.contains("Field =") || out.contains("Field=");
     assert!(
@@ -209,8 +209,8 @@ fn c8_non_require_call_wrapper_preserved() {
 // ─── 3. multi-field wrapper → falls back to B0.114b materialize ─────────────
 #[test]
 fn c8_require_multi_field_wrapper_not_unwrapped() {
-    // require({ Gui = X, Framework = Y }) — two Named fields.
-    // Must NOT unwrap (which field would we pick?) — B0.114b path materializes
+    // require({ Gui = X, Framework = Y }) - two Named fields.
+    // Must NOT unwrap (which field would we pick?) - B0.114b path materializes
     // a local wrapper instead.
     let require_import = pack_import(&[1]);
     let x_import = pack_import(&[3, 4]);
@@ -251,9 +251,9 @@ fn c8_require_multi_field_wrapper_not_unwrapped() {
         "Framework".into(),
     ];
     let out = decompile(&chunk(proto(code, constants), strings));
-    // Multi-field wrapper must be preserved — at least one key appears.
+    // Multi-field wrapper must be preserved - at least one key appears.
     let has_gui = out.contains("Gui =") || out.contains("Gui=");
     let has_fw = out.contains("Framework =") || out.contains("Framework=");
     assert!(has_gui || has_fw,
-        "multi-field wrapper must NOT be unwrapped — expected Gui or Framework field to survive:\n{}", out);
+        "multi-field wrapper must NOT be unwrapped - expected Gui or Framework field to survive:\n{}", out);
 }

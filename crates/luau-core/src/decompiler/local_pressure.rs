@@ -181,6 +181,7 @@ pub(super) fn stat_blocks_mut(s: &mut Stat, f: &mut dyn FnMut(&mut Vec<Stat>)) {
 /// Visit the direct sub-expressions of an expression (not function bodies).
 pub(super) fn expr_children_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values_mut(parts).for_each(f),
         Expr::Field { object, .. } => f(object),
         Expr::Index { object, key } => {
             f(object);
@@ -677,6 +678,8 @@ impl Rep<'_> {
             return;
         }
         match e {
+            Expr::Interp(parts) => crate::ast::InterpPart::values_mut(parts)
+                .for_each(|v| self.expr(v, false, false, false, false)),
             Expr::Name(n) if n == self.name => {
                 if self.ordered && (self.unstable || cond) {
                     return self.fail();

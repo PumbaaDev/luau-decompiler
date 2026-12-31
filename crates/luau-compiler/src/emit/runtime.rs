@@ -8,12 +8,12 @@
 //!   * Phase 3: emit dispatch as a balanced binary if-tree instead of a flat
 //!     `if/elseif` chain, so the opcode→handler mapping is harder to grep.
 //!   * Phase 5: permute opcode IDs per build and rewrite the dispatch tree to
-//!     match — without ever touching the encoder.
+//!     match - without ever touching the encoder.
 
 use crate::vm::opcodes::Op;
 
 /// Common helpers (bit32 aliases + xs32 PRNG step) used by both the decrypt
-/// bootstrap and the Phase 7B operand-key derivation. Always emitted —
+/// bootstrap and the Phase 7B operand-key derivation. Always emitted -
 /// they're cheap and let downstream sections share local names.
 pub const COMMON_HELPERS: &str = r#"
 local _bxor = bit32.bxor
@@ -103,7 +103,7 @@ end
 
 /// Build the dispatcher Luau source.
 ///
-/// `perm[canonical_opcode_byte] = encoded_opcode_byte` — when the encoder
+/// `perm[canonical_opcode_byte] = encoded_opcode_byte` - when the encoder
 /// emits canonical op byte `c`, the bytecode stream actually contains
 /// `perm[c]`. For Phase 3 callers pass an identity permutation. Phase 5
 /// passes a random permutation and the dispatcher rebuilds its tree to
@@ -126,7 +126,7 @@ pub fn build_dispatcher(perm: &[u8; 256]) -> String {
     out
 }
 
-/// Identity permutation — `id[c] = c`. Phase 3 default.
+/// Identity permutation - `id[c] = c`. Phase 3 default.
 pub fn identity_perm() -> [u8; 256] {
     let mut p = [0u8; 256];
     for (i, v) in p.iter_mut().enumerate() {

@@ -18,10 +18,49 @@ pub mod types;
 pub mod v10plus;
 
 use anyhow::{bail, Context, Result};
+use crate::limits::{self, DecodeLimits, LimitError};
 use types::*;
+
+/// Bytes of string-table text the reader may copy into constants and debug
+/// records, per input byte. A string reference costs one or two bytes of input
+/// but copies the whole string, so without a cumulative cap a small chunk (one
+/// long string, very many references) expands into hundreds of gigabytes.
+const STRING_CLONE_PER_INPUT_BYTE: usize = 16;
+/// Floor of that cap, so that small chunks are never near it.
+const MIN_STRING_CLONE_BYTES: usize = 16 * 1024 * 1024;
+/// Ceiling of that cap, whatever the input size.
+const MAX_STRING_CLONE_BYTES: usize = 256 * 1024 * 1024;
+
+/// An empty `Vec` with room for `capacity` elements, or an ordinary error where
+/// `Vec::with_capacity` would abort the process.
+fn reserved<T>(capacity: usize, what: &str) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(capacity)
+        .map_err(|e| anyhow::anyhow!("cannot reserve memory for {capacity} {what}: {e}"))?;
+    Ok(v)
+}
+
+/// The fewest bytes one proto can occupy in a container of `version`.
+fn min_proto_bytes(version: u8) -> usize {
+    // maxstack, params, upvalues, vararg; then one byte each for size_code,
+    // size_k, size_p, line_defined, debug name, line-info flag, debug-info flag.
+    let mut n = 11;
+    if version >= 4 {
+        n += 2; // flags, type-info size
+    }
+    if version == 11 {
+        n += 1; // feedback slot count
+    }
+    if version >= 12 {
+        n += 1; // proto size prefix
+    }
+    n
+}
 
 /// Main entry point: parse raw Luau bytecode into a Chunk
 pub fn parse(data: &[u8]) -> Result<Chunk> {
+    // Before any dispatch: the input cap covers the Lua 5.1 path too.
+    limits::check_input_limits(data)?;
     // PUC-Rio Lua chunks start `\x1bLua`; read as Luau their ESC byte looks like
     // "version 27". Lua 5.1 is transcoded into this same model (canonical Luau
     // numbering); other Lua versions get a clear error from the same reader.
@@ -36,11 +75,40 @@ pub fn parse(data: &[u8]) -> Result<Chunk> {
 struct BytecodeReader<'a> {
     data: &'a [u8],
     offset: usize,
+    limits: DecodeLimits,
+    /// Instructions declared by the protos read so far.
+    total_instructions: usize,
+    /// String-table bytes copied so far, and the most this input may copy.
+    cloned_bytes: usize,
+    clone_cap: usize,
 }
 
 impl<'a> BytecodeReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, offset: 0 }
+        Self {
+            data,
+            offset: 0,
+            limits: limits::current_limits(),
+            total_instructions: 0,
+            cloned_bytes: 0,
+            clone_cap: data
+                .len()
+                .saturating_mul(STRING_CLONE_PER_INPUT_BYTE)
+                .clamp(MIN_STRING_CLONE_BYTES, MAX_STRING_CLONE_BYTES),
+        }
+    }
+
+    /// An owned copy of a string-table entry, charged against the clone cap.
+    fn copy_string(&mut self, s: &str) -> Result<String> {
+        self.cloned_bytes = self.cloned_bytes.saturating_add(s.len());
+        if self.cloned_bytes > self.clone_cap {
+            return Err(anyhow::Error::new(LimitError::OutputTooLarge {
+                len: self.cloned_bytes,
+                max_output_bytes: self.clone_cap,
+            })
+            .context("string-table references expand past the copy cap"));
+        }
+        Ok(s.to_owned())
     }
 
     /// Bytes left to read.
@@ -181,7 +249,7 @@ impl<'a> BytecodeReader<'a> {
     fn read_string_table(&mut self) -> Result<Vec<String>> {
         let count = self.read_varint()? as usize;
         // Each entry is at least its one-byte length varint.
-        let mut strings = Vec::with_capacity(self.capacity_for(count, 1));
+        let mut strings = reserved(self.capacity_for(count, 1), "strings")?;
         for _ in 0..count {
             let len = self.read_varint()? as usize;
             let bytes = self.read_bytes(len)?;
@@ -196,15 +264,12 @@ impl<'a> BytecodeReader<'a> {
     fn read_string_ref(&mut self, strings: &[String]) -> Result<Option<String>> {
         let idx = self.read_varint()? as usize;
         if idx == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(
-                strings
-                    .get(idx - 1)
-                    .cloned()
-                    .unwrap_or_else(|| format!("<invalid_string_{}>", idx)),
-            ))
+            return Ok(None);
         }
+        Ok(Some(match strings.get(idx - 1) {
+            Some(s) => self.copy_string(s)?,
+            None => format!("<invalid_string_{}>", idx),
+        }))
     }
 
     /// Read a single constant from the constant table
@@ -223,10 +288,10 @@ impl<'a> BytecodeReader<'a> {
             3 => {
                 // String reference
                 let idx = self.read_varint()? as usize;
-                let s = strings
-                    .get(idx.wrapping_sub(1))
-                    .cloned()
-                    .unwrap_or_else(|| format!("<invalid_string_{}>", idx));
+                let s = match strings.get(idx.wrapping_sub(1)) {
+                    Some(s) => self.copy_string(s)?,
+                    None => format!("<invalid_string_{}>", idx),
+                };
                 Ok(Constant::String(s))
             }
             4 => {
@@ -235,7 +300,7 @@ impl<'a> BytecodeReader<'a> {
                 Ok(Constant::Import(val))
             }
             5 => {
-                // LBC_CONSTANT_TABLE — basic form: just a list of key constant
+                // LBC_CONSTANT_TABLE - basic form: just a list of key constant
                 // indices. Each field is initialized to nil / 0.0 at runtime,
                 // and SETTABLEKS instructions fill in the values afterwards.
                 let len = self.read_varint()? as usize;
@@ -269,7 +334,7 @@ impl<'a> BytecodeReader<'a> {
                 //   int32_t constantIdx = read<int32_t>(...);
                 // Without handling the int32, the parser advances by the
                 // wrong number of bytes and every subsequent constant /
-                // proto member is misaligned — and all named-field table
+                // proto member is misaligned - and all named-field table
                 // literals decompile as empty `{}`.
                 let len = self.read_varint()? as usize;
                 // varint key (>= 1 byte) + fixed int32 value index.
@@ -392,7 +457,20 @@ impl<'a> BytecodeReader<'a> {
 
         // Instructions
         let size_code = self.read_varint()? as usize;
-        let mut code = Vec::with_capacity(self.capacity_for(size_code, 4));
+        // Order matters. A count the input cannot back stays a truncation
+        // error (tolerant mode salvages those); a backed count is then held to
+        // the per-proto and cumulative caps before anything is allocated.
+        self.end_of(size_code.saturating_mul(4), "instructions")?;
+        limits::check_proto_limits(size_code, 0)?;
+        self.total_instructions = self.total_instructions.saturating_add(size_code);
+        if self.total_instructions > self.limits.max_total_instructions {
+            return Err(anyhow::Error::new(LimitError::TooManyInstructions {
+                count: self.total_instructions,
+                max: self.limits.max_total_instructions,
+            })
+            .context("cumulative instruction count exceeds max_total_instructions"));
+        }
+        let mut code = reserved(self.capacity_for(size_code, 4), "instructions")?;
         for _ in 0..size_code {
             code.push(self.read_u32()?);
         }
@@ -470,7 +548,8 @@ impl<'a> BytecodeReader<'a> {
 
         // Constants
         let size_k = self.read_varint()? as usize;
-        let mut constants = Vec::with_capacity(self.capacity_for(size_k, 1));
+        limits::check_proto_limits(size_code, size_k)?;
+        let mut constants = reserved(self.capacity_for(size_k, 1), "constants")?;
         for _ in 0..size_k {
             constants.push(self.read_constant(strings, version)?);
         }
@@ -542,7 +621,15 @@ impl<'a> BytecodeReader<'a> {
             // Local variables
             let size_locals = self.read_varint()? as usize;
             // name ref + start pc + end pc (varints) + register byte.
-            let mut locals = Vec::with_capacity(self.capacity_for(size_locals, 4));
+            self.end_of(size_locals.saturating_mul(4), "local variables")?;
+            if size_locals > self.limits.max_constants {
+                return Err(anyhow::Error::new(LimitError::TooManyConstants {
+                    count: size_locals,
+                    max: self.limits.max_constants,
+                })
+                .context("debug local table exceeds max_constants"));
+            }
+            let mut locals = reserved(self.capacity_for(size_locals, 4), "local variables")?;
             for _ in 0..size_locals {
                 let name = self.read_string_ref(strings)?.unwrap_or_default();
                 let start_pc = self.read_varint()?;
@@ -558,7 +645,17 @@ impl<'a> BytecodeReader<'a> {
 
             // Upvalue names
             let size_upvalues = self.read_varint()? as usize;
-            let mut upvalue_names = Vec::with_capacity(self.capacity_for(size_upvalues, 1));
+            self.end_of(size_upvalues, "upvalue names")?;
+            // A proto's upvalue count is one byte, so it cannot name more.
+            if size_upvalues > usize::from(u8::MAX) {
+                bail!(
+                    "upvalue name count {} exceeds 255 at offset {}",
+                    size_upvalues,
+                    self.offset
+                );
+            }
+            let mut upvalue_names =
+                reserved(self.capacity_for(size_upvalues, 1), "upvalue names")?;
             for _ in 0..size_upvalues {
                 upvalue_names.push(self.read_string_ref(strings)?.unwrap_or_default());
             }
@@ -576,7 +673,7 @@ impl<'a> BytecodeReader<'a> {
         // slot a kind byte (LFT_CALLTARGET = 0) and a varint pc.
         //
         // In v12+ each proto is length-prefixed and the trailing feedback-vector
-        // and cost-function sections are OPTIONAL — the Luau compiler emits them
+        // and cost-function sections are OPTIONAL - the Luau compiler emits them
         // only when call-feedback / cost modelling is enabled. Rather than model
         // exactly when each appears, we rely on the self-framing resync below to
         // jump to the precise proto boundary. Verified against v12 chunks
@@ -715,9 +812,12 @@ impl<'a> BytecodeReader<'a> {
         // Function prototypes
         let proto_count = self.read_varint()? as usize;
         log::debug!("Proto count: {}", proto_count);
+        limits::check_chunk_limits(self.data.len(), proto_count)?;
 
-        // Every proto occupies at least one byte of input.
-        let mut protos = Vec::with_capacity(self.capacity_for(proto_count, 1));
+        let mut protos = reserved(
+            self.capacity_for(proto_count, min_proto_bytes(version)),
+            "protos",
+        )?;
         for i in 0..proto_count {
             match self
                 .read_proto(&strings, version)
@@ -767,5 +867,96 @@ impl<'a> BytecodeReader<'a> {
             protos,
             main_proto,
         })
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    /// A v5 chunk: `strings`, then `protos` copies of one proto body.
+    fn chunk(strings: &[&[u8]], protos: usize, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![5, 1]; // version 5: the userdata remap list exists
+        varint(&mut v, strings.len() as u64);
+        for s in strings {
+            varint(&mut v, s.len() as u64);
+            v.extend_from_slice(s);
+        }
+        v.push(0); // userdata remap terminator
+        varint(&mut v, protos as u64);
+        for _ in 0..protos {
+            v.extend_from_slice(body);
+        }
+        v.push(0); // main proto
+        v
+    }
+
+    fn proto_body(code: usize, constant_refs: usize) -> Vec<u8> {
+        let mut b = vec![0, 0, 0, 0, 0, 0]; // header + empty type info
+        varint(&mut b, code as u64);
+        b.extend(std::iter::repeat(0u8).take(code * 4));
+        varint(&mut b, constant_refs as u64);
+        for _ in 0..constant_refs {
+            b.extend_from_slice(&[3, 1]); // string constant, string #1
+        }
+        b.extend_from_slice(&[0, 0, 0, 0, 0]); // children, line, name, line/debug info
+        b
+    }
+
+    fn limit_error(err: &anyhow::Error) -> &LimitError {
+        err.chain()
+            .find_map(|e| e.downcast_ref::<LimitError>())
+            .unwrap_or_else(|| panic!("not a limit error: {err:#}"))
+    }
+
+    #[test]
+    fn string_clone_bomb_is_refused() {
+        let long = vec![b'a'; 64 * 1024];
+        // 400 references to 64 KiB is 25 MiB of copies from a 66 KiB chunk.
+        let data = chunk(&[&long], 1, &proto_body(0, 400));
+        let err = parse(&data).expect_err("bomb must be refused");
+        assert!(matches!(limit_error(&err), LimitError::OutputTooLarge { .. }), "{err:#}");
+        assert!(!partial::is_truncation(&err));
+        // The same shape at an ordinary size still parses.
+        let data = chunk(&[&long], 1, &proto_body(0, 4));
+        assert_eq!(parse(&data).unwrap().protos[0].constants.len(), 4);
+    }
+
+    #[test]
+    fn cumulative_instruction_cap_bites_across_protos() {
+        let data = chunk(&[], 3, &proto_body(4, 0));
+        assert!(parse(&data).is_ok());
+        let tight = DecodeLimits {
+            max_total_instructions: 10,
+            ..DecodeLimits::default()
+        };
+        let err = limits::with_limits(tight, || parse(&data)).expect_err("12 > 10");
+        assert!(
+            matches!(limit_error(&err), LimitError::TooManyInstructions { count: 12, max: 10 }),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn input_cap_covers_the_lua51_dispatch() {
+        let tight = DecodeLimits {
+            max_input_bytes: 8,
+            ..DecodeLimits::default()
+        };
+        let data = b"\x1bLuaQ\x00\x01\x04\x08\x04\x08\x00".to_vec();
+        let err = limits::with_limits(tight, || parse(&data)).expect_err("12 > 8");
+        assert!(matches!(limit_error(&err), LimitError::InputTooLarge { .. }), "{err:#}");
     }
 }

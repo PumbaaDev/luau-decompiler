@@ -4,11 +4,11 @@
 //! Luau source validation.
 //!
 //! Strategy, in order of preference:
-//!   1. External `luau` / `luau-analyze` / `luau-check` on PATH — full parser.
-//!   2. Built-in lexical sanity check — balances brackets/keywords, counts
+//!   1. External `luau` / `luau-analyze` / `luau-check` on PATH - full parser.
+//!   2. Built-in lexical sanity check - balances brackets/keywords, counts
 //!      line numbers for unterminated strings/comments.
 //!
-//! The built-in checker is intentionally a cheap linter — it won't catch
+//! The built-in checker is intentionally a cheap linter - it won't catch
 //! every malformed expression, but it will flag the common failure modes
 //! produced by a bad decompile (unbalanced `end`, stray `)` , truncated
 //! strings, etc.) so it's useful as a CI smoke test when `luau` isn't
@@ -185,7 +185,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
                         "line {}: unterminated long comment (looking for {:?})",
                         start_line, closer
                     ));
-                    // stop — nothing sane past this
+                    // stop - nothing sane past this
                     return ValidationResult {
                         ok: false,
                         checker: "builtin",
@@ -196,7 +196,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
                 i = j;
                 continue;
             }
-            // line comment — skip to newline
+            // line comment - skip to newline
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -249,7 +249,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
             while i < bytes.len() {
                 let c = bytes[i];
                 if c == b'\\' && i + 1 < bytes.len() {
-                    // escape — skip next char
+                    // escape - skip next char
                     if bytes[i + 1] == b'\n' {
                         line += 1;
                     }
@@ -257,7 +257,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
                     continue;
                 }
                 if c == b'\n' {
-                    // unescaped newline in short string — error
+                    // unescaped newline in short string - error
                     errors.push(format!(
                         "line {}: unterminated string (got newline before closing {})",
                         start_line, quote as char
@@ -302,7 +302,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
                 "function" => blocks.push(("function", line)),
                 "repeat" => blocks.push(("repeat", line)),
                 "if" => {
-                    // "if" opens a block; `then` pushes another — we collapse: we only push
+                    // "if" opens a block; `then` pushes another - we collapse: we only push
                     // on `then`, so ignore `if` here.
                 }
                 "end" => match blocks.pop() {
@@ -317,7 +317,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
                 },
                 "elseif" => {
                     // `if a then … elseif b then … end` closes with ONE `end`, but the
-                    // `then` arm below pushes for EVERY `then` token — including the one
+                    // `then` arm below pushes for EVERY `then` token - including the one
                     // that follows `elseif`. Left alone that leaks one stack entry per
                     // `elseif`, and because the stack is LIFO the survivor reported at
                     // EOF is the OUTERMOST opener, so the message blamed a `function`
@@ -334,7 +334,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
                     }
                 }
                 "else" => {
-                    // `else` continues the same arm — no push, no pop.
+                    // `else` continues the same arm - no push, no pop.
                 }
                 _ => {}
             }
@@ -413,7 +413,7 @@ pub fn run_builtin(src: &str) -> ValidationResult {
     }
 }
 
-/// Match `[[`, `[=[`, `[==[`, ... — returning the matching closer string,
+/// Match `[[`, `[=[`, `[==[`, ... - returning the matching closer string,
 /// number of lines consumed by the opener (always 0 here, one-line opener),
 /// and the byte count the opener occupies.
 fn match_long_bracket_open(rest: &[u8]) -> Option<(String, usize, usize)> {

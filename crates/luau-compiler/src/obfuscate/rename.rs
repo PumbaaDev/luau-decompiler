@@ -6,7 +6,7 @@
 //! The encoder always emits **canonical** opcode bytes (`Op::PushNil as u8 = 0`,
 //! etc.). This pass walks every instruction in every proto and rewrites the
 //! opcode byte through a build-specific permutation. The dispatcher is then
-//! generated keyed on the permuted bytes — so two builds of the same input
+//! generated keyed on the permuted bytes - so two builds of the same input
 //! emit different byte values for the same opcode, and the dispatcher's tree
 //! splits at different pivots.
 
@@ -74,7 +74,7 @@ mod tests {
         let p = build_permutation(0x12345678);
         let mut seen = [false; 256];
         for &b in p.iter() {
-            assert!(!seen[b as usize], "perm not a bijection — byte {b} duplicated");
+            assert!(!seen[b as usize], "perm not a bijection - byte {b} duplicated");
             seen[b as usize] = true;
         }
     }

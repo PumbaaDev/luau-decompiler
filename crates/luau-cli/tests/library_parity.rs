@@ -199,6 +199,7 @@ fn library_matches_cli_on_corpus_sample() {
                 let opts = DecompileOptions {
                     opmap_db: OpmapDbChoice::Custom(db),
                     v10plus: V10PlusMode::DetectorFallback,
+                    ..Default::default()
                 };
                 let lib = luau_core::decompile_with_options(&data, &opts).map_err(|e| format!("{e:#}"));
                 if let Err(m) = compare(&f, lib, cli_decompile(&f, Some(path))) {

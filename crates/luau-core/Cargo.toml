@@ -8,6 +8,19 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+# Strict allowlist so `cargo package` stays small and clean: sources, the files
+# they embed at compile time (opcode database, probe sources), and the notices.
+# Never the fixture corpus (.luac), probe scratch, or example corpora.
+include = [
+    "src/**/*.rs",
+    "tests/**/*.rs",
+    "examples/**/*.rs",
+    "opmap_db/roblox_v9_live.json",
+    "probe/sources/**/*.luau",
+    "LICENSE",
+    "NOTICE",
+]
+
 [lib]
 # Doc comments in this crate carry illustrative disassembly and pseudo-code, not
 # runnable Rust examples, so doc-tests are disabled (the test gate is --lib).
@@ -23,8 +36,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-default = []
+default = ["corpus"]
 serde = []
+# Fixture-backed lifter regression tests (the .luac corpus under
+# src/decompiler/lifter/tests/fixtures). On by default for local gates; the
+# packaged .crate excludes the fixture corpus (the include allowlist below
+# only takes .rs files), so those modules gate cleanly on this feature.
+corpus = []
 
 [dev-dependencies]
 # Phase C4 bonus: parse decompiler output to assert syntactic validity in the

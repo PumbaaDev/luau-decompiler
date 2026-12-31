@@ -133,7 +133,7 @@ fn b093c_if_return_false_followed_by_return_true() {
 
 #[test]
 fn b093c_if_return_true_else_return_true_preserved() {
-    // if cond then return true else return true end — both same, no collapse
+    // if cond then return true else return true end - both same, no collapse
     let mut stmts = vec![Stat::If {
         condition: name("cond"),
         then_body: vec![Stat::Return {
@@ -153,7 +153,7 @@ fn b093c_if_return_true_else_return_true_preserved() {
 
 #[test]
 fn b093c_if_return_nonbool_preserved() {
-    // if cond then return 42 else return false end — not bool-only
+    // if cond then return 42 else return false end - not bool-only
     let mut stmts = vec![Stat::If {
         condition: name("cond"),
         then_body: vec![Stat::Return {

@@ -621,7 +621,7 @@ pub(super) enum RetVal {
 /// in the JUMP-SITE register state (the block's own literal loads override).
 /// This holds however the parent carved the range.
 ///
-/// Evidence (v12 oracle, read against disassembly and reference oracle):
+/// Evidence (v12 oracle, read against disassembly and reference decompiler):
 /// `29029f13 Close` pc73 `JUMPXEQKNIL Frame -> 116 RETURN` was dropped, so
 /// Close dereferenced a nil Frame; `40368de6 strCommas` pc23
 /// `JUMPIF R1 -> 38 RETURN R1` was dropped, so `A and B or C` always returned

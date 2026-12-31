@@ -6,7 +6,7 @@
 //! Keystream = xorshift32 driven from a single master seed. Encryption is
 //! sequential across every encrypted item, in the same order the runtime
 //! decryption bootstrap walks them: each proto's code, then each string
-//! constant. Numeric constants stay as literals — numbers don't carry the
+//! constant. Numeric constants stay as literals - numbers don't carry the
 //! semantic signal that strings + bytecode do.
 
 use crate::vm::{Const, Module, StringState};
@@ -70,7 +70,7 @@ pub fn encrypt(mut module: Module, opts: &ProtectOptions) -> Module {
 
 /// Stable hash of every encrypted byte in the module, in the same order the
 /// runtime decryption walks them. Must match `_hash_module` in `runtime.rs`
-/// exactly — they're a pair.
+/// exactly - they're a pair.
 fn ciphertext_hash(module: &Module) -> u32 {
     let mut h: u32 = 0;
     for proto in &module.protos {

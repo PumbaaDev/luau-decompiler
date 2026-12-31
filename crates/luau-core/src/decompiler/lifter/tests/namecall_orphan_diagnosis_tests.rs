@@ -7,7 +7,7 @@
 //! Investigated 2026-04-20 while tracking the 1611-occurrence
 //! `local Foo = { MethodName = "MethodName" }` artifact in HUD/Shop/
 //! ChallengePass. Hypothesis that an orphan NAMECALL produces that
-//! table shape was FALSIFIED here — the lifter correctly emits empty
+//! table shape was FALSIFIED here - the lifter correctly emits empty
 //! output when the pending MethodCall is never consumed by a CALL.
 //! These tests lock that good behavior so regressions are caught.
 
@@ -123,7 +123,7 @@ fn newtable_settableks_emits_table_literal() {
 #[test]
 fn newtable_at_pending_namecall_register_does_not_leak() {
     // Hypothesis: NAMECALL leaves pending MethodCall at R1, NEWTABLE at
-    // the SAME register R1 should cleanly overwrite — no `{Get = "Get"}`
+    // the SAME register R1 should cleanly overwrite - no `{Get = "Get"}`
     // leaking from the NAMECALL's method-name string through.
     let code = vec![
         insn_ad(OP_GETGLOBAL, 0, 0),
@@ -153,7 +153,7 @@ fn loadk_then_settableks_emits_matching_key_value() {
     // SETTABLEKS R0["Get"] = R1. Produces exactly `{ Get = "Get" }`.
     // This test documents that when BOTH the SETTABLEKS AUX string AND
     // the value-register string happen to match, the lifter faithfully
-    // emits the K=K shape — meaning the corpus bug is upstream (some
+    // emits the K=K shape - meaning the corpus bug is upstream (some
     // bytecode is being (mis)decoded to produce these two matching
     // strings). NOT a lifter bug at this level.
     let code = vec![

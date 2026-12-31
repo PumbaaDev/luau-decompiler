@@ -16,7 +16,7 @@
 //! But every script from one client version shares ONE permutation. Across
 //! files the same shuffled byte recurs with the same true meaning, while the
 //! detectors' *errors* vary from file to file. Pooling one vote per file and
-//! taking the majority recovers about 70% of byte slots — a ~20 point gain from
+//! taking the majority recovers about 70% of byte slots - a ~20 point gain from
 //! evidence that is already being computed and thrown away.
 //!
 //! # Two rules that are not negotiable
@@ -29,7 +29,7 @@
 //! *worse* (~36-49%) than no cache at all (~50%), and why the damage is worst
 //! when the smallest, least-evidenced file happens to go first.
 //!
-//! **2. One file, one vote — never weight by detector confidence.** Weighting
+//! **2. One file, one vote - never weight by detector confidence.** Weighting
 //! by [`OpcodeMap::heuristic_evidence`] measures ~63% against ~70% for plain
 //! majority. That field counts how many detector passes re-confirmed a byte
 //! across three near-identical re-runs of the same detectors on the same file,
@@ -61,7 +61,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone)]
 pub struct Ballot {
     /// Content identity of the bytecode this ballot came from. Re-observing the
-    /// same script must replace its ballot, not add a second one — otherwise a
+    /// same script must replace its ballot, not add a second one - otherwise a
     /// frequently re-decompiled script accumulates unbounded weight.
     pub key: u64,
     /// Solo heuristic map: shuffled byte -> canonical opcode, 255 = unmapped.
@@ -82,7 +82,7 @@ impl Ballot {
 /// locked prior a wrong entry costs two slots, not one: the byte is occupied so
 /// no detector can move it, and the canonical opcode is claimed so the byte
 /// that really holds that opcode cannot take it either. Withholding a mapping
-/// costs nothing by comparison — the byte stays 255, per-file detectors run on
+/// costs nothing by comparison - the byte stays 255, per-file detectors run on
 /// it unblocked, and bijection completion fills it exactly as it does when the
 /// cache simply has a gap. This mirrors the "prefer UNMAPPED over WRONG" rule
 /// the detector suite already applies to structurally-required opcodes.
@@ -110,7 +110,7 @@ impl Default for ConsensusConfig {
     /// The gates default to OFF because turning them on was measured and it
     /// LOSES, badly: `min_share_pct = 40` scores 60.5% against 70.4% ungated,
     /// and `min_margin_pct = 10` scores 66.5%. The reason is that withholding
-    /// is not free after all. A withheld byte does not stay honestly unmapped —
+    /// is not free after all. A withheld byte does not stay honestly unmapped -
     /// it falls through to bijection completion, which invents an answer from
     /// what this one chunk happens to contain. Even a 30%-share plurality drawn
     /// from dozens of files beats that invention. The gate's one real benefit,
@@ -123,13 +123,13 @@ impl Default for ConsensusConfig {
     /// turn them on again without re-measuring.
     ///
     /// `min_ballots` is the one gate that IS worth paying for, and 3 was too
-    /// low. Measured end to end — pool the first K ballots in smallest-file-
+    /// low. Measured end to end - pool the first K ballots in smallest-file-
     /// first arrival order, then score the map every file actually decodes with
     /// against ground truth, 800 present byte-slots per seed:
     ///
     /// ```text
     ///   K     seed 42  seed 1337  seed 424242  seed 55555   mean   vs solo
-    ///   solo   55.88     56.62       57.00        58.38     56.97      —
+    ///   solo   55.88     56.62       57.00        58.38     56.97      -
     ///   3      50.00     54.50       56.88        60.25     55.41    -1.56
     ///   4      49.62     55.12       52.00        57.88     53.66    -3.31
     ///   5      58.75     61.88       60.88        63.62     61.28    +4.31
@@ -137,7 +137,7 @@ impl Default for ConsensusConfig {
     ///   7      60.50     65.38       65.12        68.00     64.75    +7.78
     /// ```
     ///
-    /// Three or four ballots is not yet a consensus — it is a couple of tiny
+    /// Three or four ballots is not yet a consensus - it is a couple of tiny
     /// files' guesses, and publishing them LOCKS those guesses as a prior, which
     /// is strictly worse than letting each file detect for itself. From five
     /// ballots on, pooling wins on every seed and never looks back. Raising the
@@ -158,7 +158,7 @@ impl Default for ConsensusConfig {
 ///
 /// The diagnostic fields are not decoration. A byte whose winner holds 8 of 30
 /// against 13 rivals is a *measured detector gap*, and the vote table is the
-/// only place that fact is observable — the old single-map cache erased it by
+/// only place that fact is observable - the old single-map cache erased it by
 /// construction. That makes this the ranked worklist for which detectors are
 /// worth writing next, which matters because new detectors are the only lever
 /// left once consensus has been taken.
@@ -172,7 +172,7 @@ pub struct Resolved {
     pub support: [u32; 256],
     /// Bytes where a winner existed but failed the gate.
     pub withheld: [bool; 256],
-    /// Distinct opcodes proposed per byte — high means a fractured vote.
+    /// Distinct opcodes proposed per byte - high means a fractured vote.
     pub rivals: [u32; 256],
     /// Ballots that took part.
     pub ballots: usize,
@@ -196,7 +196,7 @@ impl Resolved {
 /// addition and ties broken on `(count, byte, opcode)`, so the result does not
 /// depend on the order ballots arrived in. That property is the direct fix for
 /// the measured 13-point spread between processing the same corpus
-/// alphabetically versus smallest-file-first — under the old last-write-wins
+/// alphabetically versus smallest-file-first - under the old last-write-wins
 /// cache the arrival order changed the answer.
 ///
 /// Assignment is greedy bipartite matching over `(votes, byte, opcode)` triples
@@ -240,15 +240,15 @@ pub fn resolve(ballots: &[Ballot], cfg: &ConsensusConfig) -> Resolved {
 
     // Priority list, ranked by RAW VOTE COUNT.
     //
-    // Ranking by agreement *share* instead is the obvious refinement — 5 of 5
-    // files agreeing looks more certain than 13 of 47 — and it was tried and it
+    // Ranking by agreement *share* instead is the obvious refinement - 5 of 5
+    // files agreeing looks more certain than 13 of 47 - and it was tried and it
     // loses: smoothed share scores 68.4% against 70.4% for raw counts, and
     // drops fully-correct files from 5 of 47 to 4. Raw count is not really
     // measuring popularity here; a byte occurring in many files has had many
     // independent chances to be called correctly, and that breadth turns out to
     // carry more signal than the local agreement rate does.
     //
-    // Deterministic total order — votes, then byte, then opcode — so the result
+    // Deterministic total order - votes, then byte, then opcode - so the result
     // is a pure function of the ballot SET and not of arrival order.
     let mut triples: Vec<(u32, u8, u8)> = Vec::new();
     for byte in 0..256usize {
@@ -288,8 +288,8 @@ pub fn resolve(ballots: &[Ballot], cfg: &ConsensusConfig) -> Resolved {
 
         // The six comparison branches (27..=32) are the one family where a lone
         // vote is worth less than no vote. They are mutually confusable by
-        // construction — same encoding, same operand shape, differing only in
-        // which way the test runs — so a single file's reading of one is close
+        // construction - same encoding, same operand shape, differing only in
+        // which way the test runs - so a single file's reading of one is close
         // to a coin flip. Worse, pinning one wrongly denies that opcode to the
         // byte that really holds it, and the family fills from a fixed
         // elimination order, so one bad pin cascades through the rest of it.
@@ -387,7 +387,7 @@ impl BallotBox {
     /// *worse than using no store at all*, whereas the same store filtered by
     /// this predicate scores the same as a single-shuffle store.
     ///
-    /// Nothing is deleted and no bucket state is kept — the filter is applied
+    /// Nothing is deleted and no bucket state is kept - the filter is applied
     /// per query, so a store spanning many client versions stays useful for all
     /// of them and a ballot can never end up permanently in the wrong group.
     pub fn resolve_for(&self, probe: &Ballot, cfg: &ConsensusConfig) -> Resolved {
@@ -407,11 +407,11 @@ impl BallotBox {
 /// the byte). `Return` and `PrepVarargs` are detected in every file of the
 /// measured corpus and agree unanimously; `GetImport` and `Call` are close
 /// behind. Comparing whole maps instead would be far weaker, because it would
-/// average the ~50%-accurate bulk of the map into the decision — the mistake
+/// average the ~50%-accurate bulk of the map into the decision - the mistake
 /// that makes whole-map agreement ratios mis-cluster.
 pub const ANCHOR_OPCODES: [u8; 11] = [
-    22, // Return       — present and unanimous in every measured file
-    65, // PrepVarargs  — likewise
+    22, // Return       - present and unanimous in every measured file
+    65, // PrepVarargs  - likewise
     12, // GetImport
     21, // Call
     6,  // Move
@@ -427,7 +427,7 @@ pub const ANCHOR_OPCODES: [u8; 11] = [
 /// readings of the same permutation.
 ///
 /// An ABSOLUTE count, deliberately not a share of the overlap. Anchor
-/// *disagreement* is mostly detector error, which is common — the weaker
+/// *disagreement* is mostly detector error, which is common - the weaker
 /// anchors are only ~80-95% reliable, so a genuine peer routinely disagrees on
 /// several. Anchor *agreement* across different permutations, by contrast,
 /// requires the same opcode to land on the same byte by chance, about 1/256 per
@@ -512,7 +512,7 @@ pub fn encode_ballot(b: &Ballot) -> String {
     )
 }
 
-/// Decode one JSON line. Returns `None` for anything unparseable — callers skip
+/// Decode one JSON line. Returns `None` for anything unparseable - callers skip
 /// bad lines rather than failing the whole store.
 pub fn decode_ballot(line: &str) -> Option<Ballot> {
     let line = line.trim();
@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn fractured_vote_is_withheld_and_leaves_the_opcode_free() {
         // Modelled on the measured pathological byte: present in many files,
-        // a dozen rival guesses, plurality far below half — and the true
+        // a dozen rival guesses, plurality far below half - and the true
         // opcode never proposed for it. Publishing that plurality would cost
         // two slots, because it also locks the canonical opcode away from the
         // byte that really holds it.
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn default_ballot_floor_clears_the_measured_cold_zone() {
-        // Not a style preference — 3 and 4 ballots were MEASURED to decode
+        // Not a style preference - 3 and 4 ballots were MEASURED to decode
         // worse than no store at all (-1.6 and -3.3 points of byte accuracy
         // across four permutation seeds), because publishing a two-or-three
         // file majority locks those files' guesses in as a prior. Five is the
@@ -800,7 +800,7 @@ mod tests {
         x[0x55] = 6; // Move
         let mut y = x;
         y[0x40] = 255;
-        y[0x41] = 21; // one weak anchor mis-detected — still the same shuffle
+        y[0x41] = 21; // one weak anchor mis-detected - still the same shuffle
         let mut z = [255u8; 256];
         z[0x07] = 22; // wholly different permutation
         z[0x9C] = 65;
@@ -855,7 +855,7 @@ mod tests {
             }
             book.cast(Ballot::new(i, m, p));
         }
-        // Shuffle B: five files — a MAJORITY of the store — say 0x30 is 9.
+        // Shuffle B: five files - a MAJORITY of the store - say 0x30 is 9.
         for i in 10..15u64 {
             let mut m = [255u8; 256];
             anchor(&mut m, 0x07, 0x9C, 0x22);

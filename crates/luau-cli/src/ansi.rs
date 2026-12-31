@@ -3,7 +3,7 @@
 
 //! Lightweight ANSI color helper.
 //!
-//! No external `colored` / `termcolor` crate — a single 32-byte struct
+//! No external `colored` / `termcolor` crate - a single 32-byte struct
 //! of `&'static str` escape codes that are empty when color is disabled.
 //! Honors `NO_COLOR`, `CLICOLOR=0`, and non-TTY stdout automatically.
 

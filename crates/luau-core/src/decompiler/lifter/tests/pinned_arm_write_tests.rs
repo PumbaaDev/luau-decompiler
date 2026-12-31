@@ -2,7 +2,7 @@
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
 //! A register the premateralizer PINNED across if/else arm spans must have
-//! EVERY arm write emitted as an assignment to the pinned binding — including
+//! EVERY arm write emitted as an assignment to the pinned binding - including
 //! writes from handlers that park into the register file directly (GETUPVAL /
 //! LOADNIL / GETGLOBAL) instead of routing through `store_complex`.
 //!
@@ -20,14 +20,14 @@
 //! ```
 //!
 //! The premateralizer correctly seeded the six locals before the `if` and
-//! pinned R1..R6 across both arm spans — traced live: the parent's CAPTURE
+//! pinned R1..R6 across both arm spans - traced live: the parent's CAPTURE
 //! inference and the child's GETUPVAL name resolution were BOTH correct at
 //! lift time. The loss is purely the write path: the GETUPVAL handler parks
 //! `regs[a] = Name(upval)` without emitting, the join annihilates the
 //! disagreeing parks, and every post-join read mints an unbound `vN`
 //! (hoisted by free_var_decls, flagged `declared_never_assigned`).
 //!
-//! The one existing rescue — the empty-arm phi reconstruction — deliberately
+//! The one existing rescue - the empty-arm phi reconstruction - deliberately
 //! bails when either arm emits ANY statement, which is exactly the RingPulse
 //! shape (the arms also rewrite the parameter through `store_complex`, which
 //! emits). These tests pin the statement-bearing shape; the phi-path and
@@ -87,8 +87,8 @@ fn proto(code: Vec<u32>, constants: Vec<Constant>, num_upvalues: u8, name: &str)
 
 /// Parent captures two named values into a child that nil-seeds R1, then runs
 /// a diamond where EACH arm both (a) rewrites the parameter through
-/// `store_complex` — so the arm emits a statement and the empty-arm phi
-/// rescue cannot fire — and (b) writes the seed through a direct-park handler
+/// `store_complex` - so the arm emits a statement and the empty-arm phi
+/// rescue cannot fire - and (b) writes the seed through a direct-park handler
 /// (the write under test). R1 is read after the join. This is the RingPulse
 /// child in miniature.
 ///
@@ -169,7 +169,7 @@ fn assign_lines(out: &str) -> Vec<&str> {
 }
 
 /// Find the single name N for which BOTH `N = <then_rhs>` and
-/// `N = <else_rhs>` appear — the pinned binding both arm writes landed on.
+/// `N = <else_rhs>` appear - the pinned binding both arm writes landed on.
 fn binding_carrying_both(out: &str, then_rhs: &str, else_rhs: &str) -> Option<String> {
     let lines = assign_lines(out);
     for l in &lines {
@@ -203,7 +203,7 @@ fn getupval_write_in_statement_arm_is_emitted() {
     assert!(
         bound.is_some(),
         "both arm writes must be emitted as assignments to the one pinned \
-         binding — a parked GETUPVAL is annihilated at the join and the \
+         binding - a parked GETUPVAL is annihilated at the join and the \
          post-join read goes permanently nil:\n{out}"
     );
 }
@@ -248,7 +248,7 @@ fn getglobal_write_in_statement_arm_is_emitted() {
 }
 
 /// Behavioral guard: statement-FREE arms stay on the phi-reconstruction path
-/// (`local x; if c then x = a else x = b end` — or a ternary), which already
+/// (`local x; if c then x = a else x = b end` - or a ternary), which already
 /// preserves both values. The pin fix must not regress it.
 #[test]
 fn statement_free_arms_still_reconstruct_both_values() {

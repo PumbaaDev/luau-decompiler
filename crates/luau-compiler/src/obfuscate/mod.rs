@@ -19,7 +19,7 @@ pub mod operands;
 pub mod rename;
 
 /// Apply every enabled obfuscation pass to `module`, in the order that's
-/// safe — e.g. junk injection runs before flattening so the flattener treats
+/// safe - e.g. junk injection runs before flattening so the flattener treats
 /// junk basic blocks as first-class states.
 pub fn apply(module: Module, opts: &ProtectOptions) -> Module {
     let mut m = module;
@@ -39,7 +39,7 @@ pub fn apply(module: Module, opts: &ProtectOptions) -> Module {
     if opts.permute_opcodes {
         m = rename::permute(m, opts);
     }
-    // Operand scrambling must also run before bulk encryption — the goal is
+    // Operand scrambling must also run before bulk encryption - the goal is
     // to keep operands garbled even after Phase 2 decryption.
     if opts.encrypt_operands {
         m = operands::scramble(m, opts);

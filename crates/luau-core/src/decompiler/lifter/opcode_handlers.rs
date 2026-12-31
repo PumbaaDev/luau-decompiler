@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Per-opcode lifting — the inner match arms that turn each bytecode
+//! Per-opcode lifting - the inner match arms that turn each bytecode
 //! instruction into an AST node update.
 //!
 //! Extracted from `lifter.rs` as part of Phase B0.52P6 (part 3/3).
@@ -11,7 +11,7 @@
 //! Roughly half of the helpers invoked from this file live here (private
 //! top-level `fn` with no explicit visibility), and the rest (register
 //! setup, store/emit primitives, aux-string resolution, import decoding)
-//! are imported from `super::*` — i.e., the `lifter/mod.rs` that owns
+//! are imported from `super::*` - i.e., the `lifter/mod.rs` that owns
 //! `DecompileContext`-adjacent state.
 //!
 //! Because the match body directly manipulates `regs: &mut Vec<RegVal>`
@@ -49,7 +49,7 @@ use super::{
     // Small expression builders.
     is_roblox_method_lvalue_artifact,
     is_self_referential_field_assign,
-    // Recursive closure lifting — called on every `NewClosure` opcode.
+    // Recursive closure lifting - called on every `NewClosure` opcode.
     lift_proto_inner,
     method_receiver_expr,
     mk_binop,
@@ -88,7 +88,7 @@ pub(super) fn p11_w27_closure_liveness_enabled() -> bool {
 }
 
 /// Phase C4: emit a `Stat::Comment` when a self-arithmetic instruction
-/// (A==B==C) operates on a register whose value is provably non-numeric —
+/// (A==B==C) operates on a register whose value is provably non-numeric -
 /// specifically a `Function` literal or `Nil`.  These patterns are always
 /// the result of a misidentified opmap (real Luau code never compiles
 /// `x = x op x` where x is a function or nil), so surfacing a Comment in
@@ -174,13 +174,13 @@ fn self_or_binop(regs: &[RegVal], a: usize, b: usize, c: usize, op: BinOp) -> Ex
     mk_binop(regs, b, c, op)
 }
 
-/// B0.54B helper — is this a generic-family register name that shouldn't
+/// B0.54B helper - is this a generic-family register name that shouldn't
 /// be used to promote a CALL arg from another generic (lateral swap)?
 /// Matches `v12`, `fn3`, `call7`, `arg4`, `upval_2`. Rejects real names
 /// that happen to share a prefix (`value`, `vec3`, `argon`, `calling`).
 /// `pub(super)` since round 4: the branch-seed pass in `mod.rs` must mint
 /// names OUTSIDE this family (a `vN` seed is folded chunk-wide by
-/// `free_var_decls` and treated as disposable by cleanup passes — the
+/// `free_var_decls` and treated as disposable by cleanup passes - the
 /// 551_Shop compile failure).
 pub(super) fn is_generic_placeholder(name: &str) -> bool {
     let rest = name
@@ -334,7 +334,7 @@ pub(crate) fn one_or_all_varargs(b: usize) -> Expr {
 /// May `op` appear in a foldable type-guard span?
 ///
 /// A type-guard span is a short straight-line computation whose result feeds a
-/// conditional jump — the `x:IsA(T)` / `type(x)` idiom. Only value setup plus
+/// conditional jump - the `x:IsA(T)` / `type(x)` idiom. Only value setup plus
 /// the guard's own call is allowed; a `SET*`, table build, closure or capture
 /// is a real side effect that must stay a statement in the arm, so it rejects
 /// the fold.
@@ -368,19 +368,19 @@ fn is_guard_span_op(op: LuauOpcode) -> bool {
 }
 
 /// Within a then-arm `[arm_start, then_end)`, is the leading run of value
-/// computation a short-circuit `and` term — a call whose result gates the arm
+/// computation a short-circuit `and` term - a call whose result gates the arm
 /// by jumping to the arm's own else on failure?
 ///
 /// `if x and x:IsA(T) then keep else make end` compiles to two `JUMPIFNOT`s
-/// that BOTH skip to the else; lifted one jump at a time the second — whose
-/// target is the else, one past this arm's end — is silently dropped and the
+/// that BOTH skip to the else; lifted one jump at a time the second - whose
+/// target is the else, one past this arm's end - is silently dropped and the
 /// `x:IsA(T)` call parks as a dead `local`, losing the type check. This spots
 /// that inner guard so the caller can fold it back into the condition.
 ///
 /// Returns `(guard_pc, is_jumpif, tested_register)`. Deliberately narrow: the
 /// span before the jump must be pure value setup ending in a call that DEFINES
 /// the tested register (`is_guard_span_op`), and the FIRST control-flow op seen
-/// must be that guard jump to `else_start` — anything else is real nested
+/// must be that guard jump to `else_start` - anything else is real nested
 /// control flow and returns None, so an ordinary `a and b` register test (no
 /// call, empty span) or a genuine inner branch is left untouched.
 fn find_leading_guard_jump(
@@ -447,8 +447,8 @@ fn find_leading_guard_jump_ex(
 
 /// Recover the value a folded guard span left in `g_reg` as an expression,
 /// so it can move into the `if` condition. The lift of the span either parks
-/// the call in the register (no statement) or, because its only reader — the
-/// guard jump — is out of range and gets dropped, materialises it as a single
+/// the call in the register (no statement) or, because its only reader - the
+/// guard jump - is out of range and gets dropped, materialises it as a single
 /// dead `local n = <call>`. In the latter case the dead declaration is removed
 /// (nothing reads it) and its value returned. Any other shape returns None and
 /// the caller abandons the fold.
@@ -830,7 +830,7 @@ fn fold_type_guard_chain(
     arm_start
 }
 
-/// Does `[start, end)` contain an observable side effect — a call or a store?
+/// Does `[start, end)` contain an observable side effect - a call or a store?
 ///
 /// Used to keep the type-guard fold safe. Folding the guard's call into the
 /// condition is only sound if the resulting `if` will SURVIVE: a branch whose
@@ -2737,7 +2737,7 @@ pub(super) fn is_control_flow_op(op: LuauOpcode) -> bool {
 /// Luau's register allocator may not reuse a REF-captured slot for a *different*
 /// local before a CLOSEUPVALS on it, so every write to such a register between
 /// the CAPTURE and that CLOSEUPVALS is by construction an assignment to the SAME
-/// variable — never the declaration of a new one. Without this the classic
+/// variable - never the declaration of a new one. Without this the classic
 /// forward-declaration shape
 ///
 /// ```luau
@@ -2747,7 +2747,7 @@ pub(super) fn is_control_flow_op(op: LuauOpcode) -> bool {
 /// ```
 ///
 /// re-derives R0's name through the uniquing allocator, gets `isOdd3`, and
-/// declares a second binding — leaving `isEven`'s upvalue pointing at the
+/// declares a second binding - leaving `isEven`'s upvalue pointing at the
 /// still-nil original.
 ///
 /// Only a properly remapped `CAPTURE` counts. The structural fallback used
@@ -2899,7 +2899,7 @@ fn pinned_alias_write_would_clobber_upvalue(
 }
 
 /// A write to a register the premateralizer PINNED must be EMITTED as an
-/// assignment to the pinned binding — the pin's whole contract is that the
+/// assignment to the pinned binding - the pin's whole contract is that the
 /// register's value is observable through another route (a post-join read, a
 /// closure's upvalue, a loop back-edge), so a register-file-only park is
 /// annihilated before that observer sees it (`merge_regs` collapses
@@ -2907,17 +2907,17 @@ fn pinned_alias_write_would_clobber_upvalue(
 /// snapshot).
 ///
 /// `store_complex` and the MOVE handler already honor the pin. This helper
-/// gives the DIRECT-PARK handlers (GETUPVAL / LOADNIL / GETGLOBAL — writers
+/// gives the DIRECT-PARK handlers (GETUPVAL / LOADNIL / GETGLOBAL - writers
 /// that never route through `store_complex`) the same path. Measured shape
 /// (538_RingPulse child "OnUpdate"): six nil-seeded locals, both diamond arms
-/// filling them purely via GETUPVAL — every arm write was parked, annihilated
+/// filling them purely via GETUPVAL - every arm write was parked, annihilated
 /// at the join, and the post-join reads minted six permanently-nil names.
 ///
 /// Returns `true` when it consumed the write. Gates:
-///  * the register is pinned AT THIS PC — outside a pin span, parking is the
+///  * the register is pinned AT THIS PC - outside a pin span, parking is the
 ///    correct, deliberate inlining behavior;
 ///  * the register currently holds its own bound local (`regs` name ==
-///    tracker name) — a pin whose seed never materialized has no binding to
+///    tracker name) - a pin whose seed never materialized has no binding to
 ///    assign to, and a stale alias must not become an assignment target;
 ///  * a self-assign (`n = n`) emits nothing but still counts as consumed, so
 ///    the caller does not re-park an alias over the binding.
@@ -2928,7 +2928,7 @@ fn pinned_alias_write_would_clobber_upvalue(
 /// pinned name would clobber the object itself (sakura incubator: `R5` pinned
 /// to the Attachment, `LOADK R5 "ChargeGlow"` then `SETTABLEKS R2 Name R5`
 /// became `proximityPrompt2 = "ChargeGlow"` and the field write vanished).
-/// `reg` counts in either slot: as the value (A) or as the object (B) — the
+/// `reg` counts in either slot: as the value (A) or as the object (B) - the
 /// latter is the PointLight build, where parking lets the SETTABLEKS
 /// materialize the constructor as a fresh local instead of reassigning the
 /// attachment's name.
@@ -2940,7 +2940,7 @@ pub(super) fn pinned_write_is_settable_value(
     name: &str,
 ) -> bool {
     // The first instruction after `pc` (skipping an AUX word) that reads or
-    // writes `reg` must be the SETTABLEKS — a value load for the field
+    // writes `reg` must be the SETTABLEKS - a value load for the field
     // (GETTABLEKS/LOADK into a scratch reg) may sit between the CALL and
     // the store, but nothing may touch `reg` itself first.
     let mut next = pc + 1;
@@ -2973,7 +2973,7 @@ pub(super) fn pinned_write_is_settable_value(
 }
 
 /// Is the first instruction ahead of `pc` that touches `reg` (straight-line,
-/// stopping at any jump) one that both reads and overwrites it — a
+/// stopping at any jump) one that both reads and overwrites it - a
 /// NAMECALL/CALL/GETTABLEKS consuming the value as its receiver? Then the
 /// value never needs an assignment of its own before the chain.
 fn pinned_write_chain_receiver(code: &[u32], pc: usize, reg: usize) -> bool {
@@ -3029,7 +3029,7 @@ fn pinned_write_consumed(
             n.clone()
         }
         // A CALL's callee overwrote regs[a] (GETTABLEKS parked the field
-        // expression), so the register no longer holds its own name — but
+        // expression), so the register no longer holds its own name - but
         // the tracker binding is still the pinned identity, and a value
         // consumed by the SETTABLEKS right after must park, not reassign.
         _ => match locals.current_name(a) {
@@ -3047,7 +3047,7 @@ fn pinned_write_consumed(
     };
     // A value consumed by the SETTABLEKS right after never needs the
     // assignment at all (in either slot), so it parks even when the pinned
-    // name aliases an upvalue — the clobber veto below is for values read
+    // name aliases an upvalue - the clobber veto below is for values read
     // later through the pinned name.
     if pinned_write_is_settable_value(code, pc, a, regs, &bound) {
         regs[a] = RegVal::Expr(value);
@@ -3064,7 +3064,7 @@ fn pinned_write_consumed(
     // Routing real dataflow through such a name conflates unrelated
     // variables: on 551_Shop the seed "v16" collided with an upvalue and two
     // other protos' mints, a cleanup pass const-propagated a stale `0` into
-    // the new reads, and the output gained `(0):TweenPosition(...)` — a
+    // the new reads, and the output gained `(0):TweenPosition(...)` - a
     // compile failure. Falling through keeps the old alias-park behavior for
     // exactly the generic-named minority.
     // A parameter's `argN` is declared in the signature: a real, unique
@@ -3368,15 +3368,15 @@ fn restore_regs_keeping_dead_defs(
 ///     end                               -- else `Text4 = color` GONE
 ///     TextColor34.TextColor3 = Text4    -- undefined
 ///
-/// This runs AFTER an arm is fully lifted — the `or` chain has already collapsed
+/// This runs AFTER an arm is fully lifted - the `or` chain has already collapsed
 /// cleanly (recognize_or_and_chain ran with the pin withheld, so its operand
 /// folds were not sabotaged), so the arm's final value is known and correct. It
 /// routes that value through the seed binding:
-///  * Case A — the arm's LAST statement is `local Fresh = <value>` and the
+///  * Case A - the arm's LAST statement is `local Fresh = <value>` and the
 ///    register now holds `Fresh`: rewrite it to `Seed = <value>`.
-///  * Case B — the arm parked its final value as a bare bound name with no
+///  * Case B - the arm parked its final value as a bare bound name with no
 ///    statement (a MOVE / GETUPVAL inlined into the register file): append
-///    `Seed = <name>` — exactly what the withheld pin would have emitted.
+///    `Seed = <name>` - exactly what the withheld pin would have emitted.
 ///
 /// Also repairs `current_names[reg]` to the seed via `record_name`, which un-
 /// poisons the sibling arm's pin guard so it binds the seed on its own.
@@ -3384,7 +3384,7 @@ fn restore_regs_keeping_dead_defs(
 /// Gated to premat merge seeds ONLY: the register must have entered the branch
 /// bound to a non-generic named local that is PINNED somewhere in the construct
 /// span. Only `premateralize_*` pins registers, and inside a branch diamond a
-/// pinned register is a merge seed — an ordinary carried local is never pinned,
+/// pinned register is a merge seed - an ordinary carried local is never pinned,
 /// so never matches. An arm that already bound the seed leaves it in the
 /// register and is skipped, so a correctly-lifted diamond is byte-identical.
 pub(super) fn bind_arm_merge_seeds(
@@ -3486,7 +3486,7 @@ pub(super) fn bind_arm_merge_seeds(
         }
         // Case B: the arm parked its final value as a bare bound name with no
         // emitted statement. Emit the assignment the withheld pin would have.
-        // `is_bound_name` confirms the name is a live local/alias — a pure,
+        // `is_bound_name` confirms the name is a live local/alias - a pure,
         // side-effect-free reference safe to assign to the seed here (still
         // inside the arm's own scope).
         if locals.is_bound_name(&arm_final) {
@@ -3505,7 +3505,7 @@ pub(super) fn bind_arm_merge_seeds(
 /// Used by `table_needs_binding` to stop scanning once the constructor's
 /// register has been reused for an unrelated value. Written as an EXCLUSION
 /// list so an unrecognised or Roblox-extension opcode counts as a definition:
-/// stopping the scan early under-counts reads, which is the safe direction —
+/// stopping the scan early under-counts reads, which is the safe direction -
 /// it keeps the historical park-the-literal behaviour.
 pub(super) fn insn_defines_reg_a(op: LuauOpcode) -> bool {
     !matches!(
@@ -3564,13 +3564,13 @@ const TABLE_USE_SCAN_LIMIT: usize = 8192;
 ///
 /// A parked table is handed out as a fresh CLONE at every read (`reg_expr`),
 /// which is correct only while the whole constructor is one straight-line run.
-/// The moment the table is filled or read on the far side of a branch — the
-/// `local t = {} ; for i = 1, n do t[i] = ... end ; print(#t)` shape — cloning
+/// The moment the table is filled or read on the far side of a branch - the
+/// `local t = {} ; for i = 1, n do t[i] = ... end ; print(#t)` shape - cloning
 /// silently forks it: the loop body mutates a throwaway copy and the read after
 /// the loop sees an undeclared name. Binding it first keeps one identity.
 ///
 /// Cloning also forks the table when it is simply READ twice in straight-line
-/// code — `local names = {...} ; table.sort(names) ; table.concat(names, ",")`
+/// code - `local names = {...} ; table.sort(names) ; table.concat(names, ",")`
 /// compiles to `MOVE Rarg, Rtable` twice with no branch anywhere between the
 /// constructor and either read. Each read would materialise an independent
 /// literal, so `table.sort` sorts a throwaway and `table.concat` reads a
@@ -3612,15 +3612,15 @@ pub(in crate::decompiler::lifter) fn table_needs_binding(
         } else {
             // A multret SETLIST (`{ 1, 2, f() }`) splices ALL of the call's
             // results into the array part. There is no statement form that
-            // reproduces that against a bound name — `t[21] = f()` truncates to
-            // one value — so such a table must stay a pending literal and be
+            // reproduces that against a bound name - `t[21] = f()` truncates to
+            // one value - so such a table must stay a pending literal and be
             // emitted as a constructor, whatever its read count.
             if matches!(op, LuauOpcode::SetList) && ia == a && insn_c(insn) == 0 {
                 return false;
             }
             // A read hands the table's value to another register or consumer.
             // The constructor's own fill run (SETLIST with A == a, SETTABLE*
-            // with B == a) is deliberately NOT counted here — it builds the
+            // with B == a) is deliberately NOT counted here - it builds the
             // literal rather than aliasing it.
             let reads_table = matches!(
                 op,
@@ -4206,8 +4206,8 @@ fn try_fold_multret_setlist(stmts: &mut Vec<Stat>, target: &str, values: &[Expr]
 ///
 /// The NEWTABLE arm materializes `local M = {}` eagerly for a table at the
 /// start of a proto (the Roblox ModuleScript shape), which overwrites `regs[a]`
-/// with an `Expr::Name`. A later SETLIST then found no pending table and — with
-/// no `else` on its match — silently discarded every value: no field added, no
+/// with an `Expr::Name`. A later SETLIST then found no pending table and - with
+/// no `else` on its match - silently discarded every value: no field added, no
 /// assignment emitted, no diagnostic. In canonical Luau a main proto always
 /// starts with PREPVARARGS, so a top-level table literal on the first source
 /// line always tripped this and `{10, 20, 30}` decompiled to `{}`.
@@ -4955,7 +4955,7 @@ fn lift_instruction_range_inner(
                                                           // instruction, so it only ever survives into the instruction directly
                                                           // after the CALL. That is the shape the compiler emits for
                                                           // `return a, f(...)`, and it makes it impossible to attach an unrelated
-                                                          // call to a RETURN across a branch or label — a silent semantic
+                                                          // call to a RETURN across a branch or label - a silent semantic
                                                           // corruption that would be very hard to spot.
     let mut pending_multret: Option<(usize, usize)> = None;
     // p3f_w1: register A of a multret `GETVARARGS A 0` executed by the
@@ -5216,13 +5216,13 @@ fn lift_instruction_range_inner(
             LuauOpcode::LoadNil => {
                 // A pinned register's nil write is as much a write as any
                 // other: emit `<bound> = nil` (and do NOT mark the register
-                // as an explicit-nil park — it still holds its binding).
+                // as an explicit-nil park - it still holds its binding).
                 if ctx.default_merged_loads.contains(&(proto_index, pc)) {
                     // The if-lift already declared the merged value (`c and X or nil`).
                 } else if pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, Expr::Nil) {
                     // consumed
                 } else {
-                    // Just store nil in register for inlining — don't emit `local vN = nil`.
+                    // Just store nil in register for inlining - don't emit `local vN = nil`.
                     // Downstream code that uses this register will inline the nil.
                     // This matches LOADK's store_complex behavior (nil is "simple").
                     regs[a] = RegVal::Expr(Expr::Nil);
@@ -5252,7 +5252,7 @@ fn lift_instruction_range_inner(
                 let expr = if let Some(k) = proto.constants.get(d_unsigned) {
                     constant_to_expr(k, &ctx.chunk.strings, &proto.constants)
                 } else {
-                    // Constant index out of range — try chunk.strings as fallback
+                    // Constant index out of range - try chunk.strings as fallback
                     // (handles cases where D is actually a string table reference)
                     get_const_expr(proto, &ctx.chunk.strings, d_unsigned as u32)
                 };
@@ -5304,7 +5304,7 @@ fn lift_instruction_range_inner(
                                 // current_proto_index before returning, so we
                                 // swap again for param extraction.
                                 // B0.135c: lift_proto_inner owns the proto_stack
-                                // push/pop (B0.134b). No need to push here — doing
+                                // push/pop (B0.134b). No need to push here - doing
                                 // so would duplicate the stack entry (cosmetic only,
                                 // contains() unaffected, but misleading in diagnostics).
                                 let body = lift_proto_inner(ctx, child, global_idx, depth + 1);
@@ -5317,17 +5317,17 @@ fn lift_instruction_range_inner(
                                 Expr::Function { params, is_vararg: child.is_vararg, body }
                             }
                         } else if let Some(k) = proto.constants.get(kidx as usize) {
-                            // Closure index out-of-range in chunk.protos — fall
+                            // Closure index out-of-range in chunk.protos - fall
                             // back to the constant as-is (bounds-checked).
                             constant_to_expr(k, &ctx.chunk.strings, &proto.constants)
                         } else {
-                            // Malformed bytecode — emit nil sentinel.
+                            // Malformed bytecode - emit nil sentinel.
                             Expr::Nil
                         }
                     } else if let Some(k) = proto.constants.get(kidx as usize) {
                         constant_to_expr(k, &ctx.chunk.strings, &proto.constants)
                     } else {
-                        // Constant index out of range — try chunk.strings as fallback
+                        // Constant index out of range - try chunk.strings as fallback
                         get_const_expr(proto, &ctx.chunk.strings, kidx)
                     };
                     store_complex(ctx, proto, regs, locals, stmts, a, pc, expr);
@@ -5486,7 +5486,7 @@ fn lift_instruction_range_inner(
                         regs[a] = RegVal::Expr(src_expr);
                     }
                     _ => {
-                        // Complex expression being moved — emit a local so it gets a name
+                        // Complex expression being moved - emit a local so it gets a name
                         store_complex(ctx, proto, regs, locals, stmts, a, pc, src_expr);
                     }
                 }
@@ -5497,10 +5497,10 @@ fn lift_instruction_range_inner(
                 // C is a hash slot, so D = C<<8 is NOT an index. See
                 // resolve_global_name for the rule and its evidence.
                 // When all resolution fails, the instruction is likely a misaligned
-                // data word — absorb silently instead of emitting garbage.
+                // data word - absorb silently instead of emitting garbage.
                 if let Some(name) = resolve_global_name(proto, &ctx.chunk.strings, d, aux) {
                     // A global read into a pinned register is a write like any
-                    // other — emit it, or the join annihilates it.
+                    // other - emit it, or the join annihilates it.
                     if !pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, Expr::Name(name.clone())) {
                         regs[a] = RegVal::Expr(Expr::Name(name));
                     }
@@ -5531,7 +5531,7 @@ fn lift_instruction_range_inner(
                 // A pinned destination register (premateralized branch seed,
                 // loop-carried accumulator, or open ref-capture span) must
                 // have this write EMITTED: the alias park below never reaches
-                // the AST, and inside an arm span the join annihilates it —
+                // the AST, and inside an arm span the join annihilates it -
                 // the RingPulse shape (six GETUPVAL-only arm writes, all
                 // lost, six permanently-nil post-join reads).
                 if pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, Expr::Name(name.clone())) {
@@ -5556,12 +5556,12 @@ fn lift_instruction_range_inner(
                 //     16: GETUPVAL R1 U2      ; R1 = isPortrait ← was dropped
                 //     17: CALL     R0 args=1  ; callback(isPortrait)
                 //
-                // lifted as `(X < Y)(X)` — a statement beginning with `(`,
+                // lifted as `(X < Y)(X)` - a statement beginning with `(`,
                 // which the Luau compiler rejects outright ("ambiguous
                 // syntax"). Same signature in five more corpus files, with
                 // bases like `(new74 + new74)`, `("Sticker")` and `(0)` on
                 // calls and namecalls. When the stale value happened to be a
-                // plain name the result still compiled and was silently wrong —
+                // plain name the result still compiled and was silently wrong -
                 // the worse outcome.
                 //
                 // The guard's own history already pointed here: the
@@ -5571,7 +5571,7 @@ fn lift_instruction_range_inner(
                 // store because the drop was found doing damage. Storing
                 // unconditionally completes that arc. If a misdecoded GetUpval
                 // ever does clobber a live module-table binding, the damage is
-                // a VISIBLE wrong name at the table's use sites — strictly
+                // a VISIBLE wrong name at the table's use sites - strictly
                 // better than an invisible stale expression at the call site.
                 // The register is about to be modified in place inside a
                 // conditional arm or loop body with no SETUPVAL: it is a
@@ -5622,7 +5622,7 @@ fn lift_instruction_range_inner(
                 // upvalue), not a fresh slot. Without recording that, the
                 // read-modify-write `GETUPVAL / ADDK / SETUPVAL` lowered its
                 // middle step through `needs_local` and emitted
-                // `local hits = hits + 1` — a shadow that made the following
+                // `local hits = hits + 1` - a shadow that made the following
                 // `hits = hits` a self-assign, which dead-store elimination
                 // deleted, silently dropping the upvalue write entirely.
                 locals.pre_declare(a);
@@ -5630,7 +5630,7 @@ fn lift_instruction_range_inner(
                 locals.record_alias_upval(a, b, pc);
             }
             LuauOpcode::SetUpval => {
-                // Phase C2 pass #1 — SETUPVAL upval backscan.
+                // Phase C2 pass #1 - SETUPVAL upval backscan.
                 //
                 // `SETUPVAL U(b) = R(a)` strongly implies the upvalue at slot
                 // `b` is semantically the value held by R(a).  If R(a) carries
@@ -5641,7 +5641,7 @@ fn lift_instruction_range_inner(
                 // pre-populate-from-debug-info trick but drives it from
                 // SETUPVAL evidence, which survives strip.
                 //
-                // Collisions: the FIRST name wins — later stores are more
+                // Collisions: the FIRST name wins - later stores are more
                 // likely to be mutations than initializations.  The test
                 // `c2_setupval_first_name_wins_on_collision` locks this.
                 //
@@ -5650,7 +5650,7 @@ fn lift_instruction_range_inner(
                 // When we name slot `b` of the current proto, any child that
                 // captured (parent_idx==proto_index, parent_slot==b) inherits
                 // the name on its own slot if it was still empty.  We reuse
-                // the existing two-phase plumbing — do NOT invent new links.
+                // the existing two-phase plumbing - do NOT invent new links.
                 let upval_idx = b;
                 if upval_idx < proto.num_upvalues as usize {
                     if let RegVal::Expr(Expr::Name(ref candidate)) = regs[a] {
@@ -5862,7 +5862,7 @@ fn lift_instruction_range_inner(
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, expr);
             }
             LuauOpcode::SetTable => {
-                // SETTABLE A B C: R(B)[R(C)] = R(A)  — A=value, B=table, C=key
+                // SETTABLE A B C: R(B)[R(C)] = R(A)  - A=value, B=table, C=key
                 // Phase C5: if table is still pending AND the key is a Number/
                 // String constant, append inline. Dynamic keys close the pending
                 // literal via the fallback path (a statement assign).
@@ -5923,7 +5923,7 @@ fn lift_instruction_range_inner(
                     .unwrap_or_else(|| format!("field_{}", c));
                 // B0.122: materialize Table/Call/MethodCall base before field read.
                 // Without this, `local x = ({}).CFrame` is emitted when register b
-                // holds a Table expression — nonsensical and unreadable.
+                // holds a Table expression - nonsensical and unreadable.
                 ensure_lvalue_base_materialized(ctx, proto, regs, locals, stmts, b, pc);
                 let expr = Expr::Field {
                     object: Box::new(table_expr(regs, b)),
@@ -5932,7 +5932,7 @@ fn lift_instruction_range_inner(
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, expr);
             }
             LuauOpcode::SetTableKS => {
-                // SETTABLEKS A B AUX: R(B)[K(AUX)] = R(A)  — A=value, B=table, AUX=string key
+                // SETTABLEKS A B AUX: R(B)[K(AUX)] = R(A)  - A=value, B=table, AUX=string key
                 let field = aux.map(|ax| get_table_string_from_aux(proto, &ctx.chunk.strings, ax))
                     .unwrap_or_else(|| format!("field_{}", c));
                 // B0.127: sanitize stdlib-name strings in assignment value.
@@ -5955,7 +5955,7 @@ fn lift_instruction_range_inner(
                 let is_pending_table = matches!(&regs[b], RegVal::Expr(Expr::Table { .. }));
 
                 if is_pending_table {
-                    // Table hasn't been emitted yet — we can add the field inline
+                    // Table hasn't been emitted yet - we can add the field inline
                     // In place (see SETTABLE): no per-store clone of the field list.
                     if let RegVal::Expr(Expr::Table { fields }) = &mut regs[b] {
                         let new_fields = fields;
@@ -5974,7 +5974,7 @@ fn lift_instruction_range_inner(
                         }
                     }
                 } else {
-                    // Table already emitted as a local/assign — emit field assignment.
+                    // Table already emitted as a local/assign - emit field assignment.
                     // B0.117: if the table base is a complex expression (MethodCall, Call,
                     // Function, etc.), materialize it as a local first so the assignment
                     // target is a valid Luau lvalue.
@@ -5983,7 +5983,7 @@ fn lift_instruction_range_inner(
                     // which arise when a NAMECALL is misidentified as SETTABLEKS.
                     let target = Expr::Field { object: Box::new(table_expr(regs, b)), field };
                     // C10e: drop `x.MethodName = y` where MethodName is a
-                    // known Roblox Instance method — always a decompiler
+                    // known Roblox Instance method - always a decompiler
                     // artifact (you can't mutate inherited methods).
                     // Self-referential filter: its premise (NAMECALL misread
                     // as SETTABLEKS) needs a guessed opmap. On an exact decode
@@ -6012,7 +6012,7 @@ fn lift_instruction_range_inner(
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, expr);
             }
             LuauOpcode::SetTableN => {
-                // SETTABLEN A B C: R(B)[C+1] = R(A)  — A=value, B=table, C=index-1
+                // SETTABLEN A B C: R(B)[C+1] = R(A)  - A=value, B=table, C=index-1
                 // Phase C5: if the table is still pending (regs[b] holds an
                 // Expr::Table literal), append the entry inline so
                 //     t[1] = a ; t[2] = b ; return t
@@ -6053,14 +6053,14 @@ fn lift_instruction_range_inner(
             // duplication cascades (e.g., `game % "game"` garbage in output).
             //
             // B0.71: When A==B==C for Sub/Div/Mod/IDiv, the instruction is
-            // provably not real arithmetic (x%x=0, x/x=1, x-x=0 — the Luau
+            // provably not real arithmetic (x%x=0, x/x=1, x-x=0 - the Luau
             // compiler would use LOADN instead). These are misidentified
             // Roblox passthrough/type-annotation opcodes. Treat as register
             // propagation (no-op when A==B, copy when A≠B in theory, but
             // A==B==C by definition here).
             LuauOpcode::Add => {
                 if a == b && b == c && !lift_self_arith(regs, a) {
-                    // B0.73: self-add passthrough guard — Roblox repurposed ADD A,A,A
+                    // B0.73: self-add passthrough guard - Roblox repurposed ADD A,A,A
                     // as type-annotation passthrough (6 corpus hits, all nonsensical).
                     // Phase C4: if the register holds a non-numeric value
                     // (Function or Nil), emit a Comment so the corruption is
@@ -6080,11 +6080,11 @@ fn lift_instruction_range_inner(
             }
             LuauOpcode::Mul => {
                 if a == b && b == c && !lift_self_arith(regs, a) {
-                    // B0.73: self-mul passthrough guard — corpus evidence:
+                    // B0.73: self-mul passthrough guard - corpus evidence:
                     //  StatsUtil.lua (12×): callback closures with `v0 * v0` body, no return
-                    //  Season.lua (6×): `math.clamp(table * table, ...)` — nonsensical
+                    //  Season.lua (6×): `math.clamp(table * table, ...)` - nonsensical
                     //  PetRender.lua: `v10 * v10 * (v10 * v10)` in GroupIndex context
-                    //  Enchanter.lua: `math.rad(CFrame * CFrame)` — nonsensical
+                    //  Enchanter.lua: `math.rad(CFrame * CFrame)` - nonsensical
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "MUL");
                 } else {
                     let e = self_or_binop(regs, a, b, c, BinOp::Mul); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
@@ -6108,10 +6108,10 @@ fn lift_instruction_range_inner(
             }
             LuauOpcode::Pow => {
                 if a == b && b == c && !lift_self_arith(regs, a) {
-                    // B0.73: self-pow passthrough guard — corpus evidence:
-                    //  arrow.lua: v18 = v18 ^ v18 — self-assignment passthrough
-                    //  QuestHUDTask.lua: for i = v6, v3^v3, v5 — nonsensical loop bound
-                    //  SiteEventsBoard.lua: v0^v0 & "table" — pow AND string
+                    // B0.73: self-pow passthrough guard - corpus evidence:
+                    //  arrow.lua: v18 = v18 ^ v18 - self-assignment passthrough
+                    //  QuestHUDTask.lua: for i = v6, v3^v3, v5 - nonsensical loop bound
+                    //  SiteEventsBoard.lua: v0^v0 & "table" - pow AND string
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "POW");
                 } else {
                     let e = self_or_binop(regs, a, b, c, BinOp::Pow); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
@@ -6200,10 +6200,10 @@ fn lift_instruction_range_inner(
                 // B0.70: Roblox repurposed standard NOT (50) as a passthrough
                 // (type-annotation propagation, like RbxExt93/94/98).
                 // Real logical NOT uses RBX_EXT_96.
-                // Evidence: 13,425 spurious `not vN` in corpus — `Stat("Coins", not "Coins")`,
-                // `NumberRange.new(not v2, not v9)`, etc. — all contexts requiring values, not booleans.
+                // Evidence: 13,425 spurious `not vN` in corpus - `Stat("Coins", not "Coins")`,
+                // `NumberRange.new(not v2, not v9)`, etc. - all contexts requiring values, not booleans.
                 //
-                // Phase C4: guard against impossible-NOT — `not <function>` is
+                // Phase C4: guard against impossible-NOT - `not <function>` is
                 // a strong signal of bad opmap detection. Emit a Comment when
                 // the source register holds a Function literal.
                 if ctx.unary.not == crate::parser::opmap_db::UnarySem::Operator {
@@ -6241,11 +6241,11 @@ fn lift_instruction_range_inner(
             LuauOpcode::Minus => {
                 // B0.73: Roblox repurposed standard MINUS as passthrough
                 // (same pattern as NOT/BNOT). Evidence (150 corpus hits):
-                //   `v8.Parent = -v0` — assigning negation as parent
-                //   `table.sort(-v0, Level7)` — sorting negated value
-                //   `(-v0):Destroy()` — calling Destroy on negated value
-                //   `(-v0)(clone2.Button, Blue)` — calling negation as function
-                //   `warn.Zone = -v0` — nonsensical zone assignment
+                //   `v8.Parent = -v0` - assigning negation as parent
+                //   `table.sort(-v0, Level7)` - sorting negated value
+                //   `(-v0):Destroy()` - calling Destroy on negated value
+                //   `(-v0)(clone2.Button, Blue)` - calling negation as function
+                //   `warn.Zone = -v0` - nonsensical zone assignment
                 // Previously B0.67 had partial passthrough for non-numeric types;
                 // now ALL cases are passthrough since no RBX_EXT for real MINUS exists.
                 //
@@ -6298,14 +6298,14 @@ fn lift_instruction_range_inner(
                 //
                 // B0.73: Roblox repurposed standard LENGTH as passthrough
                 // (same pattern as NOT/BNOT/MINUS). Evidence (380 corpus hits):
-                //   `Color3.fromRGB(Image2, Item6, #v15)` — length as color channel
-                //   `CFrame.new(#v23, #v23, #v23, ...)` — length as CFrame components
-                //   `(#v14)(v14, v15)` — calling length result as function
-                //   `ShrineUtil = #v44` — assigning length to module name
-                //   `v0.ThrottleFloat = throttle >> #v8` — shift by length
+                //   `Color3.fromRGB(Image2, Item6, #v15)` - length as color channel
+                //   `CFrame.new(#v23, #v23, #v23, ...)` - length as CFrame components
+                //   `(#v14)(v14, v15)` - calling length result as function
+                //   `ShrineUtil = #v44` - assigning length to module name
+                //   `v0.ThrottleFloat = throttle >> #v8` - shift by length
                 // No RBX_EXT slot for real LENGTH identified.
                 //
-                // Phase C4: guard against `#<bool>`, `#<number>`, `#<function>` —
+                // Phase C4: guard against `#<bool>`, `#<number>`, `#<function>` -
                 // all three are runtime errors in Luau and strong signals of a
                 // misidentified LENGTH opcode.
                 if ctx.unary.length == crate::parser::opmap_db::UnarySem::Operator {
@@ -6491,7 +6491,7 @@ fn lift_instruction_range_inner(
                     }
                     // A multret CALL immediately before a multret SETLIST was
                     // materialized as `local t = f()` and collected above as the
-                    // plain name `t` — that truncates the call to ONE result.
+                    // plain name `t` - that truncates the call to ONE result.
                     // Restore the call expression as the final field so its
                     // results expand into the table tail, exactly as the RETURN
                     // B=0 arm does. Gated identically: the temp must be the last
@@ -6610,7 +6610,7 @@ fn lift_instruction_range_inner(
                 } else {
                     // DupClosure: D indexes the constants table to a Constant::Closure.
                     // Per Luau's loader, LBC_CONSTANT_CLOSURE holds a GLOBAL chunk
-                    // proto index (`protos[fid]`), NOT a child-list position — so the
+                    // proto index (`protos[fid]`), NOT a child-list position - so the
                     // global lookup must be tried FIRST.  Resolving through
                     // `child_protos` first silently binds the wrong proto whenever the
                     // parent's child list is not the identity map, which happens as
@@ -6694,7 +6694,7 @@ fn lift_instruction_range_inner(
                 if is_recursive {
                     // B0.134 / B0.135 / B0.135b: silently skip ALL is_recursive
                     // NEWCLOSURE/DupClosure cases. Luau's compiler never emits a
-                    // NEWCLOSURE whose target is an ancestor proto — recursion
+                    // NEWCLOSURE whose target is an ancestor proto - recursion
                     // is implemented via GETUPVAL + CALL, and children are
                     // serialized before parents (children cannot exist before
                     // the proto that contains them). Therefore every path that
@@ -6737,7 +6737,7 @@ fn lift_instruction_range_inner(
                     let expected_upvals = child.num_upvalues as usize;
                     // NOTE: CAPTUREs always immediately follow NEWCLOSURE/DUPCLOSURE
                     // in Luau bytecode, regardless of control-flow region boundaries.
-                    // We must NOT bound this loop by `end` — if NEWCLOSURE sits at a
+                    // We must NOT bound this loop by `end` - if NEWCLOSURE sits at a
                     // region edge, CAPTUREs will be in the next region but still belong
                     // to this instruction sequence.
                     while cap_pc < code.len() && inferred_upval_names.len() < expected_upvals {
@@ -6827,7 +6827,7 @@ fn lift_instruction_range_inner(
                                             }
                                         }
                                         _ => {
-                                            // B0.131c: register is Unknown — backscan
+                                            // B0.131c: register is Unknown - backscan
                                             // the raw bytecode for the last instruction
                                             // that wrote to cap_idx and extract a name.
                                             let mut backscanned = None;
@@ -6892,7 +6892,7 @@ fn lift_instruction_range_inner(
                                 2 => {
                                     let parent_name = ctx.upval_name(proto, proto_index, cap_idx);
                                     // If the parent's upvalue is still unresolved (upval_N),
-                                    // don't cascade the placeholder — return empty so the
+                                    // don't cascade the placeholder - return empty so the
                                     // child's usage-based inference can fill it in later.
                                     // Also record the link for two-phase resolution: after
                                     // rename_upvals resolves the parent, we re-propagate.
@@ -6916,14 +6916,14 @@ fn lift_instruction_range_inner(
                             // of the closure. A parameter register never
                             // re-declares (`classify_write` returns Reassign for
                             // reg < num_params), so its cell identity is the
-                            // parameter — but the value tracker can move ahead of
+                            // parameter - but the value tracker can move ahead of
                             // it: `arg = arg or game` overwrites `regs[arg]` with
                             // the global `game`, and the `Some(Expr::Name(n))` arm
                             // above then names the upvalue after that global. A
                             // global/stdlib name can NEVER be the correct name for
-                            // a ref-captured local cell, so in that case — and only
+                            // a ref-captured local cell, so in that case - and only
                             // that case, to leave every already-correct heuristic
-                            // name untouched — bind to the parameter name instead.
+                            // name untouched - bind to the parameter name instead.
                             let name = if cap_type == 1
                                 && cap_op == LuauOpcode::Capture
                                 && (cap_idx as usize) < proto.num_params as usize
@@ -6935,7 +6935,7 @@ fn lift_instruction_range_inner(
                             };
 
                             // A register captured by CAPTURE VAL/REF is by
-                            // definition a named, addressable location — but
+                            // definition a named, addressable location - but
                             // `store_complex` parks "inlinable" values in `regs`
                             // without emitting a statement, so `local n = 0`
                             // never reaches the parent. The child then correctly
@@ -6946,7 +6946,7 @@ fn lift_instruction_range_inner(
                             // before the child proto is lifted.
                             //
                             // Two guards. (1) Only when the slot holds a concrete
-                            // value — never `Unknown`, or we would emit a
+                            // value - never `Unknown`, or we would emit a
                             // declaration with nothing to declare. (2) Only when
                             // this really is a CAPTURE, never when the structural
                             // fallback above merely guessed one: on shuffled
@@ -6962,7 +6962,7 @@ fn lift_instruction_range_inner(
                             // naming the register here at `cap_pc` and again at
                             // the declaration site below at `pc` allocated TWO
                             // names: the body called `fact` while the statement
-                            // declared `fact3` — a call to a nil global. Look
+                            // declared `fact3` - a call to a nil global. Look
                             // the name up at the declaration site's pc so the
                             // later call hits the memo and exactly one name is
                             // ever allocated.
@@ -7005,7 +7005,7 @@ fn lift_instruction_range_inner(
 
                             // A register captured by REFERENCE stays the SAME
                             // variable for every write between this CAPTURE and
-                            // the CLOSEUPVALS that releases it — the allocator
+                            // the CLOSEUPVALS that releases it - the allocator
                             // cannot rebind the slot while the upvalue is open.
                             // The one site that knew this
                             // (`reg_is_open_ref_capture`, guarding closure
@@ -7024,7 +7024,7 @@ fn lift_instruction_range_inner(
                             // register's value is observable through another
                             // route (here the closure's upvalue), so every
                             // write must be EMITTED as an assignment to one
-                            // stable name — never parked in the register file,
+                            // stable name - never parked in the register file,
                             // never shadow-declared under a fresh name. The pin
                             // pre-seeds `reg_name` across the span, so the CALL
                             // / store_complex / classify_write paths all
@@ -7039,7 +7039,7 @@ fn lift_instruction_range_inner(
                             // allocator reusing a dead slot for a NEW variable,
                             // which a pin would wrongly redirect into the old
                             // one); and the register must currently hold its
-                            // bound local (`regs` name == tracker name) — a
+                            // bound local (`regs` name == tracker name) - a
                             // register that never got a binding here is the
                             // census's 1a family, not this one.
                             if cap_type == 1 {
@@ -7060,12 +7060,12 @@ fn lift_instruction_range_inner(
                             }
 
                             // Record a trusted global-ref capture: the name is a
-                            // stdlib/Roblox global (`is_stdlib_shadow_name` — the
+                            // stdlib/Roblox global (`is_stdlib_shadow_name` - the
                             // three Roblox instance globals, or any other stdlib
                             // name such as `pcall`/`error`/`task`/`coroutine`) AND
                             // the capture genuinely produces that exact global,
                             // never a usage-based guess. `upval_name` uses this to
-                            // let the name through the stdlib-shadow guard — safe
+                            // let the name through the stdlib-shadow guard - safe
                             // because the captured value IS that global.
                             //
                             // Originally scoped to game/workspace/script only;
@@ -7080,7 +7080,7 @@ fn lift_instruction_range_inner(
                                     // LCL_VAL / LCL_REF: `cap_idx` is a register
                                     // in THIS proto. Trust only when it currently,
                                     // literally holds the Name we are about to
-                                    // register — the same double-check the
+                                    // register - the same double-check the
                                     // game/workspace/script precedent used.
                                     0 | 1 => matches!(
                                         regs.get(cap_idx as usize),
@@ -7178,7 +7178,7 @@ fn lift_instruction_range_inner(
                     // different semantic name (e.g., a prior NEWCLOSURE on the
                     // same register but with a different debug_name), emit a
                     // shadowing `local` so the subsequent code references the
-                    // new name as a local — NOT a global.  Fixes the
+                    // new name as a local - NOT a global.  Fixes the
                     // `reverse_k_arith = function()...end` bug in
                     // `ModuleScript.lua` where two NEWCLOSUREs to R1 with
                     // distinct debug_names used to produce a global write.
@@ -7227,7 +7227,7 @@ fn lift_instruction_range_inner(
                     // B0.129: if the name resolved to "self", it's carried from
                     // a previous NAMECALL that stored the receiver object in this
                     // register. "self" is never a valid name for a function
-                    // closure — replace with a generic register name. This fixes
+                    // closure - replace with a generic register name. This fixes
                     // the `self = function()` pattern (349 instances).
                     if new_name == "self" {
                         new_name = format!("fn{}", a);
@@ -7252,7 +7252,7 @@ fn lift_instruction_range_inner(
                     pc = cap_pc;
                     continue;
                 } else {
-                    // Proto lookup failed — emit a placeholder closure.
+                    // Proto lookup failed - emit a placeholder closure.
                     // Do NOT skip subsequent instructions: without knowing how many
                     // upvalues the child proto expects, the `a <= 2` heuristic is
                     // too broad and will eat real instructions like NameCall(a=1)
@@ -7283,7 +7283,7 @@ fn lift_instruction_range_inner(
                 // as a fresh CLONE at every read, so `obj:bump(5)`, `obj:bump(7)`
                 // and `obj.total` each built their own private copy and the two
                 // mutations landed on different objects. Materialize R(B) itself
-                // — not just the R(A+1) self slot below — so every later consumer
+                // - not just the R(A+1) self slot below - so every later consumer
                 // shares one identity.
                 //
                 // Gated on `Expr::Table` only: `ensure_lvalue_base_materialized`
@@ -7381,7 +7381,7 @@ fn lift_instruction_range_inner(
                     // state leaking a constant into the call position.
                     Expr::String(s) => {
                         // If it looks like a method name, it might be a NAMECALL
-                        // artifact — use the string as part of the name
+                        // artifact - use the string as part of the name
                         let name = if s.chars().all(|c| c.is_alphanumeric() || c == '_') && !s.is_empty() {
                             s
                         } else {
@@ -7394,7 +7394,7 @@ fn lift_instruction_range_inner(
                     }
                     other => other,
                 };
-                // Phase B0.114b: detect require() calls — Table arguments passed
+                // Phase B0.114b: detect require() calls - Table arguments passed
                 // to require are always decompilation artifacts (require takes a
                 // ModuleScript, never a table). Materialize them as locals later.
                 let is_require_call = matches!(&func, Expr::Name(n) if n == "require");
@@ -7458,7 +7458,7 @@ fn lift_instruction_range_inner(
                                 args.push(e.clone());
                             }
                             // An explicitly LOADNIL'd register is a real argument
-                            // (`f(nil, x)`), not a leak — keep collecting.
+                            // (`f(nil, x)`), not a leak - keep collecting.
                             Some(RegVal::Expr(Expr::Nil)) if explicit_nil_regs.contains(&r) => {
                                 args.push(Expr::Nil);
                             }
@@ -7500,7 +7500,7 @@ fn lift_instruction_range_inner(
                         // local: `reg_name` returns the most recent hint for the
                         // register across the whole proto, so a hint installed by
                         // a LATER instruction would win and `print(count)` became
-                        // `print(w)` — a read of an undeclared global.
+                        // `print(w)` - a read of an undeclared global.
                         let is_bound_local = locals.declared.contains(&reg)
                             || matches!(&arg_expr, Expr::Name(n) if locals.is_bound_name(n));
                         let arg_expr = if is_generic && !is_bound_local && reg <= u8::MAX as usize {
@@ -7521,10 +7521,10 @@ fn lift_instruction_range_inner(
                         };
                         args.push(arg_expr);
                     }
-                    // Trim trailing nil args from non-vararg calls too —
+                    // Trim trailing nil args from non-vararg calls too -
                     // these are typically LOADNIL initialization artifacts
                     // from cross-region register state leaking.
-                    // Only trim nils that this range did NOT explicitly LOADNIL —
+                    // Only trim nils that this range did NOT explicitly LOADNIL -
                     // an explicit nil is a real argument the caller wrote.
                     while args.last().map_or(false, |v| matches!(v, Expr::Nil))
                         && !explicit_nil_regs.contains(&(a + arg_start + args.len() - 1))
@@ -7574,7 +7574,7 @@ fn lift_instruction_range_inner(
                 // `require(X)`. Observed across ClientScript*.lua (~40 instances)
                 // and other framework-style files. Because `require(table)` is a
                 // Roblox runtime error, any preserved wrapper is either a
-                // decompiler artifact or broken code — unwrapping is safe.
+                // decompiler artifact or broken code - unwrapping is safe.
                 // Only unwraps when the inner value is a clean module-shaped
                 // expression (Name / Field / Index / MethodCall / Call) to
                 // avoid pulling out primitives or nested tables.
@@ -7687,7 +7687,7 @@ fn lift_instruction_range_inner(
                 // When GetService/FindFirstChild/WaitForChild/etc. has a Name
                 // argument (e.g., `game:GetService(v2)` instead of
                 // `game:GetService("Players")`), the argument register was never
-                // properly loaded — the LOADK that should have set it was
+                // properly loaded - the LOADK that should have set it was
                 // misidentified by opcode shuffling.
                 //
                 // Fix: scan backwards through raw instructions to find one whose
@@ -7717,7 +7717,7 @@ fn lift_instruction_range_inner(
                                 // `MOVE R19 R15` (an ABC-format instruction,
                                 // copying a live DIV-result local into the arg
                                 // register), not a LOADK. MOVE has no constant
-                                // index — its D-field reinterpretation is just
+                                // index - its D-field reinterpretation is just
                                 // the B/C register bytes read back as a number
                                 // (here B=15 the source register, which by raw
                                 // coincidence equals a VALID string constant
@@ -7758,7 +7758,7 @@ fn lift_instruction_range_inner(
                             if let Some(Constant::String(s)) = proto.constants.get(aux_word as usize) {
                                 // Only use if it looks like a Roblox service/instance name
                                 if is_valid_luau_identifier(s) && !s.starts_with("__") {
-                                    // Don't override — this fallback is too speculative
+                                    // Don't override - this fallback is too speculative
                                 }
                             }
                         }
@@ -7780,7 +7780,7 @@ fn lift_instruction_range_inner(
                     // directly callable by name (nil, unknown, a table literal, etc.).
                     match func {
                         Expr::Name(_) | Expr::Field { .. } => {
-                            // Register has a named function — use it directly.
+                            // Register has a named function - use it directly.
                             Expr::Call { func: Box::new(func), args }
                         }
                         Expr::MethodCall { object, method, .. } => {
@@ -7853,7 +7853,7 @@ fn lift_instruction_range_inner(
                         } else if pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, call_expr.clone(),
                         ) {
                             // Round 4: a call result landing in a PINNED
-                            // register is an arm/loop write like any other —
+                            // register is an arm/loop write like any other -
                             // it must be emitted as an assignment to the
                             // pinned identity, not classified into a fresh
                             // arm-local that the join annihilates
@@ -7959,7 +7959,7 @@ fn lift_instruction_range_inner(
                         }
                     }
                 } else {
-                    // nresults==0 means variable results (multret) — may be consumed
+                    // nresults==0 means variable results (multret) - may be consumed
                     // by RETURN, SETLIST, or another CALL.  Emit a local so the call
                     // expression is not duplicated at every use site.
                     // Phase B0.49: classify_write for shadow-on-rename.
@@ -8139,7 +8139,7 @@ fn lift_instruction_range_inner(
                         // `return a, ...` puts the fixed values at R(A).. and the
                         // varargs on top; reading only R(A) silently truncated the
                         // tail. Extend only when the contiguous run above R(A) ends
-                        // in `Expr::Varargs` — stale registers above the return base
+                        // in `Expr::Varargs` - stale registers above the return base
                         // are common, so a general widening would inject garbage.
                         if !values.is_empty() {
                             let mut tail = Vec::new();
@@ -8175,7 +8175,7 @@ fn lift_instruction_range_inner(
                 // Guard on the PROTO tail, not merely the lifted range end: a
                 // bare early `return` inside a guard (`if x then return end`)
                 // is lifted as its own sub-range and would otherwise satisfy
-                // `pc + 1 >= end` — the range end cannot tell the function's
+                // `pc + 1 >= end` - the range end cannot tell the function's
                 // implicit final RETURN from a real early return that merely
                 // sits at a sub-range boundary. `lv_0883 monitorSegments` drops
                 // two in-loop `return` guards this way once the generic-for is
@@ -8309,7 +8309,7 @@ fn lift_instruction_range_inner(
                             pc_is_branch_target(code, next_pc)
                         );
                     }
-                    // Unconditional jump — remaining instructions are dead code
+                    // Unconditional jump - remaining instructions are dead code
                     break;
                 } else if target == pc && std::env::var_os("LUAU_NO_SELF_JUMP_LOOP").is_none() {
                     // p7_w18: a jump to ITSELF (`JUMPBACK -1`) is the
@@ -8347,7 +8347,7 @@ fn lift_instruction_range_inner(
                             continue;
                         }
                     }
-                    // Unconditional backward jump — remaining instructions are dead code
+                    // Unconditional backward jump - remaining instructions are dead code
                     break;
                 }
             }
@@ -8542,7 +8542,7 @@ fn lift_instruction_range_inner(
                             regs, locals, &mut seg_stmts, in_loop,
                         );
                         let operand = match seg_stmts.len() {
-                            // Pure value computation — read it straight back.
+                            // Pure value computation - read it straight back.
                             0 => reg_expr(regs, chain.dest),
                             // The operand was materialized as a temp; fold the
                             // temp away so the short-circuit stays an expression.
@@ -8869,12 +8869,12 @@ fn lift_instruction_range_inner(
                     }
 
                     // Name any parked literal this branch overwrites and later
-                    // code reads, BEFORE snapshotting — otherwise the restore
+                    // code reads, BEFORE snapshotting - otherwise the restore
                     // below annihilates the branch's result and the join
                     // silently reads the stale pre-branch literal. Mirrors the
                     // JumpIfEq-family arm. Split arms (round 4) so a register
                     // with NO pre-branch binding written by BOTH arms gets a
-                    // seeded identity instead of a minted `vN` at the join —
+                    // seeded identity instead of a minted `vN` at the join -
                     // 162_Badges proto 10, whose diamond sits INSIDE the outer
                     // `if arg2.Badges` arm and lifts through this inline path.
                     let construct_end = else_range.map_or(target, |(_, ee)| ee);
@@ -9091,7 +9091,7 @@ fn lift_instruction_range_inner(
                     target = al;
                 }
 
-                // `local x = a < b` compiles to a branch over a LOADB pair —
+                // `local x = a < b` compiles to a branch over a LOADB pair -
                 // store the comparison as a value, not as control flow.
                 // Rotation 127: the last suspect. r126 cleared premateralization,
                 // leaving this handler as the only thing between a correct R3 at
@@ -9155,7 +9155,7 @@ fn lift_instruction_range_inner(
                     // Without this `detect_else_skip` below reads the same jump
                     // as an else-skip (empty then-arm, body as else) and the
                     // empty-then prune inverts it to `if <taken> then <body>
-                    // end` — semantically equal, but the guard spelling is the
+                    // end` - semantically equal, but the guard spelling is the
                     // source shape (`if max < 60 then continue end`).
                     if in_loop {
                         if let Some(is_continue) = lone_exit_jump_after(
@@ -9204,7 +9204,7 @@ fn lift_instruction_range_inner(
                     }
 
                     // Name any parked literal this branch overwrites and later
-                    // code reads, BEFORE snapshotting — otherwise the restore
+                    // code reads, BEFORE snapshotting - otherwise the restore
                     // below annihilates the branch's result and the join silently
                     // reads the stale pre-branch literal. Split arms (round 4):
                     // see the JumpIf arm.
@@ -9404,7 +9404,7 @@ fn lift_instruction_range_inner(
                     }
                 }
 
-                // `local x = a < b` compiles to a branch over a LOADB pair —
+                // `local x = a < b` compiles to a branch over a LOADB pair -
                 // store the comparison as a value, not as control flow.
                 // Rotation 127: the last suspect. r126 cleared premateralization,
                 // leaving this handler as the only thing between a correct R3 at
@@ -9488,7 +9488,7 @@ fn lift_instruction_range_inner(
                     }
 
                     // Name any parked literal this branch overwrites and later
-                    // code reads, BEFORE snapshotting — otherwise the restore
+                    // code reads, BEFORE snapshotting - otherwise the restore
                     // below annihilates the branch's result and the join
                     // silently reads the stale pre-branch literal. Mirrors the
                     // JumpIfEq-family arm. Split arms (round 4): see the
@@ -9750,12 +9750,12 @@ fn lift_instruction_range_inner(
                 // GETVARARGS A B: store B-1 vararg values into R(A)..R(A+B-2)
                 // B=0 means store all varargs starting at A
                 //
-                // LEGALITY GUARD — a non-vararg proto cannot have varargs.
+                // LEGALITY GUARD - a non-vararg proto cannot have varargs.
                 //
                 // `proto.is_vararg` is read from the bytecode header
                 // (parser/mod.rs:239), so it is authoritative: it comes from the
                 // file rather than from opcode inference. If a proto whose flag
-                // is false appears to execute GETVARARGS, the DECODE is wrong —
+                // is false appears to execute GETVARARGS, the DECODE is wrong -
                 // most often a byte assigned by bijection completion rather than
                 // pinned by a detector.
                 //
@@ -9825,8 +9825,8 @@ fn lift_instruction_range_inner(
 
             // ── Roblox native bitwise operators (canonical 84-91) ──
             // B0.73: self-same passthrough guards for bitwise ops.
-            // SHL: 11 corpus hits (Cart_Escape Rotation, PathDisplay, HatchEgg) — all nonsensical.
-            // SHR: 18 corpus hits (HatchEgg CFrame/SetVolume, DreamerBlessing) — all nonsensical.
+            // SHL: 11 corpus hits (Cart_Escape Rotation, PathDisplay, HatchEgg) - all nonsensical.
+            // SHR: 18 corpus hits (HatchEgg CFrame/SetVolume, DreamerBlessing) - all nonsensical.
             // BAND/BOR/BXOR: 3/1/0 hits but apply same Roblox passthrough pattern.
             // B0.73: BAND/BOR passthrough when B==C (x & x = x, x | x = x).
             LuauOpcode::Band => {
@@ -9848,7 +9848,7 @@ fn lift_instruction_range_inner(
             LuauOpcode::Bxor => { if a == b && b == c {} else { let e = mk_binop(regs, b, c, BinOp::BXor); store_complex(ctx, proto, regs, locals, stmts, a, pc, e); } }
             // B0.75: SHL/SHR promoted to passthrough like BNOT.
             // Evidence: 601 vN<<vN self-ops + `v1 << v0:GetAttribute(v2)`,
-            // `service2 << service2`, `v7 << "task"` — 100% misidentified.
+            // `service2 << service2`, `v7 << "task"` - 100% misidentified.
             // Real SHL/SHR never appears in Roblox game bytecode.
             // B==C: MOVE passthrough (same as BAND/BOR).
             // B!=C: passthrough left operand (B) to suppress garbage.
@@ -9863,12 +9863,12 @@ fn lift_instruction_range_inner(
             LuauOpcode::Bnot => {
                 // B0.73: Roblox repurposed standard BNOT as passthrough
                 // (same pattern as NOT/B0.70). Evidence (213 corpus hits):
-                //   `~v0 > NUM_SECRETS_REQUIRED` — bnot before comparison
-                //   `(~v0 - 2).left` — bnot then field access
-                //   `(~v1)(v5, true)` — calling bnot result as function
-                //   `-(~v0)` — double negation chain
-                //   `return ~v1` — returning passthrough
-                // No RBX_EXT slot for real BNOT identified — bitwise NOT
+                //   `~v0 > NUM_SECRETS_REQUIRED` - bnot before comparison
+                //   `(~v0 - 2).left` - bnot then field access
+                //   `(~v1)(v5, true)` - calling bnot result as function
+                //   `-(~v0)` - double negation chain
+                //   `return ~v1` - returning passthrough
+                // No RBX_EXT slot for real BNOT identified - bitwise NOT
                 // appears absent from this Roblox game's bytecode.
                 let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
                 if a < regs.len() {
@@ -9878,17 +9878,17 @@ fn lift_instruction_range_inner(
             LuauOpcode::Bandk => { let e = mk_binop_k(proto, &ctx.chunk.strings, regs, b, c as u32, BinOp::BAnd); store_complex(ctx, proto, regs, locals, stmts, a, pc, e); }
             LuauOpcode::Bork  => { let e = mk_binop_k(proto, &ctx.chunk.strings, regs, b, c as u32, BinOp::BOr);  store_complex(ctx, proto, regs, locals, stmts, a, pc, e); }
 
-            // Roblox-specific extensions beyond canonical 91 — exact semantics unknown.
+            // Roblox-specific extensions beyond canonical 91 - exact semantics unknown.
             // Emit as placeholder calls so output is at least syntactically valid.
 
             LuauOpcode::RbxExt93 | LuauOpcode::RbxExt94 | LuauOpcode::RbxExt98 => {
                 // RBX_EXT_93/94/98: transparent passthrough / type annotation.
                 // B0.69 evidence:
-                //  93 — output register frequently immediately overwritten; module
+                //  93 - output register frequently immediately overwritten; module
                 //       exit `return __rbx93(v0)` is semantically `return v0`.
-                //  94 — corpus-wide pattern: always A=B=0, sandwiched between
+                //  94 - corpus-wide pattern: always A=B=0, sandwiched between
                 //       unrelated BANDK+LOADK pairs in Runes.lua (56 hits).
-                //  98 — same A=B=0 pattern between BAND+DUPTABLE (25 hits).
+                //  98 - same A=B=0 pattern between BAND+DUPTABLE (25 hits).
                 // Treatment: propagate B's register value to A, emit no code.
                 let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
                 if a < regs.len() {
@@ -9902,7 +9902,7 @@ fn lift_instruction_range_inner(
             // `__rbx_unary96(x)` placeholder.
             LuauOpcode::RbxExt96 => {
                 // B0.67: route through mk_unop. `Not` accepts any operand.
-                // Phase C4: guard against `not <function>` — in Luau `not f`
+                // Phase C4: guard against `not <function>` - in Luau `not f`
                 // on a function value is always `false`, a compiler would
                 // never emit this, so it signals opmap corruption.
                 if let Some(RegVal::Expr(Expr::Function { .. })) = regs.get(b as usize) {
@@ -9921,7 +9921,7 @@ fn lift_instruction_range_inner(
             // A=target register, B=count+1 (0=all), exactly matching standard GETVARARGS.
             // Proto is vararg=true and there is no standard GETVARARGS in the instruction stream.
             LuauOpcode::RbxExt97 => {
-                // Same legality guard as GETVARARGS — see that handler for the
+                // Same legality guard as GETVARARGS - see that handler for the
                 // full reasoning. Note the comment directly above ASSERTS "Proto
                 // is vararg=true" as part of the evidence for this decode, but
                 // nothing ever checked it. When the assumption does not hold, the
@@ -10014,12 +10014,12 @@ fn lift_instruction_range_inner(
             }
 
             // B0.69b: RBX_EXT_103 decoded as duplicate IDIV (R(A) = R(B) // R(C)).
-            // Evidence: PresentRain.lua time formatting —
+            // Evidence: PresentRain.lua time formatting -
             //   string.format("%02i:%02i:%02i", __rbx_binary103(result, v8), ...)
             //   where result=seconds, v8=3600 → hours = seconds // 3600.
-            // DailyPerkUtil.lua weekday calculation —
+            // DailyPerkUtil.lua weekday calculation -
             //   __rbx_binary103(timestamp, secondsPerDay) → day number.
-            // SpecialEventUtil.lua —
+            // SpecialEventUtil.lua -
             //   __rbx_binary103(adjusted_time, period) → period index.
             LuauOpcode::RbxExt103 => {
                 if a == b && b == c {
@@ -10031,13 +10031,13 @@ fn lift_instruction_range_inner(
             }
 
             // B0.69b: RBX_EXT_104 decoded as duplicate MOD (R(A) = R(B) % R(C)).
-            // Evidence: GlobalIncentive.lua —
+            // Evidence: GlobalIncentive.lua -
             //   timestamp % secondsInHour → seconds within current hour.
-            // VirtualGrid.lua —
-            //   v0 % v1; if v0 == 0 then — divisibility check for grid layout.
-            // QuestHUDTask.lua —
+            // VirtualGrid.lua -
+            //   v0 % v1; if v0 == 0 then - divisibility check for grid layout.
+            // QuestHUDTask.lua -
             //   result % totalTasks / totalTasks → normalized progress fraction.
-            // Spinner.lua —
+            // Spinner.lua -
             //   self.Offset % period → animation offset wrapping.
             LuauOpcode::RbxExt104 => {
                 if a == b && b == c {
@@ -10051,12 +10051,12 @@ fn lift_instruction_range_inner(
             // B0.73: RBX_EXT_100 decoded as duplicate POW (R(A) = R(B) ^ R(C)).
             // Evidence:
             //   GetRepeatableTasks.lua: __rbx_binary100(Seed2, v0.Difficulty.Exponent)
-            //     — field named "Exponent" → Seed ^ Exponent.
+            //     - field named "Exponent" → Seed ^ Exponent.
             //   ExperienceUtil.lua: __rbx_binary100(v3, arg3.Power)
-            //     — field named "Power" → base ^ power.
+            //     - field named "Power" → base ^ power.
             //   GetValueOnCurve.lua: __rbx_binary100(arg1, arg4)
-            //     — curve evaluation commonly uses exponentiation.
-            //   CameraUtils.lua: __rbx_binary100(v3, arg2) — camera math.
+            //     - curve evaluation commonly uses exponentiation.
+            //   CameraUtils.lua: __rbx_binary100(v3, arg2) - camera math.
             LuauOpcode::RbxExt100 => {
                 let e = mk_binop(regs, b, c, BinOp::Pow);
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
@@ -10065,7 +10065,7 @@ fn lift_instruction_range_inner(
             // B0.73: RBX_EXT_101 decoded as duplicate AND (R(A) = R(B) and R(C)).
             // Evidence:
             //   BaseCamera.lua: __rbx_binary101(Head, new2):IsA("BasePart")
-            //     — Head and new2, chained with method → returns Instance if both truthy.
+            //     - Head and new2, chained with method → returns Instance if both truthy.
             //   ItemShop.lua: __rbx_binary101(true, true) → true and true = true.
             //   TradingTerminal.lua: __rbx_binary101(v4, true) → v4 and true.
             //   RichText.lua: __rbx_binary101(match1, match2) → first and second match.
@@ -10087,12 +10087,12 @@ fn lift_instruction_range_inner(
             // B0.73: RBX_EXT_105 decoded as duplicate MOD (R(A) = R(B) % R(C)).
             // Evidence:
             //   PresentRainUtil.lua: return __rbx_binary105(now2, SPAWN_EVERY)
-            //     — time remaining until next spawn = now % interval.
+            //     - time remaining until next spawn = now % interval.
             //   NewYearsUtil.lua: return __rbx_binary105(now3, BallDropInterval2)
-            //     — time within current interval = now % interval.
+            //     - time within current interval = now % interval.
             //   Leaderboards_CLIENT.lua: __rbx_binary105(UnixTimestamp - offset, Interval)
-            //     — time modulo period.
-            //   RuneUtil.lua: math.min(v13, __rbx_binary105(result, result2)) — mod result clamped.
+            //     - time modulo period.
+            //   RuneUtil.lua: math.min(v13, __rbx_binary105(result, result2)) - mod result clamped.
             LuauOpcode::RbxExt105 => {
                 let e = mk_binop(regs, b, c, BinOp::Mod);
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
@@ -10168,7 +10168,7 @@ fn lift_instruction_range_inner(
             }
 
             LuauOpcode::Unknown => {
-                // Unknown opcode — mark register A as unknown without polluting
+                // Unknown opcode - mark register A as unknown without polluting
                 // output with noisy variable names. Use RegVal::Unknown so downstream
                 // consumers get "nil" rather than "_unk_XX_PC" garbage.
                 if a < regs.len() {
@@ -10207,7 +10207,7 @@ fn lift_instruction_range_inner(
                         reg < proto.max_stack_size && (next_word >> 8) == 0
                     };
 
-                    // The next word's ABC decode — if it matches a plausible instruction
+                    // The next word's ABC decode - if it matches a plausible instruction
                     // shape (especially unary), treat it as a real instruction, not AUX.
                     let n_a = ((next_word >> 8) & 0xFF) as u8;
                     let n_b = ((next_word >> 16) & 0xFF) as u8;

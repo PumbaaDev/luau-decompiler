@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.43A — bounds-check hardening regression tests.
+//! Phase B0.43A - bounds-check hardening regression tests.
 //!
 //! A safety audit identified a handful of direct-indexing sites that
 //! would panic on malformed bytecode (`constants[idx as usize]`,
@@ -96,7 +96,7 @@ fn b043a_loadk_out_of_bounds_index_does_not_panic() {
     );
 }
 
-/// Test 2: LOADKX with out-of-bounds AUX index — the same pattern as
+/// Test 2: LOADKX with out-of-bounds AUX index - the same pattern as
 /// LOADK but goes through the LOADKX dispatch arm which previously
 /// used a direct `proto.constants[kidx as usize]` indexing.
 #[test]
@@ -124,7 +124,7 @@ fn b043a_loadkx_out_of_bounds_aux_does_not_panic() {
 /// re-indexing as a fallback after `chunk.protos.get(global_idx)` failed).
 #[test]
 fn b043a_loadkx_closure_with_oob_proto_does_not_panic() {
-    // K0 = Closure(42) — but chunk.protos only has our test proto (1 entry).
+    // K0 = Closure(42) - but chunk.protos only has our test proto (1 entry).
     let code = vec![
         insn_ad(OP_LOADKX, 1, 0),     // LOADKX R1 (AUX follows)
         0u32,                         // AUX = 0 (points to K0)
@@ -165,7 +165,7 @@ fn b043a_table_constant_with_oob_key_and_value_does_not_panic() {
 fn b043a_get_const_expr_falls_back_to_nil_on_oob() {
     let proto = make_proto(vec![], vec![], 0);
     let strings: Vec<String> = vec![];
-    // idx=500 — past both slices. Must NOT panic, must return Nil.
+    // idx=500 - past both slices. Must NOT panic, must return Nil.
     let expr = get_const_expr(&proto, &strings, 500);
     assert!(
         matches!(expr, Expr::Nil),

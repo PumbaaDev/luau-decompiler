@@ -83,7 +83,7 @@ fn corpus_dir() -> PathBuf {
 /// difference in output quality between the binary and the library, and it is
 /// not this test's job to paper over it.
 fn decompile_shipping(bytes: &[u8]) -> Option<String> {
-    let db_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opmap_db/roblox_v9_live.json");
+    let db_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../opmap_db/roblox_v9_live.json");
     if let Ok((db, _warnings)) = luau_core::parser::opmap_db::OpmapDb::load(&db_path) {
         if let Some(entry) = db.get("roblox_v9_live") {
             if let Ok((src, _)) = luau_core::decompile_with_plan(

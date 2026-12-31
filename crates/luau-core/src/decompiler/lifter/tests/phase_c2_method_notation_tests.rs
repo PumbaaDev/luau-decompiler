@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C2 pass #5 — method-notation conversion.
+//! Phase C2 pass #5 - method-notation conversion.
 //!
 //! Tests for `convert_dot_to_method_function`: rewrite
 //! `T.m = function(self, ...)` as `function T:m(...)` when the body
@@ -69,7 +69,7 @@ fn c2_basic_conversion_with_three_self_uses() {
 }
 
 /// Function has `self` as first param but NO `self.x` / `self:y()` uses in
-/// the body — does NOT convert (user may still need `self` for other uses).
+/// the body - does NOT convert (user may still need `self` for other uses).
 #[test]
 fn c2_zero_self_uses_does_not_convert() {
     // Body has no self references.

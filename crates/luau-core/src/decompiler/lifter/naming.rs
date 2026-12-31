@@ -57,7 +57,7 @@ pub(crate) enum RegVal {
     /// A GenericFor loop variable seeded by Phase B0.10.
     ///
     /// Behaves like `Expr(Expr::Name(s))` for read operations inside the loop
-    /// body — `reg_expr` returns `Expr::Name(s)`, and `store_complex` detects
+    /// body - `reg_expr` returns `Expr::Name(s)`, and `store_complex` detects
     /// self-mutation against the name.
     ///
     /// Critically, the CALL vararg boundary scanner (B=0 path, lines ~2083–2090)
@@ -68,17 +68,17 @@ pub(crate) enum RegVal {
     LoopVar(String),
 }
 
-/// Phase B0.49 — classifies a register-write emission into one of three kinds.
+/// Phase B0.49 - classifies a register-write emission into one of three kinds.
 ///
-/// * `FirstDecl` — this register has never been written before in this proto;
+/// * `FirstDecl` - this register has never been written before in this proto;
 ///   emit `local <name> = <value>`.
-/// * `Shadow`    — this register was previously declared with a DIFFERENT
+/// * `Shadow`    - this register was previously declared with a DIFFERENT
 ///   semantic name; emit `local <name> = <value>` to shadow the old local.
 ///   Luau allows shadowing (the new binding masks the old within its scope),
 ///   so this is semantically correct.  Reads of the register after the shadow
 ///   resolve to the NEW name because subsequent register-commit sites overwrite
 ///   `regs[reg]` with `Expr::Name(new_name)`.
-/// * `Reassign` — this register was previously declared with the SAME name
+/// * `Reassign` - this register was previously declared with the SAME name
 ///   (or the new name looks generic such as `v\d+`, in which case we prefer
 ///   to keep using the existing name rather than churn); emit
 ///   `<existing_name> = <value>`.
@@ -99,7 +99,7 @@ pub(super) enum WriteKind {
 /// Phase B0.49: additionally tracks the CURRENT local name per register so we
 /// can emit a shadow-local declaration when a subsequent write gives the
 /// register a new semantic name (e.g., two consecutive `NEWCLOSURE` writes to
-/// R1 with distinct debug_names — the second used to be emitted as a global
+/// R1 with distinct debug_names - the second used to be emitted as a global
 /// assignment because R1 was "already declared").  See the test module
 /// `phase_b049_shadow_local_tests` for exhaustive coverage.
 // Visible up to `crate::decompiler` because several `pub(super)` lifter helpers
@@ -108,7 +108,7 @@ pub(super) enum WriteKind {
 pub(in crate::decompiler) struct LocalTracker {
     pub(super) declared: HashSet<usize>,
     param_count: usize,
-    /// Phase B0.49 — the name currently bound to each register as a local.
+    /// Phase B0.49 - the name currently bound to each register as a local.
     /// Populated/updated by `classify_write`.  Reads of the register during
     /// lifting resolve via `regs[]` (which mirrors this name), so this map
     /// is only used to decide whether a subsequent write should Shadow or
@@ -224,7 +224,7 @@ impl LocalTracker {
         self.declared.insert(reg)
     }
 
-    /// Phase B0.51 — returns true iff `reg` has never been declared as a local
+    /// Phase B0.51 - returns true iff `reg` has never been declared as a local
     /// in this proto AND is not a parameter slot.  Used by
     /// `ensure_table_reg_declared` to decide whether an Unknown table register
     /// needs to be materialized as `local vN = {}`.
@@ -267,8 +267,8 @@ impl LocalTracker {
     /// generic name and route the arm writes through `Reassign`, which the
     /// seed gate then rejects, leaving the merge read unbound. Seeding a fresh
     /// name is bit-exact whenever both arms write the register and the merge
-    /// reads it before redefining it — the pre-branch (dead) value is provably
-    /// never observed — and it never reuses the old name, so the repurposed-slot
+    /// reads it before redefining it - the pre-branch (dead) value is provably
+    /// never observed - and it never reuses the old name, so the repurposed-slot
     /// hazard (476_BadgeMenu) cannot arise.
     pub(super) fn reseed_shadow(&mut self, reg: usize, name: &str) -> String {
         self.declared.insert(reg);
@@ -384,12 +384,12 @@ impl LocalTracker {
         matches!(&self.alias_retire, Some((r, _, _)) if *r == reg)
     }
 
-    /// Phase B0.49 — decide how to emit a single-register write.
+    /// Phase B0.49 - decide how to emit a single-register write.
     ///
     /// Returns a `(WriteKind, name_to_use)` pair.  For `FirstDecl` and
     /// `Shadow`, `name_to_use` is the caller's `new_name` (and the tracker
     /// records it as the current binding).  For `Reassign`, `name_to_use`
-    /// is the EXISTING declared name — callers MUST use this, not the
+    /// is the EXISTING declared name - callers MUST use this, not the
     /// freshly-computed `new_name`, to avoid emitting writes to an
     /// undeclared identifier (which Luau parses as a global assignment).
     ///
@@ -403,7 +403,7 @@ impl LocalTracker {
             eprintln!("CLASS55 reg={reg} new={new_name} cur={:?} alias={:?} retire={:?}",
                 self.current_names.get(&reg), self.alias_upval.get(&reg), self.alias_retire);
         }
-        // Params always reassign — the register IS the parameter, never
+        // Params always reassign - the register IS the parameter, never
         // re-declared.  Mirrors `needs_local`'s behavior.
         if reg < self.param_count {
             return (WriteKind::Reassign, new_name.to_string());
@@ -459,7 +459,7 @@ impl LocalTracker {
                 (WriteKind::Reassign, old)
             }
             Some(old) => {
-                // B0.130: "self" is a NAMECALL artifact — never preserve
+                // B0.130: "self" is a NAMECALL artifact - never preserve
                 // it as a reassignment target for non-self values.  Without
                 // this, NEWCLOSURE on a register previously holding "self"
                 // emits `self = function()...end` (60 remaining instances).
@@ -495,7 +495,7 @@ impl LocalTracker {
             None => {
                 // Declared without a recorded name (e.g., via pre_declare
                 // for CALL multi-return, GETVARARGS, or loop-var seeding).
-                // Record the new name and treat as plain reassignment —
+                // Record the new name and treat as plain reassignment -
                 // we can't know whether the pre-declared name matched.
                 self.current_names.insert(reg, new_name.to_string());
                 (WriteKind::Reassign, new_name.to_string())
@@ -504,12 +504,12 @@ impl LocalTracker {
     }
 }
 
-/// Phase B0.49 helper — is `name` a non-generic, semantic identifier that
+/// Phase B0.49 helper - is `name` a non-generic, semantic identifier that
 /// looks like a hint-derived name (import / global / debug_name / field /
 /// call result), as opposed to the `v\d+` fallback that `synthesize_name`
 /// produces when no hint applies?
 ///
-/// Rules (conservative — only treats pure `v\d+` as generic):
+/// Rules (conservative - only treats pure `v\d+` as generic):
 ///   * `name` starts with `v` followed by one or more ASCII digits and nothing
 ///     else  →  generic  →  returns `false`.
 ///   * Anything else (including `v1x`, `value`, `verb2`, `arg1`, `self`,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase B0.97 — collapse if/else return to ternary return.
+//! Phase B0.97 - collapse if/else return to ternary return.
 //!
 //! Pattern A: `if cond then return a else return b end` → `return if cond then a else b`
 //! Pattern B: `if cond then return a end; return b` → `return if cond then a else b`
@@ -167,7 +167,7 @@ fn b097_non_return_next_stmt_unchanged() {
     assert!(matches!(&stmts[0], Stat::If { .. }));
 }
 
-/// Pattern A with string values — verify correct ternary structure.
+/// Pattern A with string values - verify correct ternary structure.
 #[test]
 fn b097_string_return_ternary_structure() {
     let mut stmts = vec![Stat::If {

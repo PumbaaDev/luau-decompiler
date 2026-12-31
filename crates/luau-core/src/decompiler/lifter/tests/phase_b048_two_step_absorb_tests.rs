@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.48 — two-step function-literal absorb in table-constructor
+//! Phase B0.48 - two-step function-literal absorb in table-constructor
 //! reconstruction.
 //!
 //! Roblox bytecode emits module-style function fields in two steps:
@@ -21,19 +21,19 @@
 //! `reconstruct_table_constructors` added for B0.48.
 //!
 //! Positive cases (must fold):
-//!   1. Function two-step — the archetypal Roblox module pattern.
-//!   2. String two-step — `local S = "cfg"; M.name = S`
-//!   3. Number two-step — `local N = 42; M.x = N`
+//!   1. Function two-step - the archetypal Roblox module pattern.
+//!   2. String two-step - `local S = "cfg"; M.name = S`
+//!   3. Number two-step - `local N = 42; M.x = N`
 //!   4. Mixed direct + two-step in one constructor run.
 //!   5. Multiple two-step fields in a row.
 //!   6. Two-step via Index with string key promoted to Named.
-//!   7. Table literal (empty) two-step — `local T = {}; M.nested = T`
+//!   7. Table literal (empty) two-step - `local T = {}; M.nested = T`
 //!
 //! Negative / edge cases (must NOT absorb):
-//!   8. F read twice (in assign AND later stmt) — preserve reads.
+//!   8. F read twice (in assign AND later stmt) - preserve reads.
 //!   9. Intervening non-matching stmt between local-F and field-assign.
-//!  10. Impure RHS: Call — skip two-step fold entirely.
-//!  11. F read later outside constructor region — don't absorb.
+//!  10. Impure RHS: Call - skip two-step fold entirely.
+//!  11. F read later outside constructor region - don't absorb.
 //!
 //! Regression guards:
 //!  12. B0.47 direct-assign pattern still works.
@@ -342,7 +342,7 @@ fn b048_empty_table_two_step() {
     }
 }
 
-// ─── Negative 8: F read twice — don't absorb ─────────────────────
+// ─── Negative 8: F read twice - don't absorb ─────────────────────
 
 #[test]
 fn b048_f_read_twice_blocks_absorb() {
@@ -415,7 +415,7 @@ fn b048_intervening_stmt_blocks_absorb() {
     }
 }
 
-// ─── Negative 10: impure RHS (Call) — don't absorb ──────────────
+// ─── Negative 10: impure RHS (Call) - don't absorb ──────────────
 
 #[test]
 fn b048_impure_call_rhs_blocks_absorb() {
@@ -433,7 +433,7 @@ fn b048_impure_call_rhs_blocks_absorb() {
     ];
     reconstruct_table_constructors(&mut stmts);
 
-    // Two-step must not fire — Call is impure.
+    // Two-step must not fire - Call is impure.
     assert_eq!(
         stmts.len(),
         3,
@@ -448,14 +448,14 @@ fn b048_impure_call_rhs_blocks_absorb() {
     assert!(matches!(&stmts[1], Stat::Local { names, .. } if names[0] == "F"));
 }
 
-// ─── Negative 11: F read after constructor region — don't absorb ─
+// ─── Negative 11: F read after constructor region - don't absorb ─
 
 #[test]
 fn b048_f_read_outside_constructor_blocks_absorb() {
     // local M = {}
     // local F = function() end
     // M.a = F                    -- read 1
-    // return F                   -- read 2, outside — block absorb
+    // return F                   -- read 2, outside - block absorb
     let f = make_function(vec![], vec![]);
     let mut stmts = vec![
         local_empty("M"),
@@ -468,7 +468,7 @@ fn b048_f_read_outside_constructor_blocks_absorb() {
     reconstruct_table_constructors(&mut stmts);
 
     // F is read AFTER the field-assign (in the return), so the absorb
-    // must bail — post_reads=1 > 0.
+    // must bail - post_reads=1 > 0.
     assert_eq!(
         stmts.len(),
         4,
@@ -486,7 +486,7 @@ fn b048_f_read_outside_constructor_blocks_absorb() {
 
 #[test]
 fn b048_direct_only_regression() {
-    // Pure B0.47 pattern — must still absorb cleanly with B0.48 in place.
+    // Pure B0.47 pattern - must still absorb cleanly with B0.48 in place.
     let mut stmts = vec![
         local_empty("M"),
         field_assign("M", "a", num(1.0)),
@@ -641,7 +641,7 @@ fn b048_is_pure_two_step_value_classifies_correctly() {
 
 #[test]
 fn b048_helper_returns_none_when_f_name_collides_with_target() {
-    // Protect against `local M = {}; local M = "oops"; M.x = M` —
+    // Protect against `local M = {}; local M = "oops"; M.x = M` -
     // shadowing via the same name is a hazard; helper must decline.
     let local_stmt = local_single("M", string("oops"));
     let assign_stmt = field_assign("M", "x", name("M"));

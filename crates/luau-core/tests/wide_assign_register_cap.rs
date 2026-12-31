@@ -23,11 +23,14 @@ use std::process::Command;
 fn corpus_dir() -> PathBuf {
     std::env::var_os("LUAU_DEOBF_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:/Projects/token-saver/decompiler/corpus_bench/deobf-tools"))
+        .unwrap_or_default()
 }
 
 fn luau_compile() -> Option<PathBuf> {
-    std::env::var_os("LUAU_COMPILE").map(PathBuf::from).filter(|p| p.exists())
+    let p = std::env::var_os("LUAU_COMPILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    p.exists().then_some(p)
 }
 
 fn check(name: &str) {

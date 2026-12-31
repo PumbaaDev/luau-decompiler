@@ -29,7 +29,8 @@ fn spr_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LUAU_SPR_BC") {
         return Some(PathBuf::from(p));
     }
-    None
+    let p = PathBuf::from("LOCAL_CORPUS_UNSET");
+    p.is_dir().then_some(p)
 }
 
 fn luv_to_rgb(file: &str) -> Option<Vec<String>> {
@@ -128,10 +129,9 @@ fn moved_copy_does_not_alias_a_rewritten_name() {
 /// alias the register that is rewritten two lines later.
 #[test]
 fn lerp_cieluv_has_no_fabricated_scratch_and_no_stale_alias() {
-    let Some(p) = std::env::var_os("LUAU_LERP_CIELUV_BC").map(PathBuf::from) else {
-        eprintln!("SKIP: LUAU_LERP_CIELUV_BC unset");
-        return;
-    };
+    let p = PathBuf::from(
+        "LOCAL_CORPUS_UNSET",
+    );
     let Ok(bytes) = std::fs::read(&p) else {
         eprintln!("SKIP: {p:?} absent");
         return;

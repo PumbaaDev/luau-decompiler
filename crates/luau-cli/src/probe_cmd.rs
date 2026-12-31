@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! `probe emit` and `probe align` — read a client's opcode permutation off its
+//! `probe emit` and `probe align` - read a client's opcode permutation off its
 //! own compiler instead of guessing it.
 //!
 //! The workflow this implements has two halves, and only the second is the

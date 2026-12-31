@@ -60,7 +60,7 @@ pub enum Stat {
     /// Previously this pattern was emitted as
     /// `Local { names: vec![name], values: vec![Expr::Function {...}] }`
     /// which produced `local NAME = function(...) ... end`.  The shorthand
-    /// form is preferred by Luau style and — unlike the assign-form — allows
+    /// form is preferred by Luau style and - unlike the assign-form - allows
     /// the function body to refer to `NAME` recursively (the name is in
     /// scope during its own body).
     LocalFunction { name: String, func: Expr },
@@ -80,6 +80,33 @@ pub enum Stat {
         is_method: bool,
         func: Expr,
     },
+}
+
+/// One piece of an [`Expr::Interp`] string.
+#[derive(Debug, Clone)]
+pub enum InterpPart {
+    /// Literal text, unescaped.
+    Lit(String),
+    /// A `{ expr }` hole.
+    Value(Box<Expr>),
+}
+
+impl InterpPart {
+    /// The expressions held by the holes of an interpolated string.
+    pub fn values(parts: &[InterpPart]) -> impl Iterator<Item = &Expr> {
+        parts.iter().filter_map(|p| match p {
+            InterpPart::Value(v) => Some(v.as_ref()),
+            InterpPart::Lit(_) => None,
+        })
+    }
+
+    /// [`InterpPart::values`], mutably.
+    pub fn values_mut(parts: &mut [InterpPart]) -> impl Iterator<Item = &mut Expr> {
+        parts.iter_mut().filter_map(|p| match p {
+            InterpPart::Value(v) => Some(v.as_mut()),
+            InterpPart::Lit(_) => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +153,9 @@ pub enum Expr {
     Table { fields: Vec<TableField> },
     /// Vector3.new(x, y, z)
     Vector(f32, f32, f32),
+    /// Backtick string: `text {expr}`. Only built by the opt-in
+    /// `string_interp` pass, after every other pass has run.
+    Interp(Vec<InterpPart>),
     /// Ternary: `if cond then a else b` (Luau native) or `cond and a or b`
     /// fallback depending on safety of the operands.
     ///
@@ -133,10 +163,10 @@ pub enum Expr {
     /// picks the cleaner form at render time:
     ///  - `cond and a or b` when `a` is provably non-false/non-nil
     ///    (e.g. a non-empty string literal, a non-zero numeric literal,
-    ///    `true`, a table literal, a function literal — all of which are
+    ///    `true`, a table literal, a function literal - all of which are
     ///    truthy).  This form is compact and universally supported.
     ///  - `if cond then a else b` (Luau native if-expression syntax)
-    ///    otherwise — this form is ALWAYS safe regardless of the truthiness
+    ///    otherwise - this form is ALWAYS safe regardless of the truthiness
     ///    of `a`, but is syntactically heavier.
     Ternary {
         cond: Box<Expr>,

@@ -4,17 +4,17 @@
 //! Semantic checks on decompiled output.
 //!
 //! ── WHY THIS EXISTS ──────────────────────────────────────────────────────
-//! Decompiler quality was being judged by counting marker strings — how many
+//! Decompiler quality was being judged by counting marker strings - how many
 //! files contained `upval_N`, `return nil`, and so on. That measure is close
 //! to worthless, and on 2026-08-03 it produced a confidently wrong report:
 //! three Roblox modules were scored "0 defects in 3 of 4 categories" by grep,
 //! and then reading them showed
 //!
-//!   * CameraModule       — 32 protos in, `return {}` out. Whole body gone.
-//!   * ClickToMoveController — `game[1] = v8`,
+//!   * CameraModule       - 32 protos in, `return {}` out. Whole body gone.
+//!   * ClickToMoveController - `game[1] = v8`,
 //!                          `Players.LocalPlayer = Enum.KeyCode.Down`,
 //!                          and undefined `v9`..`v27` referenced throughout.
-//!   * Events.lua         — every `tbl.X` function carried a DIFFERENT
+//!   * Events.lua         - every `tbl.X` function carried a DIFFERENT
 //!                          function's body, provable from the error strings
 //!                          baked into each one.
 //!
@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 /// How confident we are that a finding is a genuine defect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
-    /// The output is provably wrong — it would not run, or would run as a
+    /// The output is provably wrong - it would not run, or would run as a
     /// different program than the bytecode describes.
     Wrong,
     /// Strong indication of a defect, but a legitimate program could in
@@ -227,7 +227,7 @@ pub fn header_proto_count(source: &str) -> Option<usize> {
 
 pub fn check(source: &str, proto_count: Option<usize>) -> Vec<Finding> {
     let mut out = Vec::new();
-    // Reads string contents on purpose — must see the ORIGINAL source.
+    // Reads string contents on purpose - must see the ORIGINAL source.
     check_name_body_agreement(source, &mut out);
     check_call_recovery(source, &mut out);
     check_dropped_functions(source, &mut out);
@@ -309,7 +309,7 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
         if occ.get(name).map_or(0, |v| v.len()) != 1 {
             continue;
         }
-        // The base must be the RHS's OWN leading identifier — `base + k`, not a
+        // The base must be the RHS's OWN leading identifier - `base + k`, not a
         // sub-operand nested inside a parenthesised group. A leading `(` means
         // the top-level operation applies to the whole group, so the first
         // identifier is not the thing being extended: `(arg3 + arg2) / 2` is a
@@ -319,7 +319,7 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
         // the paren fabricated `arg3` as the base and mis-fired. Every genuine
         // dropped accumulate this check exists for (`Lvl4 = Lvl3 + 2`,
         // `Size = arg3 + arg2.Size.X / 2`) leads with the bare base, unparenthesised,
-        // so leaving the paren in place — where `base_end == 0` skips it — costs
+        // so leaving the paren in place - where `base_end == 0` skips it - costs
         // no real finding.
         let rhs = rest[eq + 1..].trim_start();
         let base_end = rhs
@@ -415,7 +415,7 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
 // because the value does not "extend a base" (it is an index / `or`-chain).
 //
 // SUSPICIOUS, not Wrong: a legitimate program CAN have a genuinely-dead nested
-// local, so this is a strong indicator, not a proof — proving it needs the
+// local, so this is a strong indicator, not a proof - proving it needs the
 // bytecode's register writes, which the source-level checker does not hold. The
 // conditions together keep it precise: (1) a nil-declared `X` (a hoisted merge
 // binding), (2) really READ after its declaration (an assignment or bare
@@ -546,7 +546,7 @@ fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
             if occ.get(yname).copied().unwrap_or(0) != 1 {
                 continue;
             }
-            // Y's initialiser must be a COMPUTED value, not a bare literal — a
+            // Y's initialiser must be a COMPUTED value, not a bare literal - a
             // dead literal is harmless, a dropped computation is the defect.
             let rhs = rest[eq + 1..].trim();
             let computed = rhs.contains('(')
@@ -770,7 +770,7 @@ fn check_name_body_agreement(source: &str, out: &mut Vec<Finding>) {
         // Names referenced inside string literals in this body.
         for (line, referenced) in string_referenced_names(source, d, &decls) {
             if referenced == d.name {
-                continue; // agrees — nothing to report
+                continue; // agrees - nothing to report
             }
             // A NESTED HELPER MAY NAME ITS PARENT, and that is correct code.
             //
@@ -826,7 +826,7 @@ fn check_name_body_agreement(source: &str, out: &mut Vec<Finding>) {
                     "name_body_mismatch",
                     Some(line),
                     format!(
-                        "`{}` contains a body that identifies itself as `{}` — \
+                        "`{}` contains a body that identifies itself as `{}` - \
                          the closure is paired with the wrong field name, so calling \
                          `{}` would run `{}`",
                         d.name, referenced, d.name, referenced
@@ -1066,19 +1066,19 @@ fn check_undefined_locals(source: &str, out: &mut Vec<Finding>) {
             }
         }
         // dropped_table_key_constant (26 Sep, campaign3): a table-constructor
-        // NAMED FIELD's key — `v111 = "rbxassetid://...",` — is not a variable
+        // NAMED FIELD's key - `v111 = "rbxassetid://...",` - is not a variable
         // read even when it happens to match the `vN`/`field_N` generated-name
         // shape. Roblox bytecode genuinely carries string constants like
         // "v111" as table keys (confirmed via `constant_to_expr`'s Table arm
         // reading `Constant::String("v111")` straight out of the DupTable
-        // template — see Slayers2 ReplicatedStorage_CAM_Global_Rarities.luac
+        // template - see Slayers2 ReplicatedStorage_CAM_Global_Rarities.luac
         // proto 0 K[38]); this checker's line-based token scan below cannot
         // tell that apart from a bare-name READ of an unbound `v111`.
         //
         // `table_key_field_span` only recognises the exact shape our OWN
         // emitter produces for a Named table field (emit.rs: `name = value`
         // per field, comma-joined, no trailing comma on the last field before
-        // `}`) — a single top-level `ident = ...` immediately followed by a
+        // `}`) - a single top-level `ident = ...` immediately followed by a
         // `,`-terminated line or by a bare `}`/`};`/`},` closer. A real
         // top-level reassignment statement (`field_28 = false`) never sits
         // directly before a closing-brace line and is never comma-terminated
@@ -1120,7 +1120,7 @@ fn check_undefined_locals(source: &str, out: &mut Vec<Finding>) {
             "undefined_local",
             Some(**line),
             format!(
-                "`{}` is read but never assigned — the output would error at runtime",
+                "`{}` is read but never assigned - the output would error at runtime",
                 name
             ),
         ));
@@ -1139,7 +1139,7 @@ fn check_undefined_locals(source: &str, out: &mut Vec<Finding>) {
 
 /// Returns the byte offset in `line` (trimmed) just past a leading table-key
 /// `ident = ` prefix, if `line` at index `idx` structurally matches a Named
-/// table-constructor field the way this project's own emitter renders one —
+/// table-constructor field the way this project's own emitter renders one -
 /// see the call site in `check_undefined_locals` for why this exact shape is
 /// safe to trust. Returns 0 (scan the whole line) when the shape does not
 /// match, which is the conservative default: no key is masked in that case.
@@ -1201,7 +1201,7 @@ fn is_generated_name(tok: &str) -> bool {
 //
 // `free_var_decls` was added to repair captured upvalues that kept their USE
 // and lost their DECLARATION. It works by declaring every unbound name at
-// chunk top. That took `undefined_local` from 48 to 0 — but the reported win
+// chunk top. That took `undefined_local` from 48 to 0 - but the reported win
 // conflated two different situations:
 //
 //   * a real captured upvalue that was genuinely missing a declaration
@@ -1225,7 +1225,7 @@ fn is_generated_name(tok: &str) -> bool {
 // SOUNDNESS: a name introduced by a bare `local` (no initialiser), never
 // appearing on the left of any assignment, and read at least once, is nil at
 // every one of those reads. There is no program for which that is intentional
-// and also correct — if nil were wanted, the read would be of a literal nil.
+// and also correct - if nil were wanted, the read would be of a literal nil.
 // Declared-and-never-read is dead code, not a defect, so it is not flagged.
 /// Identifiers appearing as BARE names, excluding field and method positions.
 ///
@@ -1402,7 +1402,7 @@ fn check_declared_but_never_assigned(source: &str, out: &mut Vec<Finding>) {
 // fewer function declarations than the chunk has protos means bodies were
 // dropped on the floor.
 //
-// Deliberately generous — protos can be inlined legitimately — so this only
+// Deliberately generous - protos can be inlined legitimately - so this only
 // fires when the shortfall is severe.
 fn check_body_recovered(source: &str, proto_count: Option<usize>, out: &mut Vec<Finding>) {
     let Some(protos) = proto_count else { return };
@@ -1445,7 +1445,7 @@ fn check_body_recovered(source: &str, proto_count: Option<usize>, out: &mut Vec<
             "bodies_dropped",
             None,
             format!(
-                "chunk has {} protos but the output declares only {} functions — \
+                "chunk has {} protos but the output declares only {} functions - \
                  most function bodies were discarded",
                 protos, emitted
             ),
@@ -1495,7 +1495,7 @@ fn check_discarded_table_writes(source: &str, out: &mut Vec<Finding>) {
                     "discarded_table_write",
                     Some(i + 1),
                     format!(
-                        "`{}` is built inside a loop and never read — this is a table \
+                        "`{}` is built inside a loop and never read - this is a table \
                          assignment whose target was lost, so every write is discarded",
                         name
                     ),
@@ -1576,7 +1576,7 @@ fn check_property_called_as_method(source: &str, out: &mut Vec<Finding>) {
                 "property_called_as_method",
                 Some(i + 1),
                 format!(
-                    "`{}:{}()` calls a property as a method — this would error at runtime; \
+                    "`{}:{}()` calls a property as a method - this would error at runtime; \
                      a property read was emitted as a method call",
                     recv, prop
                 ),

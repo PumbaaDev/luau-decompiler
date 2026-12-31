@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
+use crate::limits;
+
 pub mod call_recovery;
 pub mod decl_sink;
 pub mod emit;
@@ -77,7 +79,7 @@ struct ProtoNaming {
     prefix_counts: std::collections::HashMap<String, u32>,
     /// Names already assigned to (reg, pc) pairs in this proto
     assigned: std::collections::HashMap<(u8, usize), String>,
-    /// Phase B0.51C — stable-identity names keyed by (reg, StableHintKey).
+    /// Phase B0.51C - stable-identity names keyed by (reg, StableHintKey).
     /// For hints that represent a stable identity per register (Param, SelfParam,
     /// NumericForVar, GenericForKey, GenericForVal), we cache the synthesized
     /// name here so that ALL reads of the same register at ANY pc produce the
@@ -112,13 +114,13 @@ struct ProtoNaming {
     /// and to `used_names` (which stable hints deliberately bypass so nested
     /// params may shadow outer params). `compose(f, g)` capturing `arg1`/`arg2`
     /// and then naming its own `Param(0)` `arg1` produced
-    /// `function(arg1) return arg1(arg2(arg1)) end` — the parameter ate the
+    /// `function(arg1) return arg1(arg2(arg1)) end` - the parameter ate the
     /// captured `f`.
     reserved: std::collections::HashSet<String>,
     /// `(register, pc)` pairs covered by `pin_reg_name`, i.e. registers that
     /// `premateralize_loop_carried` turned into a real local for the span of a
-    /// loop. `assigned` cannot answer this — ordinary `reg_name` memoization
-    /// writes there too — and the lifter needs to distinguish "this register is
+    /// loop. `assigned` cannot answer this - ordinary `reg_name` memoization
+    /// writes there too - and the lifter needs to distinguish "this register is
     /// a loop-carried binding whose writes must be emitted" from "this register
     /// happens to have a name".
     pinned: std::collections::HashSet<(u8, usize)>,
@@ -136,7 +138,7 @@ struct ProtoNaming {
     global_reads: std::collections::HashSet<String>,
 }
 
-/// Phase B0.51C — compact key encoding a stable-identity hint.  Used by
+/// Phase B0.51C - compact key encoding a stable-identity hint.  Used by
 /// `ProtoNaming.stable_names` to memoize the synthesized name for a
 /// (register, stable-hint-identity) pair.  See the doc comment on
 /// `stable_names` for the motivating bug.
@@ -149,7 +151,7 @@ enum StableHintKey {
     GenericForVal,
 }
 
-/// Phase B0.51C — map a `RegisterHint` to a `StableHintKey` when the hint has
+/// Phase B0.51C - map a `RegisterHint` to a `StableHintKey` when the hint has
 /// per-register-stable identity semantics.  Returns `None` for hints whose
 /// value may be reassigned across different PCs for the same register
 /// (Named / CallResult / Import / Closure / Table), so those continue to go
@@ -221,7 +223,7 @@ impl ProtoNaming {
         }
     }
 
-    /// Phase B0.51C — generate a stable-identity name within this proto that
+    /// Phase B0.51C - generate a stable-identity name within this proto that
     /// DOES NOT consult the globally-shared `used_names` set.  Used only for
     /// hints whose identity is stable per-register (`Param`, `SelfParam`,
     /// `NumericForVar`, `GenericForKey`, `GenericForVal`).  Param / loop-var
@@ -281,8 +283,8 @@ pub struct DecompileContext<'a> {
     /// Upvalue slots whose CAPTURE source register genuinely held a
     /// stdlib/Roblox global (`game` / `workspace` / `script`, or any other
     /// `is_stdlib_shadow_name` global such as `pcall`/`error`/`task`) at
-    /// capture time. Naming such an upvalue after the global is EXACT — the
-    /// captured value IS that global — so `upval_name` lets it through the
+    /// capture time. Naming such an upvalue after the global is EXACT - the
+    /// captured value IS that global - so `upval_name` lets it through the
     /// `is_stdlib_shadow_name` guard that otherwise (correctly) rejects a
     /// MISINFERRED global name. Keyed by child proto index -> set of upvalue
     /// slot indices.
@@ -322,8 +324,8 @@ pub struct DecompileContext<'a> {
     /// one result (`local x = (f())` in source terms).
     ///
     /// `Expr::Call` carries no result arity, so inlining such a temp into a
-    /// tail-expanding slot — the last argument of a call, the last return
-    /// value, the last array field of a table — would silently re-expand the
+    /// tail-expanding slot - the last argument of a call, the last return
+    /// value, the last array field of a table - would silently re-expand the
     /// call to all its results. Keeping the temp visible preserves the
     /// truncation without needing a parenthesis node in the AST.
     pub arity_pinned_temps: std::collections::HashSet<String>,
@@ -333,7 +335,7 @@ pub struct DecompileContext<'a> {
     /// shrinks with every nested if-body, so "left this range" and "left this
     /// loop" became the same test and any forward jump that merely skipped to
     /// the loop's own condition block was emitted as `break`. A `continue` in
-    /// `repeat ... until c` targets the until-test — still inside the loop —
+    /// `repeat ... until c` targets the until-test - still inside the loop -
     /// so a target below this bound is an intra-iteration jump, not an exit.
     pub current_loop_end: Option<usize>,
     /// `(start, end)` pc ranges of the basic blocks of the innermost enclosing
@@ -493,7 +495,7 @@ impl<'a> DecompileContext<'a> {
     /// refused: a temporary sharing the register still gets a name, it just
     /// takes the `2` suffix instead of handing one to the function.
     ///
-    /// This deliberately does NOT filter hints — a closure's own declaration is
+    /// This deliberately does NOT filter hints - a closure's own declaration is
     /// frequently named at a pc EARLIER than its NEWCLOSURE (hoisting), so it
     /// is indistinguishable at hint level from a temporary borrowing the name.
     pub fn preallocate_closure_names(&mut self, sites: &[(u8, usize, String)]) {
@@ -551,7 +553,7 @@ impl<'a> DecompileContext<'a> {
     /// across iterations that is fatal, not cosmetic: the lifter sees the two
     /// names disagree, classifies the body's write as a semantic Shadow, and
     /// emits `local import2 = import * j` inside the loop instead of
-    /// `import = import * j` — so the accumulator is re-declared every
+    /// `import = import * j` - so the accumulator is re-declared every
     /// iteration and never accumulates.
     ///
     /// Pinning is only used for registers that have just been force-
@@ -598,7 +600,7 @@ impl<'a> DecompileContext<'a> {
     /// Was `reg` pinned at `pc` by `premateralize_loop_carried`?
     ///
     /// True only for registers that pass materialized into a real local for the
-    /// span of a loop — the loop-carried accumulators and flags whose in-body
+    /// span of a loop - the loop-carried accumulators and flags whose in-body
     /// writes must be EMITTED rather than folded into the register file.
     pub fn is_pinned_reg(&self, reg: u8, pc: usize) -> bool {
         self.current_proto_index
@@ -676,7 +678,7 @@ impl<'a> DecompileContext<'a> {
                         if is_valid_luau_identifier(name) {
                             return name.clone();
                         }
-                        // Invalid identifier — fall through to synthesis
+                        // Invalid identifier - fall through to synthesis
                     }
                 }
             }
@@ -713,14 +715,14 @@ impl<'a> DecompileContext<'a> {
         // Hints are recorded with the PC at which they were observed. For a
         // read at `pc`, a hint is "in scope" when its own PC <= pc. Param /
         // SelfParam hints (recorded at pc=0) are always in scope. If no hints
-        // are in scope yet (read before any recorded write — rare but can
+        // are in scope yet (read before any recorded write - rare but can
         // happen for uninitialized regs), we fall back to all hints.
         //
         // Priority (highest first within the scoped set):
-        //   1. Named — explicit suggestion (GetService, require, global name,
+        //   1. Named - explicit suggestion (GetService, require, global name,
         //      field name, upvalue name, …)
         //   2. The MOST RECENT non-parameter hint by PC
-        //   3. Parameter/SelfParam — stable, set at proto entry
+        //   3. Parameter/SelfParam - stable, set at proto entry
         let hint: Option<RegisterHint> = self
             .proto_naming
             .get(&pi)
@@ -752,7 +754,7 @@ impl<'a> DecompileContext<'a> {
         }
 
         // For stable-identity hints we must also bypass the globally-shared
-        // `used_names` set on the FIRST synthesis — see `unique_stable_name`
+        // `used_names` set on the FIRST synthesis - see `unique_stable_name`
         // for the rationale.  A nested proto whose Param(0) coincides with
         // an outer proto's Param(0) is supposed to render as `arg1` in BOTH
         // scopes (Luau `local` shadowing); using the global set would force
@@ -799,7 +801,7 @@ impl<'a> DecompileContext<'a> {
                 // Phase B0.106: guard against Luau reserved words used as
                 // variable names.  A Named hint carrying a reserved keyword
                 // (e.g. "function", "end", "if", "type", "continue") would
-                // render `local function = ...` — a parse error.  Check
+                // render `local function = ...` - a parse error.  Check
                 // is_valid_luau_identifier first (catches all reserved words),
                 // then is_stdlib_shadow_name (catches globals like "game",
                 // "workspace", "pcall" that aren't keywords but shouldn't
@@ -831,7 +833,7 @@ impl<'a> DecompileContext<'a> {
                         }
                     }
                 }
-                // Explicit name — use directly, still scoped for uniqueness.
+                // Explicit name - use directly, still scoped for uniqueness.
                 let minted = self.gen_scoped_name(name);
                 return minted;
             }
@@ -895,7 +897,7 @@ impl<'a> DecompileContext<'a> {
             .unwrap_or_default()
     }
 
-    /// Phase B0.51C — record a stable-identity name so subsequent reads of the
+    /// Phase B0.51C - record a stable-identity name so subsequent reads of the
     /// SAME register with the SAME stable-hint kind return the SAME name.
     fn remember_stable_name(&mut self, pi: usize, reg: u8, key: StableHintKey, name: &str) {
         if let Some(naming) = self.proto_naming.get_mut(&pi).map(std::sync::Arc::make_mut) {
@@ -983,7 +985,7 @@ impl<'a> DecompileContext<'a> {
             "Random.new" => Some("random"),
             // Font
             "Font.new" | "Font.fromName" | "Font.fromEnum" | "Font.fromId" => Some("font"),
-            // math stdlib — result type is baked into the method name
+            // math stdlib - result type is baked into the method name
             "math.floor" => Some("floor"),
             "math.ceil" => Some("ceil"),
             "math.abs" => Some("abs"),
@@ -1082,7 +1084,7 @@ impl<'a> DecompileContext<'a> {
             // Constructors
             n if n == "new" => "instance",
             n if n == "Create" || n == "create" => "obj",
-            // Math/string — bare last-segment (from NAMECALL-style `x:find(...)`)
+            // Math/string - bare last-segment (from NAMECALL-style `x:find(...)`)
             n if n == "format" || n == "Format" => "formatted",
             n if n == "find" || n == "Find" => "found",
             n if n == "match" || n == "Match" => "matched",
@@ -1115,7 +1117,7 @@ impl<'a> DecompileContext<'a> {
             n if n == "remove" => "value",
             n if n == "concat" => "joined",
             n if n == "sort" => "sorted",
-            // Common method idioms — geometry/physics
+            // Common method idioms - geometry/physics
             n if n == "GetPivot" || n == "GetBoundingBox" => "cf",
             n if n == "GetPosition" || n == "Position" => "pos",
             n if n == "GetSize" || n == "Size" => "size",
@@ -1220,15 +1222,15 @@ impl<'a> DecompileContext<'a> {
                 // Phase B0.106: same guard for inferred names.
                 // Exception: a CAPTURE whose source register genuinely held a
                 // stdlib/Roblox global (game/workspace/script, or any other
-                // name `is_stdlib_shadow_name` lists — pcall, error, warn,
-                // task, coroutine, ...) is EXACT — the upvalue's value IS that
-                // global — so it may keep the global name even though
+                // name `is_stdlib_shadow_name` lists - pcall, error, warn,
+                // task, coroutine, ...) is EXACT - the upvalue's value IS that
+                // global - so it may keep the global name even though
                 // `is_stdlib_shadow_name` rejects it by default. The trusted
                 // set is populated ONLY from a real remapped CAPTURE (type
                 // VAL/REF, never the structural fallback) whose register held
                 // that exact global expression at capture time (`n == &name`
                 // in opcode_handlers.rs), never from a usage-based guess, so
-                // membership here cannot resurrect a misinference — it can
+                // membership here cannot resurrect a misinference - it can
                 // only let a name through that a live register snapshot
                 // already proved correct. Originally scoped to the three
                 // Roblox instance globals only; widened to any stdlib name
@@ -1268,13 +1270,13 @@ impl<'a> DecompileContext<'a> {
 /// Hints are tagged with the PC at which they were observed. For a read at
 /// `pc`, we prefer hints whose PC <= pc (i.e., writes that actually precede
 /// the read). Within that in-scope set, priorities are:
-///   1. most-recent Named (explicit name — GetService, require, global name,
+///   1. most-recent Named (explicit name - GetService, require, global name,
 ///      upvalue name, field name)
 ///   2. most-recent non-Param hint
 ///   3. first Param/SelfParam hint
 ///
 /// When no hint is in scope (e.g., read before any recorded write), fall back
-/// to the full hint set using the same priorities — EXCEPT `Named`, see the
+/// to the full hint set using the same priorities - EXCEPT `Named`, see the
 /// comment on the fallback itself.
 fn select_hint(hints: &[(usize, RegisterHint)], pc: usize) -> Option<RegisterHint> {
     fn pick(hs: impl Iterator<Item = (usize, RegisterHint)> + Clone) -> Option<RegisterHint> {
@@ -1370,7 +1372,7 @@ fn select_hint(hints: &[(usize, RegisterHint)], pc: usize) -> Option<RegisterHin
     // Note this path also names a closure's OWN declaration when the lifter
     // asks at a pc earlier than the NEWCLOSURE (hoisting). Filtering hints here
     // therefore cannot separate "a temporary borrowing a function's name" from
-    // "the function itself" — both arrive identically. Attempting it stripped
+    // "the function itself" - both arrive identically. Attempting it stripped
     // 11 of 13 function names from `Collectors_LocalCollect`. The collision is
     // resolved by allocation ORDER instead; see `preallocate_closure_names`.
     pick(hints.iter().cloned())
@@ -1383,13 +1385,13 @@ fn select_hint(hints: &[(usize, RegisterHint)], pc: usize) -> Option<RegisterHin
 ///
 /// Returns true when:
 ///   * the `last` segment is a generic constructor-style name (`new`, `Create`,
-///     `fromRGB`, `fromAxisAngle`, …) — the parent (e.g., `Vector3`) is what
+///     `fromRGB`, `fromAxisAngle`, …) - the parent (e.g., `Vector3`) is what
 ///     tells us the result type
 ///   * the `parent` is a well-known Luau/Roblox module whose members produce
 ///     well-known result kinds (`math.floor` → "floor", `string.format` →
 ///     "formatted", `table.concat` → "joined", …)
 fn is_parent_worth_keeping(parent: &str, last: &str) -> bool {
-    // Generic constructor-ish names — parent is the meaningful type tag.
+    // Generic constructor-ish names - parent is the meaningful type tag.
     let generic_last = matches!(
         last,
         "new"
@@ -1579,7 +1581,7 @@ pub fn is_valid_luau_identifier(s: &str) -> bool {
 /// Like [`is_valid_luau_identifier`], but for GETIMPORT path segments.
 ///
 /// `type`, `export` and `continue` are CONTEXTUAL keywords in Luau, not
-/// reserved words, so they are legal global/field names — and `type` is a
+/// reserved words, so they are legal global/field names - and `type` is a
 /// stdlib global. Rejecting them here made `GETIMPORT type` fall through to
 /// the constant path and emit the string literal `("type")`, which is not
 /// callable. The stricter predicate above is kept for local-name hygiene.
@@ -1625,12 +1627,12 @@ pub fn is_import_path_identifier(s: &str) -> bool {
 /// which it was observed so that `synthesize_name` can pick the most recent
 /// hint <= the current read PC.
 ///
-/// `upval_names` — optional per-upvalue names (e.g., from parent CAPTURE
+/// `upval_names` - optional per-upvalue names (e.g., from parent CAPTURE
 /// inference or SETUPVAL analysis). When provided, GETUPVAL writes hint the
 /// target register with `Named(upval_name)` so that code using the upvalue
 /// through a register gets a readable name instead of `v{reg}`.
 ///
-/// `chunk_protos` — optional slice of all protos in the chunk. When provided,
+/// `chunk_protos` - optional slice of all protos in the chunk. When provided,
 /// NEWCLOSURE/DUPCLOSURE can resolve the child proto's `debug_name` and install
 /// a `Named(debug_name)` hint so user-defined functions render with their real
 /// names instead of `fn`, `fn2`, etc.
@@ -1641,7 +1643,7 @@ pub fn is_import_path_identifier(s: &str) -> bool {
 /// below, and `closure_debug_names`, which collects the same names so
 /// `select_hint` can tell a function's real name apart from an ordinary alias.
 /// Were these to drift, `select_hint` would protect a name no closure claims
-/// (or fail to protect one that is claimed) — a silent, hard-to-see defect.
+/// (or fail to protect one that is claimed) - a silent, hard-to-see defect.
 ///
 /// Resolution mirrors the lifter: for NEWCLOSURE, D indexes
 /// `proto.child_protos` → chunk-global proto index (with the Roblox fallback of
@@ -1883,7 +1885,7 @@ pub fn analyze_register_usage(
             LuauOpcode::GetGlobal => {
                 // GETGLOBAL A _ [AUX]: AUX is an index into proto.constants
                 // where the constant is the global's name string. The A
-                // register receives the global's value — use the name as a
+                // register receives the global's value - use the name as a
                 // hint so `local UserSettings = UserSettings` renders nicely.
                 if let Some(ax) = aux {
                     if let Some(name) = get_aux_string(proto, strings, ax) {
@@ -1899,7 +1901,7 @@ pub fn analyze_register_usage(
             LuauOpcode::GetUpval => {
                 // GETUPVAL A B: loads upvalue B into R(A). If the caller
                 // provided upvalue names (from CAPTURE inference or SETUPVAL
-                // tracing), use that name as the hint — otherwise the register
+                // tracing), use that name as the hint - otherwise the register
                 // falls back to the generic v{reg} name.
                 if let Some(names) = upval_names {
                     if let Some(uv_name) = names.get(b as usize) {
@@ -1988,7 +1990,7 @@ pub fn analyze_register_usage(
                 // The function expression in register A can hint the result name
                 // This is secondary to NameCall (which already set a hint on A)
                 if c >= 2 {
-                    // Special case: `require(Path.To.Module)` — name result "Module"
+                    // Special case: `require(Path.To.Module)` - name result "Module"
                     // (last path segment). The function register A holds require (Import),
                     // the arg at A+1 holds the module path (another Import).
                     let fn_hints = hints.get(&a);
@@ -2005,8 +2007,8 @@ pub fn analyze_register_usage(
                     if is_require && b == 2 {
                         // Single-arg require: find the "last component" of the arg path.
                         // The arg register A+1 may be built via:
-                        //   1. GETIMPORT — path stored in Import hint
-                        //   2. GETTABLEKS chain — walk backward collecting the last key
+                        //   1. GETIMPORT - path stored in Import hint
+                        //   2. GETTABLEKS chain - walk backward collecting the last key
                         let arg_reg = a.saturating_add(1);
                         let mut name_from_arg: Option<String> = None;
                         // Try hints first (GETIMPORT case)
@@ -2080,7 +2082,7 @@ pub fn analyze_register_usage(
                                 .push((pc, RegisterHint::Named(name)));
                         }
                     }
-                    // Phase B0.101: Instance.new("ClassName") — name result
+                    // Phase B0.101: Instance.new("ClassName") - name result
                     // from the class string argument, same as NAMECALL's
                     // literal-naming methods. Pattern: GETIMPORT Instance.new
                     // → LOADK "Part" → CALL. Single-arg call (B==2).
@@ -2111,7 +2113,7 @@ pub fn analyze_register_usage(
                     }
                     // Has at least one captured result, stored back into A.
                     // If NameCall or the require special case already contributed a
-                    // Named/CallResult hint for A at ANY prior PC, leave it alone —
+                    // Named/CallResult hint for A at ANY prior PC, leave it alone -
                     // NAMECALL sets its hint at pc-N, so a strict `hpc == pc` check
                     // misses it.
                     // Phase B0.82: multi-return CALL result hints.
@@ -2171,10 +2173,10 @@ pub fn analyze_register_usage(
                         // short-circuit above.)
                         // Extract a candidate CallResult name from the callee
                         // register's pre-CALL Import hint. Returns:
-                        //   Some(Ok(name))  — safe to use as CallResult
-                        //   Some(Err(()))   — saw an Import but it was stdlib-
+                        //   Some(Ok(name))  - safe to use as CallResult
+                        //   Some(Err(()))   - saw an Import but it was stdlib-
                         //                     shadowed (prefer "result")
-                        //   None            — no Import hint at all (use "call")
+                        //   None            - no Import hint at all (use "call")
                         // Phase B0.43C: enrich CallResult with parent segment
                         // when the last segment is a generic constructor-style
                         // method (`new`, `fromRGB`, etc.) OR when the parent is
@@ -2255,10 +2257,10 @@ pub fn analyze_register_usage(
             }
             // Phase B0.43C: propagate LHS name across arithmetic ops (and K-
             // variants). Most arithmetic in hand-written Luau is of the form
-            // `count = count + 1` — the destination register IS the same
+            // `count = count + 1` - the destination register IS the same
             // conceptual variable. We only propagate when the LHS already has
             // a *meaningful* (non-generic) Named or Import last-segment hint.
-            // Phase B0.93: extended to Mod/Pow/ModK/PowK — in Roblox code,
+            // Phase B0.93: extended to Mod/Pow/ModK/PowK - in Roblox code,
             // `offset = offset % total` and `val = val ^ exp` are common
             // wrapping/cycling/exponentiation patterns where the result
             // retains the LHS identity.
@@ -2319,7 +2321,7 @@ pub fn analyze_register_usage(
                 }
             }
             // Phase B0.93: propagate LHS name across CONCAT.
-            // Pattern: `str = str .. suffix` — the result is the same
+            // Pattern: `str = str .. suffix` - the result is the same
             // conceptual string variable. B = first register in the
             // concatenation range.
             LuauOpcode::Concat => {
@@ -2348,7 +2350,7 @@ pub fn analyze_register_usage(
             }
             // Phase B0.96: Roblox repurposed many standard opcodes as
             // passthrough (type-annotation propagation). In the lifter these
-            // are `regs[a] = regs[b]` — semantically identical to MOVE.
+            // are `regs[a] = regs[b]` - semantically identical to MOVE.
             // Propagate Named/Import hints from the source register so the
             // destination doesn't fall back to the generic `v{reg}` name.
             // Covered: Not, Minus, Length, BNot (standard unary ops),
@@ -2377,7 +2379,7 @@ pub fn analyze_register_usage(
                     hints.entry(a).or_default().push((pc, hint));
                 }
             }
-            // Phase B0.100: And/Or/AndK/OrK — result goes to A, propagate
+            // Phase B0.100: And/Or/AndK/OrK - result goes to A, propagate
             // from B (first operand).  Common pattern: `x = x or default`
             // should keep the name of x rather than falling back to v{N}.
             LuauOpcode::And | LuauOpcode::Or | LuauOpcode::AndK | LuauOpcode::OrK => {
@@ -2439,7 +2441,7 @@ pub fn analyze_register_usage(
             pc += if op.has_aux() { 2 } else { 1 };
         }
         if first_param_is_self {
-            // Recorded at PC 0 — self-param is in scope for the entire proto.
+            // Recorded at PC 0 - self-param is in scope for the entire proto.
             hints.insert(0, vec![(0, RegisterHint::SelfParam)]);
         }
     }
@@ -2491,7 +2493,7 @@ fn find_loadk_string_for_reg(
                     | LuauOpcode::LoadNil
             )
         {
-            // Tolerate these — they're common arg-setup ops
+            // Tolerate these - they're common arg-setup ops
         }
         steps += 1;
     }
@@ -2529,7 +2531,7 @@ fn find_loadk_string_for_reg(
 ///     letter loop / key names like `i`/`k`/`v`, no `v\d+` register fallback).
 ///   * For `Import`, use the last path segment under the same filtering.
 ///
-/// Returns `None` when no meaningful name is found — the destination will fall
+/// Returns `None` when no meaningful name is found - the destination will fall
 /// back to whatever hint it already had (or the generic `v\d+` path).
 fn lhs_name_for_propagation(
     hints: &std::collections::HashMap<u8, Vec<(usize, RegisterHint)>>,
@@ -2566,7 +2568,7 @@ fn lhs_name_for_propagation(
 ///   * stdlib-shadow names
 ///   * generic register fallbacks (`v\d+`)
 ///   * generic argument names (`arg\d+`)
-///   * single-letter loop iterators (`i`, `j`, `k`, `v`) — these are already
+///   * single-letter loop iterators (`i`, `j`, `k`, `v`) - these are already
 ///     contextual and propagating them buries the signal in noise
 fn is_meaningful_propagation_name(name: &str) -> bool {
     if name.is_empty() {
@@ -2578,11 +2580,11 @@ fn is_meaningful_propagation_name(name: &str) -> bool {
     if is_stdlib_shadow_name(name) {
         return false;
     }
-    // v\d+ — register fallback
+    // v\d+ - register fallback
     if name.starts_with('v') && name.len() >= 2 && name[1..].chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    // arg\d+ — parameter fallback
+    // arg\d+ - parameter fallback
     if name.starts_with("arg") && name.len() >= 4 && name[3..].chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
@@ -2599,7 +2601,7 @@ fn is_meaningful_propagation_name(name: &str) -> bool {
 /// for each instance where the AUX string is a usable identifier, install a
 /// `Named(field_name)` hint for register A at the PC where A was most recently
 /// written. This captures the idiomatic Roblox module pattern
-/// `_M.someFunction = function() end` — the value register gets the function's
+/// `_M.someFunction = function() end` - the value register gets the function's
 /// field name as its local-variable name.
 ///
 /// Ambiguity handling: if the same source (register, prior-write PC) pair is
@@ -2691,7 +2693,7 @@ fn install_settableks_source_hints(
 /// merely READ from A (SET* family, RETURN) are skipped.
 ///
 /// Forward iteration (rather than a naive backward walk) correctly handles
-/// Luau's variable-length AUX words — we always know whether the current word
+/// Luau's variable-length AUX words - we always know whether the current word
 /// is an instruction or an AUX.
 fn find_most_recent_write_pc(code: &[u32], anchor_pc: usize, target_reg: u8) -> Option<usize> {
     let mut last_hit: Option<usize> = None;
@@ -2714,7 +2716,7 @@ fn find_most_recent_write_pc(code: &[u32], anchor_pc: usize, target_reg: u8) -> 
 /// prior-write for the purpose of naming hints.
 fn opcode_writes_a(op: LuauOpcode) -> bool {
     match op {
-        // SET family — A is a SOURCE (value being written elsewhere).
+        // SET family - A is a SOURCE (value being written elsewhere).
         LuauOpcode::SetGlobal
         | LuauOpcode::SetUpval
         | LuauOpcode::SetTable
@@ -2741,8 +2743,8 @@ fn opcode_writes_a(op: LuauOpcode) -> bool {
         | LuauOpcode::JumpXEqKS
         | LuauOpcode::Break
         | LuauOpcode::Nop => false,
-        // Everything else — LOAD*, MOVE, arithmetic, GETs, NEWs, CALLs, etc.
-        // — writes to A.
+        // Everything else - LOAD*, MOVE, arithmetic, GETs, NEWs, CALLs, etc.
+        // - writes to A.
         _ => true,
     }
 }
@@ -2781,6 +2783,15 @@ pub fn decompile_proto(
     proto_index: usize,
     depth: usize,
 ) -> String {
+    // Amortized work-budget tick. When the budget or the cancel flag
+    // trips, this proto degrades to the Tier-3 sanitized stub instead of
+    // lifting: one hostile proto then never kills its clean siblings.
+    if let Err(e) = limits::budget_tick() {
+        let mut stub = limits::tier3_stub(proto.debug_name.as_deref(), &proto.code, 256);
+        stub.push_str(&format!("-- [TIER-3] {e}\n"));
+        crate::toggles::note_degraded();
+        return stub;
+    }
     p10t("before_lift");
     let mut stmts = lifter::lift_proto(ctx, proto, proto_index);
     if let Ok(want) = std::env::var("LUAU_RAWSTMT") {
@@ -2805,7 +2816,7 @@ pub fn decompile_proto(
     // A closure that captures a parent local kept the *use* but lost the
     // *declaration*, so the output assigned to a global instead of the
     // intended local. It still parsed, which is why marker-counting scored
-    // those files clean — measured at 556 of 1,273 corpus files and 2,118
+    // those files clean - measured at 556 of 1,273 corpus files and 2,118
     // occurrences, 98.8% of every provably-wrong defect found.
     //
     // Only at depth 0. These are module-level locals in the original source,
@@ -2862,6 +2873,10 @@ pub fn decompile_proto(
     p10t("names");
     lifter::name_generic_locals(&mut stmts);
     p10t("name_generic");
+    // Opt-in output toggles; a no-op unless a flag is on.
+    if depth == 0 {
+        crate::toggles::apply(&mut stmts, ctx.chunk);
+    }
     let mut output = String::new();
     emit::emit_block(&mut output, &stmts, depth);
     p10t("emit");
@@ -2869,7 +2884,7 @@ pub fn decompile_proto(
 }
 
 /// Convert a constant to an AST expression.
-/// `proto_constants` is needed for Import ID resolution — Import IDs are
+/// `proto_constants` is needed for Import ID resolution - Import IDs are
 /// 0-based indices into the proto's constant table (proto.constants), where
 /// the constants at those indices should be Strings.
 pub fn constant_to_expr(k: &Constant, strings: &[String], proto_constants: &[Constant]) -> Expr {
@@ -2929,7 +2944,7 @@ pub fn constant_to_expr(k: &Constant, strings: &[String], proto_constants: &[Con
             //
             // For LBC_CONSTANT_TABLE_WITH_CONSTANTS (bytecode v7+), the template
             // also stores a *value* constant index per entry. When present, use
-            // it — the compiler already baked the field value into the template
+            // it - the compiler already baked the field value into the template
             // and no runtime SETTABLEKS will follow. Otherwise the field stays
             // Nil and will be overwritten by a later SETTABLEKS instruction.
             let mut fields = Vec::new();
@@ -2961,7 +2976,7 @@ pub fn constant_to_expr(k: &Constant, strings: &[String], proto_constants: &[Con
 
 #[cfg(test)]
 mod hint_path_tests {
-    //! Phase B0.39B regression tests — lock in the B0.37 / B0.38 hint-installer
+    //! Phase B0.39B regression tests - lock in the B0.37 / B0.38 hint-installer
     //! paths in `analyze_register_usage` plus the `is_stdlib_shadow_name` /
     //! `is_valid_luau_identifier` classifiers.
     //!
@@ -2992,7 +3007,7 @@ mod hint_path_tests {
     const OP_RETURN: u8 = 22;
     const OP_NEWCLOSURE: u8 = 19;
     const OP_DUPCLOSURE: u8 = 82;
-    // Phase B0.43C — arithmetic opcodes for binary-op LHS propagation tests.
+    // Phase B0.43C - arithmetic opcodes for binary-op LHS propagation tests.
     const OP_ADD: u8 = 33;
     const OP_SUB: u8 = 34;
     const OP_MUL: u8 = 35;
@@ -3049,7 +3064,7 @@ mod hint_path_tests {
 
     #[test]
     fn stdlib_shadow_flags_common_globals() {
-        // Subset of the blacklist — if any of these regress to `false`, the
+        // Subset of the blacklist - if any of these regress to `false`, the
         // B0.38 stdlib-shadow gate will leak `local pcall = pcall(...)` etc.
         assert!(is_stdlib_shadow_name("pcall"));
         assert!(is_stdlib_shadow_name("xpcall"));
@@ -3177,7 +3192,7 @@ mod hint_path_tests {
     #[test]
     fn b37_getglobal_ignores_non_identifier_aux() {
         // An AUX that resolves to a non-identifier (e.g., a string with a space)
-        // must NOT produce a Named hint — that would emit invalid Luau.
+        // must NOT produce a Named hint - that would emit invalid Luau.
         let code = vec![
             insn_abc(OP_GETGLOBAL, 0, 0, 0),
             0u32,
@@ -3366,7 +3381,7 @@ mod hint_path_tests {
     //
     // When the parent proto emits NEWCLOSURE/DUPCLOSURE for a child proto
     // that carries a `debug_name`, the destination register should receive
-    // a `Named(debug_name)` hint instead of the generic `Closure` sentinel —
+    // a `Named(debug_name)` hint instead of the generic `Closure` sentinel -
     // unless the name is empty, a stdlib shadow, or not a valid identifier.
 
     /// Build a parent+child chunk-proto slice for NEWCLOSURE D=0 tests.
@@ -3445,7 +3460,7 @@ mod hint_path_tests {
             let (parent, protos) = make_closure_pair(unusable);
             assert!(
                 closure_debug_names(&parent, &protos).is_empty(),
-                "must not claim a name for debug_name {:?} — empty, a keyword, \
+                "must not claim a name for debug_name {:?} - empty, a keyword, \
                  and a stdlib shadow are all unusable as identifiers",
                 unusable
             );
@@ -3483,7 +3498,7 @@ mod hint_path_tests {
 
     #[test]
     fn w1c_newclosure_stdlib_shadow_name_is_rejected() {
-        // A child proto named "pcall" would shadow the stdlib function — the
+        // A child proto named "pcall" would shadow the stdlib function - the
         // B0.38 blacklist already forbids this shape elsewhere, and we must
         // honor it here too.
         let (parent, protos) = make_closure_pair(Some("pcall"));
@@ -3502,7 +3517,7 @@ mod hint_path_tests {
 
     #[test]
     fn w1c_newclosure_invalid_identifier_debug_name_is_rejected() {
-        // "1foo" starts with a digit — emitting `local 1foo = function()` is
+        // "1foo" starts with a digit - emitting `local 1foo = function()` is
         // invalid Luau, so is_valid_luau_identifier must block this path.
         let (parent, protos) = make_closure_pair(Some("1foo"));
         let hints = analyze_register_usage(&parent, &[], None, Some(&protos));
@@ -3520,7 +3535,7 @@ mod hint_path_tests {
 
     #[test]
     fn w1c_newclosure_reserved_keyword_debug_name_is_rejected() {
-        // A child proto literally named "if" would emit invalid Luau — the
+        // A child proto literally named "if" would emit invalid Luau - the
         // reserved-keyword branch of is_valid_luau_identifier must block it.
         let (parent, protos) = make_closure_pair(Some("if"));
         let hints = analyze_register_usage(&parent, &[], None, Some(&protos));
@@ -3536,7 +3551,7 @@ mod hint_path_tests {
     #[test]
     fn w1c_newclosure_without_chunk_protos_falls_back_to_closure() {
         // When chunk_protos is None (legacy callers / unit fixtures), the
-        // Named path is unreachable — behavior must exactly match the pre-
+        // Named path is unreachable - behavior must exactly match the pre-
         // Wave-1C `Closure`-only hint so B0.37/B0.38 tests still pass.
         let (parent, _protos) = make_closure_pair(Some("doSomething"));
         let hints = analyze_register_usage(&parent, &[], None, None);
@@ -3992,7 +4007,7 @@ mod hint_path_tests {
             Some("pcall".to_string()),
             "fixture precondition: R0 must carry Named(pcall)"
         );
-        // The real assertion: R1 must NOT have a Named hint at all — the
+        // The real assertion: R1 must NOT have a Named hint at all - the
         // propagation filter rejects stdlib shadows.
         let r1_any_named = hints.get(&1).map_or(false, |hs| {
             hs.iter().any(|(_, h)| matches!(h, RegisterHint::Named(_)))
@@ -4035,7 +4050,7 @@ mod hint_path_tests {
 
     #[test]
     fn b43c_single_letter_loop_var_is_not_propagated() {
-        // A one-character name (e.g., loop counter `i`) must NOT propagate —
+        // A one-character name (e.g., loop counter `i`) must NOT propagate -
         // propagating `i` buries the signal by making every arithmetic
         // destination named `i2`, `i3`, etc.
         //
@@ -4068,7 +4083,7 @@ mod hint_path_tests {
         });
         assert!(
             !r1_any_named,
-            "single-letter LHS must not propagate — too noisy to be useful"
+            "single-letter LHS must not propagate - too noisy to be useful"
         );
     }
 
@@ -4153,7 +4168,7 @@ mod hint_path_tests {
                 _ => None,
             })
             .collect();
-        // The FIRST field wins — beta must be rejected.
+        // The FIRST field wins - beta must be rejected.
         assert!(
             named_installs.iter().any(|n| n == "alpha"),
             "first SETTABLEKS should install Named(alpha); got {:?}",
@@ -4168,7 +4183,7 @@ mod hint_path_tests {
 
     #[test]
     fn b45b_settableks_stdlib_shadow_field_is_rejected() {
-        // Field name "pcall" would create `local pcall = ...` — must be
+        // Field name "pcall" would create `local pcall = ...` - must be
         // blocked by the B0.38 stdlib-shadow guard.
         let code = vec![
             insn_ad(OP_NEWCLOSURE, 0, 0),
@@ -4195,7 +4210,7 @@ mod hint_path_tests {
     #[test]
     fn b45b_settableks_invalid_identifier_field_is_rejected() {
         // A field with a space (or leading digit) is a perfectly legal Luau
-        // table key, but an invalid identifier — it cannot be used as a
+        // table key, but an invalid identifier - it cannot be used as a
         // local name.
         let code = vec![
             insn_ad(OP_NEWCLOSURE, 0, 0),
@@ -4219,7 +4234,7 @@ mod hint_path_tests {
 
     #[test]
     fn b45b_settableks_self_assign_is_skipped() {
-        // SETTABLEKS with A == B (e.g., `obj.X = obj`) is confusing — we do
+        // SETTABLEKS with A == B (e.g., `obj.X = obj`) is confusing - we do
         // not want to rename the object after one of its own fields.
         let code = vec![
             insn_abc(OP_NEWTABLE, 0, 0, 0),
@@ -4307,8 +4322,8 @@ mod hint_path_tests {
 
     #[test]
     fn b45b_overwrite_between_write_and_settableks_uses_latest_write() {
-        // R0 = NEWCLOSURE (closure A) — PC 0
-        // R0 = NEWCLOSURE (closure B) — PC 1  (overwrites R0)
+        // R0 = NEWCLOSURE (closure A) - PC 0
+        // R0 = NEWCLOSURE (closure B) - PC 1  (overwrites R0)
         // SETTABLEKS R0, R1, AUX=K0 ("fn")
         // The install must target PC 1 (the most recent write to R0), NOT
         // PC 0. Otherwise closure A gets named "fn" even though it's been
@@ -4448,7 +4463,7 @@ mod hint_path_tests {
     }
 }
 
-/// Phase B0.106 — reserved-word variable name guard tests.
+/// Phase B0.106 - reserved-word variable name guard tests.
 ///
 /// Ensures that Luau reserved words (function, end, if, type, etc.) are never
 /// emitted as local variable names, even when Named/Import/CallResult hints
@@ -4462,7 +4477,7 @@ mod b0106_reserved_word_guard_tests {
     use std::collections::HashMap;
 
     /// A proto with no debug info, so `reg_name` falls through to the
-    /// `assigned` cache and synthesis — the paths under test here.
+    /// `assigned` cache and synthesis - the paths under test here.
     fn bare_proto() -> Proto {
         Proto {
             max_stack_size: 2,
@@ -4501,7 +4516,7 @@ mod b0106_reserved_word_guard_tests {
         let chunk = test_chunk();
         // R0 carries Named("map") recorded at the NEWCLOSURE (pc 4). Reads
         // BEFORE that pc still reach it, through the read-before-write
-        // fallback in `select_hint` — exactly how the string constant in
+        // fallback in `select_hint` - exactly how the string constant in
         // RbxCharacterSounds got hold of the name.
         let mut ctx = make_ctx_with_hint(&chunk, 0, 4, RegisterHint::Named("map".to_string()));
         let proto = bare_proto();
@@ -4520,7 +4535,7 @@ mod b0106_reserved_word_guard_tests {
         assert_ne!(
             temporary, "map",
             "a temporary sharing the register must not hold the function's \
-             name — that is the defect this guards"
+             name - that is the defect this guards"
         );
     }
 
@@ -4539,7 +4554,7 @@ mod b0106_reserved_word_guard_tests {
     }
 
     /// Two distinct functions the source genuinely gave one name still get
-    /// distinct identifiers — claiming reorders who wins, it must not merge
+    /// distinct identifiers - claiming reorders who wins, it must not merge
     /// two bindings into one.
     #[test]
     fn two_closures_with_one_name_still_get_distinct_identifiers() {
@@ -4761,11 +4776,11 @@ mod b0106_reserved_word_guard_tests {
     }
 }
 
-/// Phase B0.96 — passthrough hint propagation tests.
+/// Phase B0.96 - passthrough hint propagation tests.
 ///
 /// Roblox repurposed standard Not/Minus/Length/BNot/Shl/Shr as passthroughs
 /// (type-annotation propagation). In the lifter these are `regs[a] = regs[b]`
-/// — semantically identical to MOVE. The hint system should propagate
+/// - semantically identical to MOVE. The hint system should propagate
 /// Named/Import hints from the source register.
 #[cfg(test)]
 mod b096_passthrough_hint_tests {
@@ -4975,7 +4990,7 @@ mod b096_passthrough_hint_tests {
     }
 }
 
-/// Phase B0.51C — stable-identity hint memoization tests.
+/// Phase B0.51C - stable-identity hint memoization tests.
 ///
 /// Regression coverage for the `arg{N1}{N2}` parameter-shadow naming bug in
 /// `ModuleScript.lua`.  The synthesized name for a register with a stable
@@ -5116,7 +5131,7 @@ mod b51c_stable_hint_naming_tests {
     fn b51c_nested_protos_each_keep_their_own_arg1() {
         // Phase B0.51C: the outer proto and the inner proto each have a
         // Param(0) at R0.  Each proto's R0 reads should produce "arg1"
-        // independently — the inner's arg1 must NOT bump to arg12 just
+        // independently - the inner's arg1 must NOT bump to arg12 just
         // because the outer already used arg1 (Luau `local` allows scope
         // shadowing, and param names `arg1`/`arg2`/`self`/`i`/`k`/`v` are
         // the canonical representation regardless of outer scope).
@@ -5131,7 +5146,7 @@ mod b51c_stable_hint_naming_tests {
         assert_eq!(outer_a1, "arg1");
         assert_eq!(outer_a1_again, "arg1");
 
-        // Switch to the nested proto — it gets its OWN naming scope.
+        // Switch to the nested proto - it gets its OWN naming scope.
         install_hints(&mut ctx, 1, &[(0u8, vec![(0, RegisterHint::Param(0))])]);
         let inner_a1 = ctx.reg_name(&inner, 0, 0);
         let inner_a1_again = ctx.reg_name(&inner, 0, 4);
@@ -5222,7 +5237,7 @@ mod b51c_stable_hint_naming_tests {
     #[test]
     fn b51c_numeric_for_var_stable_across_body() {
         // Phase B0.51C: NumericForVar hint (loop variable) must stay `i`
-        // across every body read — a 20-iteration loop should not produce
+        // across every body read - a 20-iteration loop should not produce
         // i/i2/i3/.../i20 at its reads.
         let chunk = empty_chunk();
         let mut ctx = make_ctx(&chunk);
@@ -5236,7 +5251,7 @@ mod b51c_stable_hint_naming_tests {
         for pc in 1..20usize {
             seen.push(ctx.reg_name(&proto, 0, pc));
         }
-        // Every read should be "i" (SelfParam pattern — one stable name).
+        // Every read should be "i" (SelfParam pattern - one stable name).
         for (idx, name) in seen.iter().enumerate() {
             assert_eq!(
                 name,
@@ -5334,7 +5349,7 @@ mod b51c_stable_hint_naming_tests {
     #[test]
     fn b51c_param_and_selfparam_for_different_registers_do_not_collide() {
         // Phase B0.51C: SelfParam at R0 and Param(1) at R1 live in different
-        // keys — both should memoize independently.  The names `self` and
+        // keys - both should memoize independently.  The names `self` and
         // `arg2` should both be stable across pcs.
         let chunk = empty_chunk();
         let mut ctx = make_ctx(&chunk);
@@ -5356,7 +5371,7 @@ mod b51c_stable_hint_naming_tests {
     }
 }
 
-/// Phase B0.68 — CONCAT operand-type guard regression tests.
+/// Phase B0.68 - CONCAT operand-type guard regression tests.
 ///
 /// These lock in the `mk_concat` helper (in `lifter/mod.rs`) that rejects
 /// operand types the Luau `..` operator can't consume at runtime. The
@@ -5367,7 +5382,7 @@ mod b51c_stable_hint_naming_tests {
 /// Names. The guard mirrors B0.58's arithmetic guard on `mk_binop` and
 /// B0.43's string-rejection guard that preceded it.
 ///
-/// When a guard fires, the salvage prefers the valid side — if the right
+/// When a guard fires, the salvage prefers the valid side - if the right
 /// operand is `Bool(false)` but the left is `String("x")`, `mk_concat`
 /// returns `Expr::String("x")` (no BinOp emitted). When both sides are
 /// invalid, we fall through to the left operand; that path is not
@@ -5402,7 +5417,7 @@ mod b068_tests {
     // 3. `Expr::String("x") .. Expr::Name("workspace")` → salvages via
     //    the stdlib-shadow branch. Concatenating with a stdlib global
     //    (`workspace`, `script`, `game`, `Players`, etc.) is always a bug
-    //    from a misidentified opcode — the guard must catch it even
+    //    from a misidentified opcode - the guard must catch it even
     //    though `Name(_)` is generally a valid concat operand.
     #[test]
     fn b068_string_concat_stdlib_shadow_name_salvages() {
@@ -5413,7 +5428,7 @@ mod b068_tests {
         }
     }
 
-    // 4. `Expr::String("x") .. Expr::String("y")` — NEGATIVE CASE.
+    // 4. `Expr::String("x") .. Expr::String("y")` - NEGATIVE CASE.
     //    Both sides are valid concat operands; we must produce a real
     //    BinOp::Concat and NOT collapse. This is the most important
     //    non-regression: the guard must not break legitimate concat.
@@ -5433,7 +5448,7 @@ mod b068_tests {
         }
     }
 
-    // 5. `Expr::Name("msg") .. Expr::Name("user")` — both non-stdlib
+    // 5. `Expr::Name("msg") .. Expr::Name("user")` - both non-stdlib
     //    names are allowed through. Without this negative test the guard
     //    could overreach and kill every `v1 .. v2` in the corpus.
     #[test]
@@ -5452,7 +5467,7 @@ mod b068_tests {
         }
     }
 
-    // 6. `Expr::Number(5.0) .. Expr::String("x")` — number `..` string
+    // 6. `Expr::Number(5.0) .. Expr::String("x")` - number `..` string
     //    is valid Luau (numbers auto-coerce to strings in concat).
     #[test]
     fn b068_number_string_concat_emits_binop() {
@@ -5471,22 +5486,22 @@ mod b068_tests {
     }
 }
 
-/// Phase B0.66 — guard the `Named` hint path against stdlib-shadow names.
+/// Phase B0.66 - guard the `Named` hint path against stdlib-shadow names.
 ///
 /// B0.38 installed a stdlib-shadow blacklist (`is_stdlib_shadow_name`) used
 /// from three places:
-///   * `name_from_call_result` — rejects using stdlib function names as
+///   * `name_from_call_result` - rejects using stdlib function names as
 ///     result var names
-///   * `name_from_import`      — rejects using the last Import segment if
+///   * `name_from_import`      - rejects using the last Import segment if
 ///                               it is a stdlib identifier
-///   * the CALL destination-naming installer in `analyze_register_usage` —
+///   * the CALL destination-naming installer in `analyze_register_usage` -
 ///     rejects stdlib-shadow Import last segments
 ///
 /// Gap: when a callee register carries a `RegisterHint::Named(name)` from
 /// GETTABLEKS / GETGLOBAL / GETUPVAL and that name happens to also be a
 /// stdlib identifier (workspace / game / script / string / math / table /
 /// task / …), the Named value reached `synthesize_name` directly and
-/// propagated into the CALL result naming path — producing output like
+/// propagated into the CALL result naming path - producing output like
 ///   `local workspace = require(v0.Client.Atom)`
 /// which shadows the real `workspace` global for the rest of the scope.
 ///
@@ -5553,7 +5568,7 @@ mod b066_tests {
         // Direct regression on the primary corpus symptom: a register with
         // `Named("workspace")` installed (e.g. via GETGLOBAL "workspace" or
         // a GETTABLEKS chain resolving to a field named "workspace") must
-        // NOT be rendered as `local workspace = ...` — that shadows the
+        // NOT be rendered as `local workspace = ...` - that shadows the
         // real `workspace` global.  The guard should fall back to "value".
         let chunk = empty_chunk();
         let mut ctx = make_ctx(&chunk);
@@ -5580,7 +5595,7 @@ mod b066_tests {
     fn b066_named_user_settings_preserved_negative_case() {
         // Negative case (B0.37 preservation): a Named hint that is NOT a
         // stdlib shadow MUST still render with the given name.  This was the
-        // original B0.37 win — `local UserSettings = UserSettings` is
+        // original B0.37 win - `local UserSettings = UserSettings` is
         // valid and readable.  The B0.66 guard must not regress it.
         let chunk = empty_chunk();
         let mut ctx = make_ctx(&chunk);
@@ -5596,7 +5611,7 @@ mod b066_tests {
         let n = ctx.reg_name(&proto, 0, 3);
         assert_eq!(
             n, "UserSettings",
-            "Named(UserSettings) is not a stdlib shadow — must render as `UserSettings`, got {:?}",
+            "Named(UserSettings) is not a stdlib shadow - must render as `UserSettings`, got {:?}",
             n
         );
     }
@@ -5725,7 +5740,7 @@ mod b066_tests {
 
     #[test]
     fn b066_named_test_utils_preserved_negative_case() {
-        // Another non-shadow name — module identifiers like "TestUtils"
+        // Another non-shadow name - module identifiers like "TestUtils"
         // must still propagate.  Regression lock on the B0.37 win.
         let chunk = empty_chunk();
         let mut ctx = make_ctx(&chunk);
@@ -5738,7 +5753,7 @@ mod b066_tests {
         let n = ctx.reg_name(&proto, 0, 8);
         assert_eq!(
             n, "TestUtils",
-            "Named(TestUtils) is not a stdlib shadow — must render as `TestUtils`, got {:?}",
+            "Named(TestUtils) is not a stdlib shadow - must render as `TestUtils`, got {:?}",
             n
         );
     }
@@ -5757,13 +5772,13 @@ mod b066_tests {
         let n = ctx.reg_name(&proto, 0, 3);
         assert_eq!(
             n, "my_var",
-            "Named(my_var) is not a stdlib shadow — must render as `my_var`, got {:?}",
+            "Named(my_var) is not a stdlib shadow - must render as `my_var`, got {:?}",
             n
         );
     }
 }
 
-/// Phase B0.65 — `store_complex` fresh-hint peek regression tests.
+/// Phase B0.65 - `store_complex` fresh-hint peek regression tests.
 ///
 /// Fixes the "register-reuse naming bug" where GETGLOBAL + GETTABLEKS on the
 /// same register emitted `local script = script.Parent` instead of
@@ -5775,10 +5790,10 @@ mod b066_tests {
 /// name, never consulting the fresh `Named` hint that GETTABLEKS installed
 /// at its own PC.
 ///
-/// Fix: peek at `ctx.reg_name(proto, reg, pc)` — when it yields a different
+/// Fix: peek at `ctx.reg_name(proto, reg, pc)` - when it yields a different
 /// semantic name than the carried one, treat the write as a semantic rebind
 /// (Shadow / FirstDecl via `classify_write`).  When the peek matches the
-/// carried name (the benign `count = count + 1` case — B0.43C propagates
+/// carried name (the benign `count = count + 1` case - B0.43C propagates
 /// Named("count") through arithmetic), reuse as before.
 #[cfg(test)]
 mod b065_tests {
@@ -5833,8 +5848,8 @@ mod b065_tests {
     /// `local Parent = script.Parent`, NOT `local script = script.Parent`.
     ///
     /// Bytecode pattern (matches the corpus smoking gun):
-    ///   GETGLOBAL R0, "script"     — K0 = "script"
-    ///   GETTABLEKS R0, R0, "Parent" — K1 = "Parent"
+    ///   GETGLOBAL R0, "script"     - K0 = "script"
+    ///   GETTABLEKS R0, R0, "Parent" - K1 = "Parent"
     ///   RETURN R0..R0
     ///
     /// Register layout: only R0 is used.  GETGLOBAL seeds R0 with the Name
@@ -5870,7 +5885,7 @@ mod b065_tests {
             source
         );
 
-        // Must NOT re-emit `local script = script.Parent` — that is the
+        // Must NOT re-emit `local script = script.Parent` - that is the
         // corpus-dominant bug this patch fixes.
         assert!(
             !source.contains("local script = script.Parent"),
@@ -5911,7 +5926,7 @@ mod b065_tests {
         let source = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
         // The output should still reference the carried name `count`
-        // SOMEWHERE — we must not rename it to an unrelated identifier.
+        // SOMEWHERE - we must not rename it to an unrelated identifier.
         assert!(
             source.contains("count"),
             "B0.65: benign self-mutation must keep carried name `count`, got:\n{}",
@@ -5919,7 +5934,7 @@ mod b065_tests {
         );
 
         // Must NOT emit an arithmetic-result fallback like `local value =`
-        // or `local result =` — those would indicate the peek misfired when
+        // or `local result =` - those would indicate the peek misfired when
         // it shouldn't have (arithmetic propagator B0.43C keeps Named(count)).
         assert!(
             !source.contains("local value ="),
@@ -5936,8 +5951,8 @@ mod b065_tests {
     /// Multi-level GETTABLEKS chain: the innermost field wins as the final
     /// local's name.  Pattern:
     ///   GETGLOBAL  R0, "game"
-    ///   GETTABLEKS R0, R0, "Players"     — first chain step, rebinds to Players
-    ///   GETTABLEKS R0, R0, "LocalPlayer" — second step, rebinds again
+    ///   GETTABLEKS R0, R0, "Players"     - first chain step, rebinds to Players
+    ///   GETTABLEKS R0, R0, "LocalPlayer" - second step, rebinds again
     ///
     /// Each GETTABLEKS step materializes a local with the freshest field
     /// name.  Before B0.65 both steps would have reused the carried name
@@ -5975,7 +5990,7 @@ mod b065_tests {
             source
         );
 
-        // The returned value must be the `LocalPlayer` local — i.e., the
+        // The returned value must be the `LocalPlayer` local - i.e., the
         // register's final binding, not the intermediate `Players`.
         assert!(
             source.contains("return LocalPlayer"),
@@ -5983,7 +5998,7 @@ mod b065_tests {
             source
         );
 
-        // Must NOT emit `local game = game.X` — that is the corpus-dominant
+        // Must NOT emit `local game = game.X` - that is the corpus-dominant
         // "register reuse" bug (GETGLOBAL carried name reused by GETTABLEKS
         // instead of the fresh field hint).
         assert!(
@@ -5995,13 +6010,13 @@ mod b065_tests {
 }
 #[cfg(test)]
 mod b067_tests {
-    //! Phase B0.67 — `mk_unop` operand-type guard regression tests.
+    //! Phase B0.67 - `mk_unop` operand-type guard regression tests.
     //!
     //! Mirrors the B0.58 `mk_binop` guard pattern: when a MINUS / NOT / LENGTH
     //! / BNOT opcode is misidentified in the shuffle and reads a register
     //! holding an Instance / Name / Field expression, the lifter was wrapping
     //! it as `UnOp::Negate` etc. The corpus output then contained nonsense
-    //! like `ScreenGui.X.Parent = -ReplicatedStorage` — syntactically valid
+    //! like `ScreenGui.X.Parent = -ReplicatedStorage` - syntactically valid
     //! Luau, but a runtime error and a visible garbage marker.
     //!
     //! `mk_unop` now rejects operand types that the op cannot produce and
@@ -6024,7 +6039,7 @@ mod b067_tests {
 
     #[test]
     fn b067_negate_stdlib_shadow_name_is_salvaged() {
-        // `game` is in the stdlib-shadow set — mirrors the real-world bug
+        // `game` is in the stdlib-shadow set - mirrors the real-world bug
         // where `-ReplicatedStorage` leaked into output on misfires.
         assert!(is_stdlib_shadow_name("game"));
         let regs = regs_with(Expr::Name("game".into()));
@@ -6075,7 +6090,7 @@ mod b067_tests {
 
     #[test]
     fn b067_length_on_stdlib_shadow_name_is_salvaged() {
-        // `#game`, `#workspace`, `#script`, etc. are runtime errors — must
+        // `#game`, `#workspace`, `#script`, etc. are runtime errors - must
         // salvage rather than wrap.
         assert!(is_stdlib_shadow_name("game"));
         let regs = regs_with(Expr::Name("game".into()));
@@ -6101,7 +6116,7 @@ mod b067_tests {
 
     #[test]
     fn b067_bnot_on_string_is_salvaged() {
-        // Bitwise `~"hello"` is a runtime error — misidentified BNOT on a
+        // Bitwise `~"hello"` is a runtime error - misidentified BNOT on a
         // string constant is a common corpus misfire.
         let regs = regs_with(Expr::String("hello".into()));
         let out = mk_unop(&regs, 0, UnOp::BNot);
@@ -6121,7 +6136,7 @@ mod b067_tests {
     #[test]
     fn b067_not_on_nil_produces_unop_not() {
         // Negative / breakage-check: `not nil` is defined Luau (yields `true`).
-        // Guard for `Not` must reject nothing — otherwise we'd break common
+        // Guard for `Not` must reject nothing - otherwise we'd break common
         // boolean-coercion patterns like `return not tbl[k]`.
         let regs = regs_with(Expr::Nil);
         let out = mk_unop(&regs, 0, UnOp::Not);

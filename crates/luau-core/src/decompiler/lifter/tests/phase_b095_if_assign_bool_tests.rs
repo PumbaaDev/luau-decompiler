@@ -145,7 +145,7 @@ fn b095_if_assign_false_followed_by_assign_true() {
 
 #[test]
 fn b095_different_targets_preserved() {
-    // if cond then x = true else y = false end — different targets
+    // if cond then x = true else y = false end - different targets
     let mut stmts = vec![Stat::If {
         condition: name("cond"),
         then_body: vec![Stat::Assign {
@@ -167,7 +167,7 @@ fn b095_different_targets_preserved() {
 
 #[test]
 fn b095_same_bool_preserved() {
-    // if cond then x = true else x = true end — same booleans
+    // if cond then x = true else x = true end - same booleans
     let mut stmts = vec![Stat::If {
         condition: name("cond"),
         then_body: vec![Stat::Assign {

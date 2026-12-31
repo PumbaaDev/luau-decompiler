@@ -260,6 +260,10 @@ impl Spine<'_> {
             return;
         }
         match e {
+            Expr::Interp(parts) => {
+                crate::ast::InterpPart::values_mut(parts).for_each(|v| self.visit(v));
+                self.eff = true;
+            }
             Expr::Name(n) if n == self.b => {
                 if self.eff {
                     self.blocked = true;

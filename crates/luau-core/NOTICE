@@ -1,0 +1,12 @@
+luau-decompiler (PumbaDecompiler)
+Copyright (c) 2026 PumbaaDev
+https://github.com/PumbaaDev/luau-decompiler
+
+This software is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0-only). See the LICENSE file for the full terms.
+
+Attribution Notice (AGPL-3.0 Section 7(b)):
+Original author: PumbaaDev (https://github.com/PumbaaDev/luau-decompiler).
+All redistributed source files, modified versions, compiled binaries, and
+network-accessible services derived from this software must preserve the
+original copyright notices, this NOTICE file, and the attribution header.

@@ -8,7 +8,7 @@
 //!
 //! One client build's permutation, produced by [`super::alignment`] from two
 //! compilations of source we wrote ourselves. Not a detector output, not a
-//! consensus tally, not a hand-written table — those all belong on the
+//! consensus tally, not a hand-written table - those all belong on the
 //! inference path and must never be promoted in here.
 //!
 //! # Read-only at decode time
@@ -29,7 +29,7 @@
 //!
 //! # The asymmetry that sets every threshold
 //!
-//! A miss costs nothing — the decompiler behaves exactly as it did before this
+//! A miss costs nothing - the decompiler behaves exactly as it did before this
 //! module existed. A wrong match installs 84 LOCKED wrong mappings and produces
 //! output that looks perfect and is entirely fiction. Every gate below is
 //! calibrated on that asymmetry, and every one of them is cheap.
@@ -72,7 +72,7 @@ pub const DB_MIN_PRESENT_BYTES: usize = 6;
 /// AGREEMENTS, not the net `agreements - 3 x conflicts` score. The net score
 /// ranks candidates against each other and is almost always negative even for
 /// the right answer, because solo structural detection is only around 60%
-/// accurate — measured on real chunks, the TRUE build scored `agree=17
+/// accurate - measured on real chunks, the TRUE build scored `agree=17
 /// conflict=13` (net -22) and `agree=10 conflict=11` (net -23). An absolute
 /// floor on the net score could never be met by anything.
 ///
@@ -86,8 +86,8 @@ pub const DB_MIN_PRESENT_BYTES: usize = 6;
 ///
 /// Three is above every foreign observation by a factor of three and at or
 /// below every true one. Note that the walk gate above was independently
-/// perfect on this data — a foreign permutation could not decode a single
-/// file — so this is a second, redundant line of defence rather than the only
+/// perfect on this data - a foreign permutation could not decode a single
+/// file - so this is a second, redundant line of defence rather than the only
 /// one.
 pub const DB_MIN_CORROBORATION: u32 = 3;
 
@@ -862,7 +862,7 @@ pub fn entry_from_probe_report(
         .ok_or_else(|| anyhow::anyhow!("probe report root is not a JSON object"))?;
 
     // Accept a bare `{hex: NAME}` map too, so a hand-assembled file can be
-    // imported — but such a file has no provenance and `insert` will refuse it
+    // imported - but such a file has no provenance and `insert` will refuse it
     // unless the caller supplies one.
     let mut wrapped = obj.clone();
     if !wrapped.contains_key("mappings") {

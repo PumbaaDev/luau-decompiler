@@ -173,7 +173,7 @@ fn roundtrip_rich_flattened() {
     assert_roundtrip_with("rich.lua", &flatten_opts(), "flat");
 }
 
-/// Phase 7A — numeric constants must not appear as literals in the output
+/// Phase 7A - numeric constants must not appear as literals in the output
 /// when `obfuscate_numbers` is on. The fixture's `55` and `10` would
 /// otherwise be plainly visible in `_C`.
 #[test]
@@ -200,7 +200,7 @@ fn no_literal_numbers_when_obfuscated() {
     );
 }
 
-/// Phase 7B — protect with operand encryption on; output must execute and
+/// Phase 7B - protect with operand encryption on; output must execute and
 /// the operand bytes must not match the unprotected build's operand bytes.
 #[test]
 fn operand_encryption_round_trip() {
@@ -229,7 +229,7 @@ fn operand_encryption_round_trip() {
     assert!(stdout.contains("15"), "expected '15' (sum 1..5), got {stdout:?}");
 }
 
-/// Phase 7C — lazy-encrypted strings must execute correctly and the `_C`
+/// Phase 7C - lazy-encrypted strings must execute correctly and the `_C`
 /// table line must contain the `{"..."}` table-wrapped form for at least
 /// one entry.
 #[test]
@@ -265,7 +265,7 @@ fn lazy_strings_round_trip() {
 }
 
 /// Two different seeds with permutation enabled must produce different bytes
-/// (Phase 5 contract — each build re-randomizes the opcode IDs).
+/// (Phase 5 contract - each build re-randomizes the opcode IDs).
 #[test]
 fn permutation_differs_across_seeds() {
     let src = "local x = 0\nfor i = 1, 5 do x = x + i end\nprint(x)\n";

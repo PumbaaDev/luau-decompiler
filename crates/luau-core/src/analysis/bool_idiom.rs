@@ -13,7 +13,7 @@
 //! ```
 //!
 //! Left alone, the two halves land in different basic blocks and are lowered
-//! into two different shapes — the fallthrough `LOADB` becomes a real statement
+//! into two different shapes - the fallthrough `LOADB` becomes a real statement
 //! inside an `if`, while the target `LOADB` is merely parked in a register. The
 //! result is a dead `local _ = false` plus an unconditional `true`, i.e. the
 //! comparison is silently replaced by a constant.
@@ -60,7 +60,7 @@ pub(crate) fn is_conditional_jump(op: LuauOpcode) -> bool {
 /// here. Every jump is deliberately excluded: a `JUMP`'s `A` field is unused
 /// and reads back as `0`, so a span that merely *ends* in a jump would
 /// otherwise be accepted as a writer of register 0 by pure coincidence.
-/// `FASTCALL*` is excluded for the same reason — its `A` is a builtin id, not
+/// `FASTCALL*` is excluded for the same reason - its `A` is a builtin id, not
 /// a register.
 pub(crate) fn writes_reg_a(op: LuauOpcode) -> bool {
     matches!(
@@ -139,7 +139,7 @@ pub(crate) fn writes_reg_a(op: LuauOpcode) -> bool {
 pub struct OrAndChain {
     /// Register holding both the tested value and the result.
     pub dest: usize,
-    /// The join pc — first instruction after the chain.
+    /// The join pc - first instruction after the chain.
     pub end_pc: usize,
     /// `true` for `or` (JUMPIF short-circuits on truthy), `false` for `and`.
     pub is_or: bool,
@@ -164,7 +164,7 @@ pub struct OrAndChain {
 ///   L: <Rt is the result>
 /// ```
 ///
-/// The defining feature — and the whole shape gate — is that the register being
+/// The defining feature - and the whole shape gate - is that the register being
 /// TESTED is the same register each arm WRITES, and every jump in the chain
 /// targets the same join. A plain `if cond then <other reg> = x end` writes a
 /// different register and therefore cannot match.
@@ -224,7 +224,7 @@ pub fn recognize_or_and_chain(code: &[u32], pc: usize) -> Option<OrAndChain> {
             // An operand of a short-circuit expression is straight-line value
             // code. A back-edge, loop header or return inside the span means
             // this is real control flow that merely happens to write `dest` on
-            // its last instruction — e.g. a whole `while` body whose final
+            // its last instruction - e.g. a whole `while` body whose final
             // statement assigns the tested register. Folding that into
             // `dest = dest or <body>` would delete the loop.
             if matches!(
@@ -253,7 +253,7 @@ pub fn recognize_or_and_chain(code: &[u32], pc: usize) -> Option<OrAndChain> {
         // as an instruction, then require the final instruction to be a genuine
         // writer of `dest`. Checking only `insn_a` is not enough: the last word
         // of an ordinary `if/else` then-arm is the else-skipping `JUMP`, whose
-        // unused `A` field reads as 0 — which matches `dest == 0` by pure
+        // unused `A` field reads as 0 - which matches `dest == 0` by pure
         // coincidence and swallows the else arm.
         let mut writer_pc: Option<usize> = None;
         let mut w = seg_start;
@@ -899,7 +899,7 @@ fn span_is_inside_loop(code: &[u32], start: usize, end: usize) -> bool {
 /// is one value-producing expression. That decision is only safe if nothing
 /// else branches into the middle of the span: the CFG suppresses block splits
 /// for a recognised chain, and an external edge into a suppressed interior
-/// silently disappears — taking the block it pointed at with it.
+/// silently disappears - taking the block it pointed at with it.
 ///
 /// The span is walked instruction-aligned so AUX words are never decoded.
 pub fn span_has_external_entry(code: &[u32], start: usize, end: usize) -> bool {
@@ -942,7 +942,7 @@ pub fn span_has_external_entry(code: &[u32], start: usize, end: usize) -> bool {
 /// Try to recognise the compare-to-boolean idiom starting at the conditional
 /// jump at `pc`.
 ///
-/// The shape gate is deliberately exact — every one of these must hold, so a
+/// The shape gate is deliberately exact - every one of these must hold, so a
 /// hand-written `if c then x = false end` (which has no paired second LOADB at
 /// the target) can never match:
 ///
@@ -967,7 +967,7 @@ pub fn recognize_bool_idiom(code: &[u32], pc: usize) -> Option<BoolIdiom> {
     // The fallthrough LOADB must sit immediately after the jump, and the word
     // its `C == 1` skip jumps over must be exactly the jump's own target.
     // `LOADB A B C` is `R(A) = B; pc += C`, so a LOADB at P with C == 1 resumes
-    // at P + 2 and the skipped word is P + 1 — hence `target == next_pc + 1`.
+    // at P + 2 and the skipped word is P + 1 - hence `target == next_pc + 1`.
     if target != next_pc + 1 || target >= code.len() {
         return None;
     }
@@ -1010,7 +1010,7 @@ mod tests {
     /// else-skipping `JUMP`, whose unused `A` field reads back as 0. When the
     /// condition also lives in register 0 that used to match `dest` by
     /// coincidence, the CFG suppressed the split and the else arm became
-    /// unreachable — silently deleting it from the output.
+    /// unreachable - silently deleting it from the output.
     #[test]
     fn if_else_then_arm_ending_in_jump_is_not_an_or_and_chain() {
         // 0: JUMPIFNOT R0 -> 6      (else arm at 6)

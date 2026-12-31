@@ -25,7 +25,7 @@
 //! emits them from source. `NOP` and `BREAK` are inserted at runtime by the
 //! debugger; `NATIVECALL` is patched in by the native code generator at load
 //! time; `COVERAGE` requires a compiler option no shipping configuration sets.
-//! A fifth internal slot — a generic-for variant removed from upstream Luau —
+//! A fifth internal slot - a generic-for variant removed from upstream Luau -
 //! has no canonical counterpart at all.
 //!
 //! These stay on the inference path. That is the honest outcome: the probe
@@ -617,7 +617,7 @@ fn generate_jumpx() -> String {
 /// Which canonical opcodes actually occur in a canonical reference chunk.
 ///
 /// Walks the chunk under the canonical layout, skipping AUX words. Returns
-/// `None` if the chunk is not canonical Luau — which is itself the answer to
+/// `None` if the chunk is not canonical Luau - which is itself the answer to
 /// "did I hand `probe align` the right file?".
 pub fn observed_canonical_opcodes(chunk: &Chunk) -> Option<[bool; CANONICAL_OPCODE_COUNT]> {
     let mut seen = [false; CANONICAL_OPCODE_COUNT];
@@ -646,7 +646,7 @@ pub fn observed_canonical_opcodes(chunk: &Chunk) -> Option<[bool; CANONICAL_OPCO
 /// Expected opcodes that a canonical reference did NOT contain.
 ///
 /// A non-empty result means the reference was built differently from the one
-/// the set was designed against — a different optimisation level, or a drifted
+/// the set was designed against - a different optimisation level, or a drifted
 /// compiler. The derivation is still safe (it can only under-cover), but the
 /// caller should be told rather than left to wonder why coverage is low.
 pub fn missing_expected(source: &ProbeSource, canonical: &Chunk) -> Vec<&'static str> {

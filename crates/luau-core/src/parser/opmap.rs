@@ -54,7 +54,7 @@ pub fn merge_ground_truth_into_prior(prior: &[u8; 256], ground_truth: &[u8; 256]
     let mut merged = *prior;
     let mut assigned = [false; 256];
     // First pass: drop any prior entries whose *canonical* target is also a
-    // target in ground truth — ground truth will re-place them at the right
+    // target in ground truth - ground truth will re-place them at the right
     // shuffled byte, and leaving the stale prior entry would cause the
     // canonical opcode to be considered "already assigned" when it shouldn't.
     let mut gt_targets = [false; 256];
@@ -105,14 +105,14 @@ struct DetectCtx {
     freq: [u32; 256],
     /// Total instruction count
     total_insns: u32,
-    /// Evidence count per shuffled byte — how many detector passes confirmed this mapping.
+    /// Evidence count per shuffled byte - how many detector passes confirmed this mapping.
     /// Higher evidence = higher confidence. Used for conflict resolution when merging
     /// opcode maps from different scripts.
     evidence: [u16; 256],
     /// Cache-seeded entries that must NOT be unassigned by validators.
     /// When true, the entry came from an external prior (e.g., per-build cache
     /// of consensus across many scripts) and is more authoritative than any
-    /// single-file heuristic — validators must leave it alone.
+    /// single-file heuristic - validators must leave it alone.
     locked: [bool; 256],
 }
 
@@ -172,14 +172,14 @@ impl DetectCtx {
         )
     }
 
-    /// Opcodes that require STRUCTURAL evidence — no amount of frequency,
+    /// Opcodes that require STRUCTURAL evidence - no amount of frequency,
     /// AUX-shape, or format validation is sufficient; the byte must be proven
     /// to match a dedicated control-flow / table-construction pattern.
     ///
     /// When a structural-required opcode's dedicated detector can't find its
     /// byte, downstream passes (frequency-rank matching, permutation completion,
     /// scored greedy matching, instruction-position inference) MUST NOT guess.
-    /// The result is that the opcode stays UNMAPPED for this file — the lifter
+    /// The result is that the opcode stays UNMAPPED for this file - the lifter
     /// will emit `-- unresolved` comments for affected instructions, which is
     /// strictly better than silently emitting `(-tbl).field` garbage because
     /// NEWTABLE was mapped to NOT, or returning nonsense because FORGLOOP was
@@ -210,7 +210,7 @@ impl DetectCtx {
             | LuauOpcode::Length
             // Phase B0.34: JUMPBACK is structurally required for correct for-loop
             // and while-loop handling. Pre-B0.33 cache has variant 0 with
-            // JUMPBACK@0x6E (wrong — 0x6E is FORGLOOP). The B0.33 detector fix
+            // JUMPBACK@0x6E (wrong - 0x6E is FORGLOOP). The B0.33 detector fix
             // produces correct 0x48→24 for v0-shaped scripts, but the Tier 8
             // augmenter's bulk-replace can restore the stale 0x6E→24 from the
             // known-shuffle variant. Adding JUMPBACK here ensures the revert
@@ -234,7 +234,7 @@ impl DetectCtx {
     /// Returns true if `standard` opcode can plausibly appear in this chunk.
     ///
     /// IMPORTANT: This guard is used by permutation_complete to prevent false-positive
-    /// assignments. It must be CONSERVATIVE — only exclude opcodes that are truly
+    /// assignments. It must be CONSERVATIVE - only exclude opcodes that are truly
     /// structurally impossible in this chunk. A wrong assignment here poisons the
     /// entire opmap by taking a slot that belongs to a different opcode.
     ///
@@ -250,7 +250,7 @@ impl DetectCtx {
 
     fn try_assign(&mut self, shuffled: u8, standard: u8) -> bool {
         if self.map[shuffled as usize] != 255 {
-            // Already mapped — if it matches, count as additional evidence
+            // Already mapped - if it matches, count as additional evidence
             if self.map[shuffled as usize] == standard {
                 self.evidence[shuffled as usize] =
                     self.evidence[shuffled as usize].saturating_add(1);
@@ -270,7 +270,7 @@ impl DetectCtx {
                 return false;
             }
             // Common opcodes should NOT be mapped to extremely low-frequency bytes
-            // (less than 0.02% of total) — unless we have very few instructions.
+            // (less than 0.02% of total) - unless we have very few instructions.
             // Threshold is very low because data-heavy scripts have control flow opcodes
             // appearing very infrequently relative to data opcodes.
             if Self::is_common_standard_opcode(standard)
@@ -301,7 +301,7 @@ impl DetectCtx {
     /// Awards 2 evidence points (higher confidence than regular try_assign).
     fn try_assign_force(&mut self, shuffled: u8, standard: u8) -> bool {
         if self.map[shuffled as usize] != 255 {
-            // Already mapped — if it matches, count as additional evidence
+            // Already mapped - if it matches, count as additional evidence
             if self.map[shuffled as usize] == standard {
                 self.evidence[shuffled as usize] =
                     self.evidence[shuffled as usize].saturating_add(2);
@@ -332,7 +332,7 @@ impl DetectCtx {
     /// ── WHY THIS EXISTS ─────────────────────────────────────────────────
     /// Detectors run in a fixed order and `try_assign`/`try_assign_force`
     /// both refuse a byte that is already mapped. So the FIRST detector to
-    /// guess wins permanently, regardless of how weak its evidence was —
+    /// guess wins permanently, regardless of how weak its evidence was -
     /// several force-assign on a threshold of 1.
     ///
     /// Measured consequence: in CameraModule, `detect_closure_capture`
@@ -341,7 +341,7 @@ impl DetectCtx {
     /// runs at line 827 and skips already-mapped bytes. Every call in the
     /// chunk decoded as a no-op, and a 32-proto module produced `return {}`.
     ///
-    /// Tightening the CAPTURE detector did NOT fix it — `detect_duptable`
+    /// Tightening the CAPTURE detector did NOT fix it - `detect_duptable`
     /// (line 792) simply took the byte instead, and that change regressed a
     /// previously-passing chunk. Ordering is the fault, not any one detector,
     /// so the fix is to let strong evidence displace weak evidence rather
@@ -350,7 +350,7 @@ impl DetectCtx {
     /// `min_evidence_to_beat` is the evidence level at or below which the
     /// incumbent is considered a guess worth overriding. A detector should
     /// only call this when its own discriminant is genuinely stronger than a
-    /// structural coincidence — CALL's C-distribution test qualifies; a
+    /// structural coincidence - CALL's C-distribution test qualifies; a
     /// "these bytes look similar" heuristic does not.
     fn try_assign_override(
         &mut self,
@@ -410,7 +410,7 @@ pub struct OpcodeMap {
     pub shuffled_to_standard: [u8; 256],
     pub mapped_count: usize,
     /// Map snapshot taken BEFORE speculative completion (permutation_complete).
-    /// Only contains high-confidence heuristic detections — safe to cache.
+    /// Only contains high-confidence heuristic detections - safe to cache.
     pub heuristic_map: [u8; 256],
     pub heuristic_count: usize,
     /// Evidence counts per shuffled byte from the heuristic detection phase.
@@ -418,7 +418,7 @@ pub struct OpcodeMap {
     /// Used for conflict resolution when merging maps across scripts.
     pub heuristic_evidence: [u16; 256],
     /// The exact map that was handed to `permutation_complete`, i.e. everything
-    /// that had real evidence behind it — detector findings plus, on the cached
+    /// that had real evidence behind it - detector findings plus, on the cached
     /// path, the merged prior. Distinct from `heuristic_map`, which is always
     /// *this file's* detections only. Bytes present here are evidence-backed;
     /// bytes that appear only in `shuffled_to_standard` were invented by the
@@ -437,13 +437,13 @@ pub struct OpcodeMap {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OpmapCoverage {
     /// Distinct shuffled bytes that actually occur at an instruction position.
-    /// This is the true denominator — the only bytes whose mapping can affect
+    /// This is the true denominator - the only bytes whose mapping can affect
     /// the decode of this file.
     pub present_bytes: usize,
     /// Of `present_bytes`, how many were assigned before speculative completion.
     pub present_confident: usize,
     /// Of `present_bytes`, how many were supplied by bijection completion alone.
-    /// These decode as a concrete opcode with nothing behind the choice — the
+    /// These decode as a concrete opcode with nothing behind the choice - the
     /// silent-wrongness bucket.
     pub present_invented: usize,
     /// Of `present_bytes`, how many are still unmapped in the final map and will
@@ -530,7 +530,7 @@ impl WalkReport {
 /// Walk the instruction stream, counting only true instruction positions.
 ///
 /// AUX words are skipped using `map`'s knowledge of which opcodes carry one.
-/// An unmapped byte is assumed to carry no AUX and is stepped over by one —
+/// An unmapped byte is assumed to carry no AUX and is stepped over by one -
 /// the same conservative assumption `infer_from_instruction_positions` makes.
 fn walk_instruction_positions(chunk: &Chunk, map: &[u8; 256]) -> ([u32; 256], u32) {
     let mut freq = [0u32; 256];
@@ -555,7 +555,7 @@ fn walk_instruction_positions(chunk: &Chunk, map: &[u8; 256]) -> ([u32; 256], u3
 
 impl OpcodeMap {
     /// Run permutation completion on an externally-provided map array.
-    /// Used when merging cached heuristic maps with fresh detections —
+    /// Used when merging cached heuristic maps with fresh detections -
     /// the caller passes the merged map and this function fills remaining gaps.
     pub fn permutation_complete_map(map: &mut [u8; 256], chunk: &Chunk) {
         let mut ctx = DetectCtx::new();
@@ -816,7 +816,7 @@ impl OpcodeMap {
     }
 
     /// Detect whether `chunk` is *standard* (canonical) open-source Luau
-    /// bytecode — e.g. produced by upstream `luau-compile` — as opposed to
+    /// bytecode - e.g. produced by upstream `luau-compile` - as opposed to
     /// Roblox bytecode (which carries a per-client opcode shuffle this decoder
     /// must detect and undo).
     ///
@@ -826,7 +826,7 @@ impl OpcodeMap {
     /// walks cleanly to exactly its code boundary using only known canonical
     /// opcodes, the chunk is canonical. Roblox-shuffled bytecode fails this walk
     /// because shuffled opcode bytes fall outside the canonical set or misalign
-    /// the AUX skipping — so this only ever adds handling for bytecode the
+    /// the AUX skipping - so this only ever adds handling for bytecode the
     /// shuffle path (`needs_remapping`) already declines.
     pub fn is_canonical_luau(chunk: &Chunk) -> bool {
         if chunk.protos.is_empty() {
@@ -924,14 +924,14 @@ impl OpcodeMap {
     ///
     /// The prior provides high-confidence consensus from prior scripts. Per-script
     /// detection can then build on top of those assignments without re-deriving them,
-    /// and — crucially — without being fooled into stealing pre-mapped bytes for
+    /// and - crucially - without being fooled into stealing pre-mapped bytes for
     /// other opcodes. This is important for small scripts where per-file detection
     /// lacks enough signal (e.g., a script with no NEWTABLE uses).
     pub fn detect_with_prior(chunk: &Chunk, prior: &[u8; 256]) -> Self {
         Self::detect_with_prior_and_truth(chunk, prior, get_ground_truth())
     }
 
-    /// Detect using ONLY the chunk's own structure — no installed ground truth,
+    /// Detect using ONLY the chunk's own structure - no installed ground truth,
     /// no prior.
     ///
     /// Needed because a reading used to *identify* which permutation a chunk
@@ -1281,16 +1281,16 @@ impl OpcodeMap {
         detect_loadkx(chunk, &mut ctx);
 
         // TIER 7: Frequency-rank matching for remaining unknowns
-        // This is the final pass — uses statistical frequency matching
+        // This is the final pass - uses statistical frequency matching
         detect_frequency_rank_matching(chunk, &mut ctx);
 
-        // TIER 8: Known shuffle augmentation — fill gaps from hardcoded maps
+        // TIER 8: Known shuffle augmentation - fill gaps from hardcoded maps
         // extracted from real Roblox bytecode. This catches opcodes that the
         // heuristic detectors missed by matching against known shuffle variants.
         //
         // Guard: `find_best_known_shuffle` accepts up to 5 conflicts between the
         // current heuristic and the known variant ("close enough"), but for
-        // STRUCTURAL-REQUIRED opcodes a close-enough match is not good enough —
+        // STRUCTURAL-REQUIRED opcodes a close-enough match is not good enough -
         // the wrong NewTable / ForGLoop byte poisons the cache. Revert any
         // structural-required assignments that the augmenter introduced.
         if let Some(augmented) = super::known_shuffles::find_best_known_shuffle(&ctx.map) {
@@ -1312,11 +1312,11 @@ impl OpcodeMap {
                     // byte, the multi-variant consensus is stronger evidence
                     // than any single-script heuristic could produce. In that
                     // case the augmenter's assignment is as trustworthy as a
-                    // detector hit — keep it.
+                    // detector hit - keep it.
                     //
                     // Scope: `is_structural_required_standard_opcode` only.
                     // For the `opcode_can_appear_in_chunk == false` branch,
-                    // unanimity can't rescue us — if the opcode can't appear
+                    // unanimity can't rescue us - if the opcode can't appear
                     // in THIS chunk, any byte it gets assigned is speculative.
                     if DetectCtx::is_structural_required_standard_opcode(std_op)
                         && DetectCtx::opcode_can_appear_in_chunk(chunk, std_op)
@@ -1325,7 +1325,7 @@ impl OpcodeMap {
                             super::known_shuffles::all_variants_that_map(std_op)
                         {
                             if unanimous_byte as usize == s {
-                                // Keep the assignment — unanimous multi-variant evidence.
+                                // Keep the assignment - unanimous multi-variant evidence.
                                 continue;
                             }
                         }
@@ -1347,7 +1347,7 @@ impl OpcodeMap {
                         // without a unanimous cross-variant agreement.
                         //
                         // Safety gate: total occurrence count must be within the unary
-                        // frequency cap (total_insns/20 at most — unary ops are rare).
+                        // frequency cap (total_insns/20 at most - unary ops are rare).
                         // If the byte appears too often it is more likely a structural
                         // opcode (Move, GetUpval, etc.) that passed format-screening
                         // coincidentally.
@@ -1371,7 +1371,7 @@ impl OpcodeMap {
                                     }
                                     total_count += 1;
                                     if total_count > max_unary_freq {
-                                        // Too frequent — abort scan, do not keep.
+                                        // Too frequent - abort scan, do not keep.
                                         break 'format_scan;
                                     }
                                     let a = insn_a(insn);
@@ -1392,7 +1392,7 @@ impl OpcodeMap {
                                 && total_count <= max_unary_freq
                                 && format_ok_count == total_count
                             {
-                                // Keep the augmenter's assignment — every instance of
+                                // Keep the augmenter's assignment - every instance of
                                 // this byte in the chunk has the unary ABC format.
                                 continue;
                             }
@@ -1429,7 +1429,7 @@ impl OpcodeMap {
         // detect_forgloopinext: requires ForGPrepINext (canonical 60) to be in ctx before
         // it can find ForGLoopINext (canonical 61). In the S2 shuffle, ForGPrepINext is
         // only discovered by the Tier 8 augmenter (0x64→60 comes from the known variant),
-        // because detect_forgprep_variants requires targets to be generic ForGLoop (59) —
+        // because detect_forgprep_variants requires targets to be generic ForGLoop (59) -
         // which ForGPrepINext does NOT use (its target is ForGLoopINext, not ForGLoop).
         // Running detect_forgloopinext here gives it access to the augmenter's ForGPrepINext.
         //
@@ -1467,12 +1467,12 @@ impl OpcodeMap {
         // filters out AUX data words that pollute the frequency counts.
         infer_from_instruction_positions(chunk, &mut ctx);
 
-        // Snapshot the map BEFORE speculative completion — this is safe to cache.
+        // Snapshot the map BEFORE speculative completion - this is safe to cache.
         let heuristic_map = ctx.map;
         let heuristic_count = ctx.map.iter().filter(|&&v| v != 255).count();
         let heuristic_evidence = ctx.evidence;
 
-        // TIER 9: Permutation completion — use the bijection constraint to fill
+        // TIER 9: Permutation completion - use the bijection constraint to fill
         // ALL remaining gaps. Since the shuffle is a permutation of opcodes 0-83,
         // each real opcode maps to exactly one shuffled byte and vice versa.
         permutation_complete(chunk, &mut ctx);
@@ -1631,8 +1631,8 @@ impl OpcodeMap {
                                         || (aux_wildly_out_of_range && aux_looks_like_instruction))
                                 {
                                     // AUX doesn't resolve and either:
-                                    // (a) Low evidence — mapping is likely wrong, OR
-                                    // (b) AUX looks like an instruction word — the
+                                    // (a) Low evidence - mapping is likely wrong, OR
+                                    // (b) AUX looks like an instruction word - the
                                     //     alignment is shifted and this instruction
                                     //     was created from AUX data of a previous
                                     //     unknown opcode.
@@ -1644,7 +1644,7 @@ impl OpcodeMap {
                             }
                             i += 2;
                         } else {
-                            i += 2; // Non-string AUX (GETIMPORT, NEWTABLE, etc.) — trust it
+                            i += 2; // Non-string AUX (GETIMPORT, NEWTABLE, etc.) - trust it
                         }
                     } else if standard_op.has_aux() {
                         i += 2; // At end of code, just skip
@@ -1652,7 +1652,7 @@ impl OpcodeMap {
                         i += 1;
                     }
                 } else {
-                    // Unknown opcode — CRITICAL: set opcode byte to 255 so the lifter
+                    // Unknown opcode - CRITICAL: set opcode byte to 255 so the lifter
                     // sees it as Unknown rather than misinterpreting the original shuffled
                     // byte as a standard opcode (e.g., shuffled 0x36 = decimal 54 = DUPTABLE).
                     unknown_byte_freq[op as usize] += 1;
@@ -1713,7 +1713,7 @@ impl OpcodeMap {
                                     || (word_after > 0
                                         && ((word_after - 1) as usize) < chunk.strings.len());
                                 if !aux_valid && !aux_chunk_valid {
-                                    // AUX doesn't resolve — this "instruction" is likely
+                                    // AUX doesn't resolve - this "instruction" is likely
                                     // AUX data from the unknown opcode, not a real instruction.
                                     // Step by 2 to skip the AUX data.
                                     i += 2;
@@ -1726,7 +1726,7 @@ impl OpcodeMap {
                                 // Both next and the one after look like instructions → step 1
                                 i += 1;
                             } else {
-                                // Next looks like instruction but one after doesn't —
+                                // Next looks like instruction but one after doesn't -
                                 // the "next instruction" might itself have AUX, so step 1
                                 i += 1;
                             }
@@ -1735,7 +1735,7 @@ impl OpcodeMap {
                             // AUX data → skip it as AUX, step by 2
                             i += 2;
                         } else {
-                            // Ambiguous — default to step 1 (conservative)
+                            // Ambiguous - default to step 1 (conservative)
                             i += 1;
                         }
                     } else {
@@ -1757,7 +1757,7 @@ fn detect_return(chunk: &Chunk, ctx: &mut DetectCtx) {
     // terminates every proto with RETURN and RETURN carries no AUX word, so the
     // last position can never hold trailing AUX data.
     //
-    // The second-to-last position is a much weaker signal — the instruction
+    // The second-to-last position is a much weaker signal - the instruction
     // immediately before the terminating RETURN is very often CALL. Pooling the
     // two positions into one candidate table made `CALL; RETURN` tails a
     // coin flip in chunks with few protos: both bytes score the same count and
@@ -1781,7 +1781,7 @@ fn detect_return(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
     // RETURN appears at end of nearly every function.
-    // Use lower threshold for small proto counts — even 2 protos is enough
+    // Use lower threshold for small proto counts - even 2 protos is enough
     let num_protos = chunk.protos.len().max(1);
     for candidates in [&last_candidates, &penultimate_candidates] {
         if ctx.find_shuffled(LuauOpcode::Return as u8).is_some() {
@@ -1794,7 +1794,7 @@ fn detect_return(chunk: &Chunk, ctx: &mut DetectCtx) {
         {
             let pct = count * 100 / num_protos;
             if pct >= 50 || (count >= 2 && pct >= 30) || (num_protos <= 3 && count >= 1) {
-                // Use force assignment — last-instruction detection is structurally reliable
+                // Use force assignment - last-instruction detection is structurally reliable
                 // and RETURN can be very rare in data-heavy scripts (failing frequency guards)
                 ctx.try_assign_force(op, LuauOpcode::Return as u8);
             }
@@ -1874,18 +1874,18 @@ fn detect_getimport(chunk: &Chunk, ctx: &mut DetectCtx) {
         // GETIMPORT. Previously required `count >= 2` which dropped small
         // protos and let the shuffled byte be claimed by a later fallback.
         if count >= 1 {
-            // Force assignment — AUX pattern with Import constant is highly specific
+            // Force assignment - AUX pattern with Import constant is highly specific
             ctx.try_assign_force(op, LuauOpcode::GetImport as u8);
         }
     }
 }
 
-/// TIER 1 — pin GETUPVAL from the upvalue-index bound.
+/// TIER 1 - pin GETUPVAL from the upvalue-index bound.
 ///
 /// `GETUPVAL R(a) U(b)` indexes the UPVALUE table, so `b < proto.num_upvalues`
 /// on every occurrence, and a proto declaring zero upvalues cannot contain one
 /// at all. `MOVE R(a) R(b)` indexes registers and obeys neither rule. The two
-/// are otherwise indistinguishable here — same ABC shape, same one-word width —
+/// are otherwise indistinguishable here - same ABC shape, same one-word width -
 /// which is why a swap between them survives every width-based check: the
 /// instruction walk still lands exactly on RETURN while the decode is
 /// semantically wrong throughout.
@@ -1994,7 +1994,7 @@ fn detect_getupval_by_upvalue_bound(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 }
 
-/// TIER 1 — pin CAPTURE from the proto upvalue census.
+/// TIER 1 - pin CAPTURE from the proto upvalue census.
 ///
 /// `detect_closure_capture` finds captures by looking at the words that follow
 /// a NEWCLOSURE, so it can only be as right as NEWCLOSURE was. When NEWCLOSURE
@@ -2013,7 +2013,7 @@ fn detect_getupval_by_upvalue_bound(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// Both sides come from length-prefixed metadata, so the test runs without
 /// knowing a single opcode's meaning. Measured on the 1880-file v7 CoreGui set,
 /// where no measured permutation applies and the detectors must infer: the true
-/// byte fits 64% of protos and every rival byte fits ~10% — a 6x separation.
+/// byte fits 64% of protos and every rival byte fits ~10% - a 6x separation.
 /// That corpus had CAPTURE assigned to the wrong byte entirely, and the real
 /// one (0x12) was being handed to LENGTH by `detect_length_rescue`.
 fn detect_capture_by_upvalue_census(chunk: &Chunk, ctx: &mut DetectCtx) {
@@ -2166,14 +2166,14 @@ fn detect_closure_capture(chunk: &Chunk, ctx: &mut DetectCtx) {
     // ── Roblox path: child_protos is stripped, so the loop above sees nothing ──
     //
     // Every Roblox proto ships with an EMPTY `child_protos`, and the loop above
-    // skips exactly those. So on Roblox bytecode — which is the whole corpus —
+    // skips exactly those. So on Roblox bytecode - which is the whole corpus -
     // this detector scanned nothing at all and CAPTURE was never assigned. The
     // byte then fell to whichever later detector wanted it, and `detect_move`
     // takes it readily: CAPTURE is encoded `ABC(type, index, 0)`, which is
     // shaped exactly like `MOVE dst, src`.
     //
     // Measured on CameraModule (32 protos): CAPTURE unassigned, byte 0x12 given
-    // to MOVE, and all 54 of its instructions decoded as `MOVE R0, Rn` — every
+    // to MOVE, and all 54 of its instructions decoded as `MOVE R0, Rn` - every
     // one writing register 0, fifteen of them self-moves. Register 0 held the
     // module table, so each capture run wiped it before the following
     // `SETTABLEKS R0."Method"` stored into the wreckage. Twenty methods were
@@ -2206,7 +2206,7 @@ fn detect_closure_capture(chunk: &Chunk, ctx: &mut DetectCtx) {
                 let ci = proto.code[i + j];
                 // Luau emits every CAPTURE as ABC(type, id, 0): type is 0/1/2,
                 // and C is always zero. Checking C as well as A is what keeps an
-                // ordinary instruction from passing — the original guard tested
+                // ordinary instruction from passing - the original guard tested
                 // only `A <= 2`, which most opcodes satisfy routinely.
                 if insn_a(ci) > 2 || insn_c(ci) != 0 {
                     ok = false;
@@ -2292,7 +2292,7 @@ fn detect_dupclosure(chunk: &Chunk, ctx: &mut DetectCtx) {
     {
         // The discriminant above is STRONG: D must index an entry that really is
         // a Constant::Closure in this proto's own constant table. That is a hard
-        // structural fact about the chunk, not a shape heuristic — unlike
+        // structural fact about the chunk, not a shape heuristic - unlike
         // detect_closure_capture's "A <= 2 and every capture shares one byte",
         // which ordinary instructions satisfy by coincidence.
         //
@@ -2305,7 +2305,7 @@ fn detect_dupclosure(chunk: &Chunk, ctx: &mut DetectCtx) {
         //   * 63 chunks assigned the SAME unbound register to 3+ table fields
         //     (Badges: 25 fields all = v12; DigitalBeeQuests: 21 all = v4)
         //   * RefCounter's 7 methods were all `= v1`, with nothing ever
-        //     assigning v1 — the module exported nothing callable
+        //     assigning v1 - the module exported nothing callable
         // The SETTABLEKS instructions were present and correct throughout; only
         // the closure load was missing, because its opcode had been taken.
         //
@@ -2355,7 +2355,7 @@ fn detect_duptable(chunk: &Chunk, ctx: &mut DetectCtx) {
 }
 
 /// Detect NEWTABLE (canonical 53) and SETLIST (55) as a structural PAIR, without
-/// requiring either byte — or any fill opcode — to be known in advance.
+/// requiring either byte - or any fill opcode - to be known in advance.
 ///
 /// `detect_newtable` only credits a table-constructor "fill" when the filling
 /// opcode is ALREADY mapped to SetList / SetTableKS / SetTableN, and
@@ -2581,7 +2581,7 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
     let forgloop_shuffled = ctx.find_shuffled(LuauOpcode::ForGLoop as u8);
     let forgprep_shuffled = ctx.find_shuffled(LuauOpcode::ForGPrep as u8);
 
-    // Joint (prep_byte, loop_byte) counter — atomic pair assignment.
+    // Joint (prep_byte, loop_byte) counter - atomic pair assignment.
     // We no longer track prep/loop independently: past detectors assigned
     // ForNPrep without its matching ForNLoop, polluting the cache. The pair
     // constraint is a hard structural invariant of Luau bytecode.
@@ -2644,7 +2644,7 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
             // If FORGLOOP not yet mapped, use AUX heuristic:
             // FORGLOOP has AUX word after it in format (count | (is_ipairs << 31))
             // where count is 1-255 (typically 1-10) and bit 31 is set for ipairs.
-            // FORNLOOP does not — word after it is the next instruction opcode.
+            // FORNLOOP does not - word after it is the next instruction opcode.
             //
             // A real FORGLOOP AUX has the form:
             //   0x00000001..0x000000FF (pairs, count in low byte)
@@ -2665,7 +2665,7 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
                 }
             }
 
-            // Atomic pair counter — target_op must also be unmapped to be a
+            // Atomic pair counter - target_op must also be unmapped to be a
             // viable FORNLOOP candidate.
             if !ctx.is_mapped(target_op) {
                 let pair_key = (op, target_op);
@@ -2674,18 +2674,18 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
     // PAIR CONSTRAINT: FORNPREP and FORNLOOP ALWAYS come in pairs. Never assign
-    // one without the other — a half-pair pollutes the cache and then downstream
+    // one without the other - a half-pair pollutes the cache and then downstream
     // detectors/lifter produce garbage for scripts where the "other half" should
     // have been detected via the same structural evidence.
     //
-    // Strategy (Phase A Patch 1 — relaxed threshold):
+    // Strategy (Phase A Patch 1 - relaxed threshold):
     //   1. Find the best (prep_byte, loop_byte) pair by joint count.
     //   2. Require the pair to pass the unambiguous-candidate test:
-    //      either pair_count >= 2 (same pair matched multiple times — strong),
+    //      either pair_count >= 2 (same pair matched multiple times - strong),
     //      or pair_count == 1 AND this is the ONLY candidate pair in the proto
     //      set (pair_sorted.len() == 1). A lone surviving candidate after the
     //      structural filters (D-sign, A-reg equality, back-edge target, AUX
-    //      shape rule-out of FORGLOOP) is safe — those filters are strong
+    //      shape rule-out of FORGLOOP) is safe - those filters are strong
     //      enough that there is no credible competing interpretation.
     //   3. Require prep_byte != loop_byte (different opcodes).
     //   4. Assign BOTH or NEITHER.
@@ -2696,7 +2696,7 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
     // any one of them would be a coin flip. The rare genuine case (a single
     // script simultaneously introducing two new prep/loop bytes) will be
     // picked up by detectors on other scripts, accumulating evidence over
-    // the whole cache pool — no need to guess from one proto.
+    // the whole cache pool - no need to guess from one proto.
     //
     // Why lower the threshold: many Roblox scripts contain only one numeric
     // for loop. With pair_count >= 2 required, single-loop protos never
@@ -2710,7 +2710,7 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
     });
     if let Some(&((prep_op, loop_op), pair_count)) = pair_sorted.first() {
         let multi_hit = pair_count >= 2;
-        // Lone surviving candidate after structural filters — safe to commit.
+        // Lone surviving candidate after structural filters - safe to commit.
         let single_sole_candidate = pair_count >= 1 && pair_sorted.len() == 1;
         let accept = multi_hit || single_sole_candidate;
 
@@ -2720,7 +2720,7 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
             if prep_ok {
                 let loop_ok = ctx.try_assign(loop_op, LuauOpcode::ForNLoop as u8);
                 if !loop_ok {
-                    // Revert prep — keep the pair constraint.
+                    // Revert prep - keep the pair constraint.
                     ctx.map[prep_op as usize] = 255;
                     ctx.assigned[LuauOpcode::ForNPrep as usize] = false;
                 }
@@ -2793,8 +2793,8 @@ fn detect_generic_for(chunk: &Chunk, ctx: &mut DetectCtx) {
             // when it selected the ipairs specialisation, and the instruction
             // that prepares such a loop is FORGPREP_INEXT, not FORGPREP.
             //
-            // Labelling it FORGPREP — which is what picking the single
-            // highest-count candidate does — is wrong twice over: the byte gets
+            // Labelling it FORGPREP - which is what picking the single
+            // highest-count candidate does - is wrong twice over: the byte gets
             // the wrong opcode AND the real FORGPREP byte is left with nowhere
             // to go, because `assigned[ForGPrep]` is now taken. A chunk whose
             // generic-for loops are all `ipairs` loops is the common case, and
@@ -2868,8 +2868,8 @@ fn detect_forgprep_variants(chunk: &Chunk, ctx: &mut DetectCtx) {
 
                 // Classify by the FORGLOOP's AUX ipairs flag (bit 31), NOT by the
                 // loop-variable count in the low bits. The count cannot separate
-                // the variants — `for i, v in ipairs(t)` and `for k, v in pairs(t)`
-                // both yield 2 — whereas the flag is set by the compiler precisely
+                // the variants - `for i, v in ipairs(t)` and `for k, v in pairs(t)`
+                // both yield 2 - whereas the flag is set by the compiler precisely
                 // when it selected the ipairs specialisation, which is exactly when
                 // the prep instruction is FORGPREP_INEXT.
                 if target + 1 < proto.code.len() {
@@ -2884,7 +2884,7 @@ fn detect_forgprep_variants(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // Sort candidates by frequency — the most common is likely the general FORGPREP.
+    // Sort candidates by frequency - the most common is likely the general FORGPREP.
     // Secondary key: byte value (ascending) for deterministic tiebreak.
     let mut sorted: Vec<_> = prep_cand
         .iter()
@@ -2906,8 +2906,8 @@ fn detect_forgprep_variants(chunk: &Chunk, ctx: &mut DetectCtx) {
 
         // Unambiguous AUX evidence wins over frequency order.
         //
-        // Without this, a chunk whose only generic-for loops are `ipairs` loops —
-        // extremely common — hands its FORGPREP_INEXT byte to plain FORGPREP purely
+        // Without this, a chunk whose only generic-for loops are `ipairs` loops -
+        // extremely common - hands its FORGPREP_INEXT byte to plain FORGPREP purely
         // because it is the single highest-count candidate, and the true FORGPREP
         // byte is then homeless. That single misorder accounted for 13 of 47 files
         // in every shuffle seed measured. The classification below is unanimous on
@@ -2971,13 +2971,13 @@ fn detect_forgprep_variants(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///   At T+D_u16+1: after-loop code
 ///
 /// OPCODE_TRACE data confirmed this model: 0x35 at pc=2 with D_signed=-4352
-/// means D_unsigned=61184, exit_target=61187 — a valid position in a 65K-insn
+/// means D_unsigned=61184, exit_target=61187 - a valid position in a 65K-insn
 /// Animate.lua proto. The old "back_target ≈ i+1" check was based on the
 /// wrong model (bottom-of-loop backward D) and rejected ALL real occurrences.
 fn detect_forgloopinext(chunk: &Chunk, ctx: &mut DetectCtx) {
     let forgprep_inext_shuffled = match ctx.find_shuffled(LuauOpcode::ForGPrepINext as u8) {
         Some(op) => op,
-        None => return, // ForGPrepINext not yet detected — try again later
+        None => return, // ForGPrepINext not yet detected - try again later
     };
 
     let mut candidates: HashMap<u8, usize> = HashMap::new();
@@ -3051,7 +3051,7 @@ fn detect_forgloopinext(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// of its occurrences were confirmed as the target of a ForGPrepINext jump?
 ///
 /// Every ForGLoopINext instruction is by construction the jump target of a
-/// ForGPrepINext — the compiler emits the two together, one pair per ipairs loop.
+/// ForGPrepINext - the compiler emits the two together, one pair per ipairs loop.
 /// So for the true byte, essentially every occurrence is accounted for by the pair
 /// scan. Both pair detectors, however, assign on `count >= 1` and do it through
 /// `try_assign_force`, which deliberately bypasses the rare-opcode frequency cap in
@@ -3061,11 +3061,11 @@ fn detect_forgloopinext(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// That failure is unusually damaging because the lifter emits nothing at all for
 /// Deprecated61 (`opcode_handlers.rs`: `LuauOpcode::Deprecated61 => {}`). Every
 /// instruction carrying the stolen byte is dropped from the output without a
-/// diagnostic — clean, plausible, and missing 8% of the program.
+/// diagnostic - clean, plausible, and missing 8% of the program.
 ///
 /// The bound is deliberately loose. `ctx.freq` counts every word including AUX data,
 /// so a genuine ForGLoopINext byte can be diluted by unrelated AUX words that happen
-/// to share its value — but not by an order of magnitude. Requiring the pair evidence
+/// to share its value - but not by an order of magnitude. Requiring the pair evidence
 /// to explain a tenth of the raw occurrences rejects the coincidences while leaving
 /// real ipairs-heavy scripts (Animate.lua: 69 ForGLoopINext instructions, ~69 pairs)
 /// far inside the limit.
@@ -3139,7 +3139,7 @@ fn detect_forgprep_inext_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
 
             // ForGPrepINext candidate: non-negative D (forward or zero jump), small enough
             // that we can plausibly be near the loop header, A < max_stack.
-            // Allow D_signed in [0, 500] — covers LOOP AT TOP (D=0..5) and moderate-gap
+            // Allow D_signed in [0, 500] - covers LOOP AT TOP (D=0..5) and moderate-gap
             // layouts. Large-gap layouts (D > 500) are uncommon for the INEXT setup.
             if d_s >= 0 && d_s < 500 && (a as usize) < proto.max_stack_size as usize {
                 let target_pc = (i as i32 + d_s + 1) as usize;
@@ -3274,7 +3274,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
     // CRITICAL discriminant vs GETUPVAL (AB format, C always=0):
     // GETUPVAL has C=0 for 100% of instances (it's a two-field format).
     // CALL has C>0 for ~80% of instances (most calls return something).
-    // We require at least 15% of instances to have C>0 — this eliminates
+    // We require at least 15% of instances to have C>0 - this eliminates
     // GETUPVAL, MOVE, unary ops (all C=0 format) from being mis-selected.
     //
     // [0] = small_c (c <= 2), [1] = total, [2] = c_positive (c > 0)
@@ -3291,7 +3291,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
             // detect_closure_capture (line 790) and detect_duptable (line 792)
             // both run before this and both force-claim on thin evidence, so
             // whichever guessed first held CALL's byte permanently and this
-            // detector — the only one with a real statistical discriminant —
+            // detector - the only one with a real statistical discriminant -
             // never even evaluated it. Measured on CameraModule: CALL never
             // assigned, every call decoded as a no-op, 32 protos -> `return {}`.
             //
@@ -3313,7 +3313,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
                     entry[0] += 1;
                 }
                 // Track C > 0: CALL returns values in ~80% of real calls.
-                // GETUPVAL/MOVE/unary formats have C=0 always — they score 0%.
+                // GETUPVAL/MOVE/unary formats have C=0 always - they score 0%.
                 if c > 0 {
                     entry[2] += 1;
                 }
@@ -3339,7 +3339,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
                     if pattern[0] * 100 / total < 60 {
                         return false;
                     }
-                    // c > 0 ratio >= 15% — rejects GETUPVAL (always C=0)
+                    // c > 0 ratio >= 15% - rejects GETUPVAL (always C=0)
                     if pattern[2] * 100 / total < 15 {
                         return false;
                     }
@@ -3369,7 +3369,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
                         if pattern[0] * 100 / total < 50 {
                             return false;
                         }
-                        // c > 0 ratio >= 15% — rejects GETUPVAL (always C=0)
+                        // c > 0 ratio >= 15% - rejects GETUPVAL (always C=0)
                         if pattern[2] * 100 / total < 15 {
                             return false;
                         }
@@ -3386,7 +3386,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     if let Some((op, _)) = pick {
         // A byte reaching the STRICT filter has >= 10 instances, >= 60% with
-        // C <= 2, and >= 15% with C > 0 — a statistical signature far stronger
+        // C <= 2, and >= 15% with C > 0 - a statistical signature far stronger
         // than the structural coincidences that produce weak claims. That
         // earns the right to displace an incumbent holding the byte on
         // evidence <= 2. The loose fallback below does NOT get that right.
@@ -3402,7 +3402,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// NAMECALL, GETTABLEKS and SETTABLEKS are the same instruction SHAPE: A and B
 /// are registers, C is unused by the decoder, and AUX is a string-constant
 /// index. Nothing in a single instruction word tells them apart, so a detector
-/// that scores on that shape alone is really just ranking by frequency — and
+/// that scores on that shape alone is really just ranking by frequency - and
 /// GETTABLEKS/SETTABLEKS are far more frequent than NAMECALL. Measured over the
 /// 628-chunk corpus, the old shape-only branch picked GETTABLEKS's byte for
 /// NAMECALL in 439 chunks and SETTABLEKS's in 167, against only 13 correct.
@@ -3411,7 +3411,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// byte stays stolen and the table op is lost for the rest of the run.
 ///
 /// The separator is not in the instruction, it is in the one AFTER it. Luau's
-/// VM does not implement NAMECALL as a standalone operation — the NAMECALL
+/// VM does not implement NAMECALL as a standalone operation - the NAMECALL
 /// handler resolves the method and falls straight through into the CALL
 /// handler, so the compiler must emit a CALL immediately after every NAMECALL.
 /// NAMECALL occupies two words (instruction + AUX), which puts that CALL at
@@ -3420,7 +3420,7 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// equal.
 ///
 /// That gives a property no table op can fake, and it must hold at EVERY
-/// occurrence rather than merely at some — which makes it a VETO, not a score.
+/// occurrence rather than merely at some - which makes it a VETO, not a score.
 /// Measured over the corpus, restricted to the same population this function
 /// scans (A and B valid registers, AUX a string constant):
 ///
@@ -3430,11 +3430,11 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///   0x30       23 144   18.07%   <- SETTABLEKS
 ///
 /// Discriminants measured and DISCARDED:
-///   * C == 0. C is not unused in the encoding — it is Luau's inline-cache slot
+///   * C == 0. C is not unused in the encoding - it is Luau's inline-cache slot
 ///     hint for the string key, so it is almost never zero: C==0 held for only
 ///     0.10% of NAMECALL, 0.34% of GETTABLEKS and 0.25% of SETTABLEKS words.
 ///   * B == 0 ("store shape"). No separation: 25.9% / 21.3% / 16.0%.
-///   * A == B. Strong, but it separates the wrong pair — 52.6% for NAMECALL and
+///   * A == B. Strong, but it separates the wrong pair - 52.6% for NAMECALL and
 ///     48.4% for GETTABLEKS against 0.16% for SETTABLEKS. It would stop
 ///     NAMECALL stealing SETTABLEKS while leaving GETTABLEKS wide open.
 fn detect_namecall(chunk: &Chunk, ctx: &mut DetectCtx) {
@@ -3511,7 +3511,7 @@ fn detect_namecall(chunk: &Chunk, ctx: &mut DetectCtx) {
             continue;
         }
         // When CALL is already named, the successor must BE it. When it is not,
-        // the byte is still whatever CALL turns out to be — we cannot name it,
+        // the byte is still whatever CALL turns out to be - we cannot name it,
         // but we can and do require that it never varies.
         if let Some(call) = call_op {
             if successor != call {
@@ -3551,11 +3551,11 @@ fn detect_namecall(chunk: &Chunk, ctx: &mut DetectCtx) {
 fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut candidates: HashMap<u8, (usize, usize)> = HashMap::new(); // (valid_count, total_count)
                                                                       // Purity bookkeeping, kept separate so the selection logic below is untouched.
-                                                                      //   seen     — EVERY occurrence of the byte, including ones the window test
+                                                                      //   seen     - EVERY occurrence of the byte, including ones the window test
                                                                       //              rejects. The pair above only counts in-window occurrences, so
                                                                       //              on its own it can never expose impurity: the disqualifying
                                                                       //              evidence is discarded before it is counted.
-                                                                      //   loadable — in-range constants whose type LOADK can actually load.
+                                                                      //   loadable - in-range constants whose type LOADK can actually load.
     let mut seen: HashMap<u8, usize> = HashMap::new();
     let mut loadable: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
@@ -3581,7 +3581,7 @@ fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
                                   // DUPCLOSURE/NEWCLOSURE for closures. That leaves numbers,
                                   // strings and vectors. Measured over a 47-program corpus and
                                   // over a 314-proto Roblox module, the true LOADK byte scored
-                                  // 427/427 and 934/934 on this test — exactly 100% both times.
+                                  // 427/427 and 934/934 on this test - exactly 100% both times.
                     if matches!(
                         proto.constants.get(d_idx),
                         Some(Constant::Number(_))
@@ -3616,7 +3616,7 @@ fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Sort by valid count descending.
     // Primary path: `valid >= 5` (robust on medium/large protos).
-    // Fallback path: `valid >= 2 && valid == total` (100% consistency) — catches
+    // Fallback path: `valid >= 2 && valid == total` (100% consistency) - catches
     // small protos with only a couple of LOADK uses, where every single instance
     // of the shuffled byte resolves to a valid constant index. This is strict
     // enough to avoid stealing from other AD-format opcodes (LOADN, JUMP, ADD)
@@ -3635,7 +3635,7 @@ fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
             assigned_something = true;
         }
     } else if primary.len() >= 2 {
-        // Multiple candidates — require the best to have a clear margin (>20% more valid hits)
+        // Multiple candidates - require the best to have a clear margin (>20% more valid hits)
         // to avoid confusion with other AD-format opcodes (LOADN, JUMP, etc.)
         let best_count = primary[0].1;
         let second_count = primary[1].1;
@@ -3681,14 +3681,14 @@ fn detect_jump(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    // Prefer strict (A==0) candidates — the REAL Jump always has A=0
+    // Prefer strict (A==0) candidates - the REAL Jump always has A=0
     if let Some((&op, &count)) = strict_candidates
         .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
         if count >= 2 {
-            // Force — JUMP with A==0 and valid forward target is very reliable,
+            // Force - JUMP with A==0 and valid forward target is very reliable,
             // but frequency guard kills it in data-heavy scripts
             ctx.try_assign_force(op, LuauOpcode::Jump as u8);
         }
@@ -3740,7 +3740,7 @@ fn detect_jump(chunk: &Chunk, ctx: &mut DetectCtx) {
             tableks_count * 2 < *count // keep only if less than half look like tableks
         });
         // Phase B0 fix: JumpX is extremely rare (long-jump escape hatch emitted
-        // only when 16-bit D overflows — typically 0-5 per chunk, dozens at the
+        // only when 16-bit D overflows - typically 0-5 per chunk, dozens at the
         // extreme). LOADN/LOADK and similar AD-format ops have
         //     (insn >> 8) = a | (d << 8)
         // so any op with D>=1 trivially clears the `|e| > 127` filter. Without
@@ -3769,7 +3769,7 @@ fn detect_jump(chunk: &Chunk, ctx: &mut DetectCtx) {
         //   jx_max=20. So filler bytes pass the filter and beat real JumpX (count=2) in
         //   the max_by selection.
         //
-        // Correct fix — noise = raw_freq − structural_count:
+        // Correct fix - noise = raw_freq − structural_count:
         //   For real JumpX: all raw occurrences are genuine instructions, so
         //     noise = (9 genuine + 12 AUX-noise) - 9 structural = 12 ≤ jx_max ✓
         //   For LOADN-shaped filler (freq=66, structural≈6):
@@ -3801,7 +3801,7 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // To distinguish GET vs SET, we use CONTEXT-based scoring:
     //   - SETTABLEKS often appears after a VALUE-PRODUCING instruction (DUPCLOSURE,
     //     NEWCLOSURE, MOVE, LOADK, LOADN, LOADB, GETUPVAL) targeting the SAME register
-    //     as the table op's A field — because the produced value is what gets stored.
+    //     as the table op's A field - because the produced value is what gets stored.
     //   - GETTABLEKS often appears with NO such precursor, or the precursor targets a
     //     different register. Also, after GETTABLEKS the A register is typically consumed.
     //
@@ -3825,7 +3825,7 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Bytes we know are AUX-using (so we can detect whether a prev instruction was AUX).
     // For now we just look at direct pc-1 precursors; if that position is an AUX word from
-    // an op at pc-2, this heuristic might double-count — accepted for simplicity.
+    // an op at pc-2, this heuristic might double-count - accepted for simplicity.
 
     // candidates: byte -> (total_hits, settableks_indicator_hits)
     let mut candidates: HashMap<u8, (usize, usize)> = HashMap::new();
@@ -3882,21 +3882,21 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     let settableks_done = ctx.assigned[LuauOpcode::SetTableKS as u8 as usize];
 
     if gettableks_done && !settableks_done {
-        // GETTABLEKS already detected — remaining top candidate is SETTABLEKS
+        // GETTABLEKS already detected - remaining top candidate is SETTABLEKS
         if let Some(&(op, counts)) = sorted.first() {
             if counts.0 >= 2 {
                 ctx.try_assign(op, LuauOpcode::SetTableKS as u8);
             }
         }
     } else if !gettableks_done && settableks_done {
-        // SETTABLEKS already detected — remaining top candidate is GETTABLEKS
+        // SETTABLEKS already detected - remaining top candidate is GETTABLEKS
         if let Some(&(op, counts)) = sorted.first() {
             if counts.0 >= 3 {
                 ctx.try_assign(op, LuauOpcode::GetTableKS as u8);
             }
         }
     } else if !gettableks_done && !settableks_done {
-        // Neither detected — use settableks-ratio to pick. The candidate with the
+        // Neither detected - use settableks-ratio to pick. The candidate with the
         // HIGHER settableks-ratio is SETTABLEKS; the other is GETTABLEKS.
         // We consider only the top 2 candidates by frequency (both must meet minimum).
         if sorted.len() >= 2 && sorted[0].1 .0 >= 3 && sorted[1].1 .0 >= 2 {
@@ -4003,8 +4003,8 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
             // semantics it lands at pc + D + 1.
             //
             // Note what is deliberately NOT tested here. "D != 0" is an equally
-            // clean separator on synthetic corpora — the compiler never emits a
-            // zero-displacement jump — but it misfires badly on real bytecode:
+            // clean separator on synthetic corpora - the compiler never emits a
+            // zero-displacement jump - but it misfires badly on real bytecode:
             // an AUX data word whose upper 16 bits are zero decodes as D == 0, so
             // the test marks every such word against whichever byte its low octet
             // happens to match. On a 314-proto Roblox module that alone pushed the
@@ -4025,7 +4025,7 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
     // because its D is an integer literal rather than a displacement) and the
     // true LOADK byte in 15%. Ranking on absolute conforming counts hands
     // JUMPIFNOT to LOADN regardless, because LOADN is by far the more frequent
-    // opcode — 587 occurrences against 5 across the whole corpus.
+    // opcode - 587 occurrences against 5 across the whole corpus.
     //
     // 5% slack absorbs AUX words that happen to carry the candidate's byte value.
     candidates.retain(|op, _| {
@@ -4038,7 +4038,7 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
     // satisfied, a<max_stack always true) and D = signed literal number
     // (d>0 for positive literals, target = pc+d often in-range for late pc
     // and small d). The existing filter can't discriminate LOADN from
-    // JumpIfNot on structure alone — both trivially pass.
+    // JumpIfNot on structure alone - both trivially pass.
     //
     // Empirical JumpIfNot frequency in Roblox bytecode is 0.3-2% of total
     // instructions. On ModuleScript.luac, the real LOADN byte 0x8C had raw
@@ -4050,7 +4050,7 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
     // (same structural class of bug, sibling detector). The validator
     // `validate_frequency_plausibility` does NOT cap JumpIfNot/JumpIf
     // (they're expected-common ops), and the 3rd-pass unconditional re-run
-    // at opmap.rs:482 would re-claim the byte even if it did — so the cap
+    // at opmap.rs:482 would re-claim the byte even if it did - so the cap
     // MUST live inside `detect_conditional_jumps` itself.
     let cj_freq_cap: u32 = std::cmp::max(20u32, ctx.total_insns / 20);
     candidates.retain(|op, _| ctx.freq[*op as usize] <= cj_freq_cap);
@@ -4061,7 +4061,7 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Deterministic: byte ascending when counts tie (sorted holds &(&u8, &usize)).
     sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     if sorted.len() >= 2 {
-        // Force — conditional jump pattern (A>0, forward target) is reliable
+        // Force - conditional jump pattern (A>0, forward target) is reliable
         if *sorted[0].1 >= 5 {
             ctx.try_assign_force(*sorted[0].0, LuauOpcode::JumpIfNot as u8);
         }
@@ -4069,7 +4069,7 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
             ctx.try_assign_force(*sorted[1].0, LuauOpcode::JumpIf as u8);
         }
     } else if sorted.len() == 1 {
-        // Only one candidate — try as JumpIfNot first (more common), fallback to JumpIf
+        // Only one candidate - try as JumpIfNot first (more common), fallback to JumpIf
         if *sorted[0].1 >= 3 {
             if !ctx.try_assign_force(*sorted[0].0, LuauOpcode::JumpIfNot as u8) {
                 ctx.try_assign_force(*sorted[0].0, LuauOpcode::JumpIf as u8);
@@ -4261,7 +4261,7 @@ fn detect_global_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
                         break;
                     }
                 }
-                // Also check WHOLE-PROTO for fills of R(A) — the canonical NEWTABLE
+                // Also check WHOLE-PROTO for fills of R(A) - the canonical NEWTABLE
                 // module pattern puts fills 50+ instructions away from the creation.
                 if !newtable_like && (i <= 1) {
                     // Only check the proto-start case to avoid O(N^2) cost
@@ -4427,8 +4427,8 @@ fn detect_fastcall2(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// that use R(A) as their target table.
 ///
 /// Algorithm (rewritten 2026-04-10): FORWARD SCAN for fills, with strict shape.
-///   1. For each unmapped op with (c==0, a<max_stack, b<=15) — the hard NEWTABLE
-///      shape constraints — forward-walk the remainder of the proto AUX-aware
+///   1. For each unmapped op with (c==0, a<max_stack, b<=15) - the hard NEWTABLE
+///      shape constraints - forward-walk the remainder of the proto AUX-aware
 ///      and count SETTABLEKS/SETLIST/SETTABLEN instructions with B==A.
 ///   2. Score by:
 ///      - distinct protos (real NEWTABLE appears across many functions)
@@ -4446,14 +4446,14 @@ fn detect_fastcall2(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// instances they have and force-assigns the winner once any byte reaches two.
 /// In a small chunk JUMP occurs once or twice and shares that shape with
 /// FORNPREP and with a JUMPIF on register 0, so the count-based winner is often
-/// the wrong byte — and a wrong assignment costs two slots.
+/// the wrong byte - and a wrong assignment costs two slots.
 ///
 /// This adds a purity-gated path for exactly that case. A byte qualifies only if
 /// EVERY one of its instruction-position occurrences is an `A == 0` forward
 /// in-range jump AND the word immediately after it is the landing site of some
 /// OTHER branch. That last clause is the discriminating one: the Luau compiler
 /// emits no unreachable code, so the instruction following an unconditional jump
-/// must be reachable from elsewhere. Nothing else in the ISA has to satisfy it —
+/// must be reachable from elsewhere. Nothing else in the ISA has to satisfy it -
 /// it is what separates JUMP from an ADDK or a conditional branch that happens
 /// to have `A == 0`.
 ///
@@ -4471,7 +4471,7 @@ fn detect_jump_unconditional_forward(chunk: &Chunk, ctx: &mut DetectCtx) {
         let code = &proto.code;
         let n = code.len();
         // How many words branch to each position. Counted over EVERY word,
-        // including AUX data, which can only ADD phantom landings — that makes
+        // including AUX data, which can only ADD phantom landings - that makes
         // the no-dead-fallthrough test easier to pass, never harder, so the bias
         // is toward recall rather than toward a false positive.
         let mut landings = vec![0u32; n + 2];
@@ -4533,12 +4533,12 @@ fn detect_jump_unconditional_forward(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// by raw count out of a badly degenerate pool. Three additional constraints
 /// make the byte identifiable without needing any of its neighbours mapped:
 ///
-///   * ENCODING PURITY — every occurrence must have `B == 0`, `C == 0` and a
+///   * ENCODING PURITY - every occurrence must have `B == 0`, `C == 0` and a
 ///     valid `A`. One occurrence with a nonzero B or C disqualifies the byte.
-///   * SCOPE PURITY — every occurrence must sit in a proto that has at least one
+///   * SCOPE PURITY - every occurrence must sit in a proto that has at least one
 ///     child proto with upvalues. This is read straight out of the container, so
 ///     unlike the rest of this family it has no bootstrap dependency at all.
-///   * ANCHOR — at least one occurrence is immediately followed by a scope
+///   * ANCHOR - at least one occurrence is immediately followed by a scope
 ///     terminator (RETURN / JUMPBACK / FORNLOOP / FORGLOOP), which is where the
 ///     compiler closes upvalues.
 ///
@@ -4548,7 +4548,7 @@ fn detect_jump_unconditional_forward(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///
 /// The anchor also rejects an occurrence whose PRECEDING word is a plausible
 /// in-proto AD jump. A comparison jump's AUX word is the right-hand register
-/// index, so it decodes as `A=reg, B=0, C=0` — a perfect CLOSEUPVALS impostor —
+/// index, so it decodes as `A=reg, B=0, C=0` - a perfect CLOSEUPVALS impostor -
 /// and the comparison-jump family is frequently unmapped at this point, so those
 /// AUX words are not skipped by the walk.
 ///
@@ -4643,7 +4643,7 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
         with_fills: usize,           // number of candidate sites with ≥1 fill
         total_fills: usize,          // sum of fills across all sites
         nonempty_hints: usize,       // sites where b>0 or aux>0
-        strict_hint_sites: usize,    // sites where b>0 (b=log2 hash hint — "real" hint)
+        strict_hint_sites: usize,    // sites where b>0 (b=log2 hash hint - "real" hint)
         proto_start: usize,          // sites where pc<=1 (proto-start module pattern)
         first_in_proto_sites: usize, // sites that are the first unmapped candidate in their proto
         distinct_protos: std::collections::HashSet<usize>,
@@ -4655,7 +4655,7 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
         let ms = proto.max_stack_size;
         let mut i = 0usize;
         // Track whether any candidate site has been encountered yet in this proto.
-        // The FIRST candidate site — after skipping mapped prelude — gets a bonus
+        // The FIRST candidate site - after skipping mapped prelude - gets a bonus
         // that makes Path C (single-proto strict-hint) fire for module patterns
         // where NEWTABLE may be preceded by a mapped NAMECALL/GETIMPORT/etc.
         let mut first_candidate_seen = false;
@@ -4686,7 +4686,7 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
             let aux = if i + 1 < code.len() { code[i + 1] } else { 0 };
             // AUX (array-size hint) should also be small for typical tables.
-            // Accept up to 65535 (64K entries — generous upper bound).
+            // Accept up to 65535 (64K entries - generous upper bound).
             if aux > 65535 {
                 i += 1;
                 continue;
@@ -4769,7 +4769,7 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
     //   - nonempty_hints * 2: mild tiebreaker
     //   - proto_start * 5: module pattern bonus
     //
-    // Candidates with with_fills == 0 are HARD-EXCLUDED from ranking — no matter
+    // Candidates with with_fills == 0 are HARD-EXCLUDED from ranking - no matter
     // how often the byte appears, if nothing ever fills the "table" it allocates,
     // it is not a table-creator. AD jumps with b > 15 are already excluded by
     // the shape filter above.
@@ -4791,17 +4791,17 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Winner selection: prefer UNMAPPED over WRONG. Wrong assignments poison the
     // cache. A candidate is a "passer" only when at least one of these is true:
     //
-    //   Path A — Cross-proto fill: the byte has at least one confirmed write-
+    //   Path A - Cross-proto fill: the byte has at least one confirmed write-
     //     then-fill chain AND the byte appears as a NEWTABLE shape in at least
     //     3 distinct protos. Real NEWTABLE is used across many functions; pure
     //     noise/coincidence won't span 3+ protos while also having a fill.
     //     distinct_protos >= 3 && with_fills >= 1
     //
-    //   Path B — Dominance: the byte is widely used across protos AND has at
+    //   Path B - Dominance: the byte is widely used across protos AND has at
     //     least one confirmed fill chain. This is the large-module fallback.
     //     distinct_protos >= 8 && total >= 10 && with_fills >= 1
     //
-    //   Path C — Isolated-module strict hint: this byte is the first candidate
+    //   Path C - Isolated-module strict hint: this byte is the first candidate
     //     in its proto AND has a real b>0 log2 hash hint AND has ≥3 fills of
     //     its A register. Catches single-file module tables where dominance is
     //     impossible (only one proto) but the shape is unambiguous. All three
@@ -4813,7 +4813,7 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
     //
     // Acceptance rules:
     //   1. Iterate ranked, skipping candidates that fail ALL paths.
-    //   2. The first passer is the winner — but only if its score is ≥ 2× the
+    //   2. The first passer is the winner - but only if its score is ≥ 2× the
     //      next passer (clear_margin) and no instance of this byte appears as
     //      an AD backward jump (d < 0), which would indicate JumpBack/ForGLoop
     //      /ForNLoop masquerading as NEWTABLE.
@@ -4918,7 +4918,7 @@ fn detect_setlist(chunk: &Chunk, ctx: &mut DetectCtx) {
             let b = insn_b(insn);
             let aux = proto.code[i + 1];
             // SETLIST: A < max_stack, B >= A, C is count (0=vararg), AUX is table offset (often 0 or 1).
-            // (C is a u8, so it is always <= 255 — no explicit upper bound needed.)
+            // (C is a u8, so it is always <= 255 - no explicit upper bound needed.)
             if a < proto.max_stack_size && b < proto.max_stack_size && aux <= 1024 {
                 // Check if there's a NEWTABLE or DUPTABLE before this
                 let mut has_table_create = false;
@@ -5147,7 +5147,7 @@ fn detect_gettable_settable(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    // GETTABLE/SETTABLE are less common than GETTABLEKS/SETTABLEKS — cap frequency.
+    // GETTABLE/SETTABLE are less common than GETTABLEKS/SETTABLEKS - cap frequency.
     // EXCLUDE candidates with 100% c==0 (LENGTH signature) and also candidates
     // where c==0 is ≥ 80% of hits (likely LENGTH / NOT / MINUS).
     let max_table_freq = if ctx.total_insns > 100 {
@@ -5183,12 +5183,12 @@ fn detect_gettable_settable(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// the older `(aux & 0xFF) < max_stack` check, which would also match any next
 /// instruction that happens to start with a register-sized byte.
 ///
-/// Target computation uses `i + d + 1` (the Luau VM jump semantics — PC is advanced
+/// Target computation uses `i + d + 1` (the Luau VM jump semantics - PC is advanced
 /// past the current instruction before D is added). Using `i + d` would be off-by-one
 /// and could wrongly accept out-of-bound jumps as valid.
 fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut candidates: HashMap<u8, usize> = HashMap::new();
-    // Boolean-materialisation sites per candidate byte — see the T/F split below.
+    // Boolean-materialisation sites per candidate byte - see the T/F split below.
     let mut bool_mat: HashMap<u8, usize> = HashMap::new();
     // Sites where A == AUX, i.e. the instruction compares a register with
     // itself. Counted separately and NOT credited as candidate evidence: in
@@ -5198,7 +5198,7 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     //
     // Do not escalate this into a rejection rule. Dropping any byte that has a
     // single A == AUX site scores +18 byte-slots across seven corpus seeds and
-    // is WRONG: `if x ~= x then` — the standard NaN test — compiles to exactly
+    // is WRONG: `if x ~= x then` - the standard NaN test - compiles to exactly
     // `JUMPIFEQ Rn Rn` (verified against luau-compile v6), so one NaN guard
     // anywhere in a module would discard a genuine comparison byte along with
     // every real site on it. All of that +18 comes from disqualifying bytes
@@ -5206,13 +5206,13 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     // real NaN guard produces. Discounting the sites keeps the sound part of
     // the signal (+4 slots, four of seven seeds, none worse) and none of the
     // hazard. Neither corpus nor the real Roblox module contains a NaN guard,
-    // so neither can measure this — hence the compiler check rather than a
+    // so neither can measure this - hence the compiler check rather than a
     // score.
     let mut self_cmp: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
         let ms = proto.max_stack_size as u32;
         // Walk TRUE instruction positions, skipping AUX words of already-mapped
-        // AUX-bearing opcodes — without this, an AUX word whose low byte is an
+        // AUX-bearing opcodes - without this, an AUX word whose low byte is an
         // unmapped shuffled-byte value (e.g. 0xFF inside a LOADK constant index)
         // wrongly accumulates JumpIfEq candidates, stealing the slot from the
         // real comparison-jump byte. Mirrors detect_jumpxeq below.
@@ -5260,7 +5260,7 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
                 // Detected MAP-FREE: the two LOADBs are recognised by sharing an
                 // unknown-but-identical opcode byte plus the 0/+1 then 1/0 operand
                 // signature. Only the jump-if-TRUE form of an operator can appear
-                // here — the compiler emits a NOT-variant solely for the
+                // here - the compiler emits a NOT-variant solely for the
                 // "skip the block when the condition is false" role, and a
                 // source-level `not` is applied afterwards by the NOT opcode
                 // rather than by flipping the branch. So a byte with any site
@@ -5282,7 +5282,7 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
                 // `repeat ... until cond` puts a second jump-if-TRUE form on
                 // record. The guard LEAVES the loop when the condition holds,
                 // so it jumps forward over the backward jump that closes the
-                // loop — the same "true means take the branch" polarity the
+                // loop - the same "true means take the branch" polarity the
                 // boolean-materialisation site above detects, reached by a
                 // different shape:
                 //
@@ -5315,7 +5315,7 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
             i += 1;
         }
     }
-    // Comparison jumps are individually uncommon — cap at 5% of total instructions each
+    // Comparison jumps are individually uncommon - cap at 5% of total instructions each
     let max_cmp_freq = if ctx.total_insns > 100 {
         (ctx.total_insns / 20) as usize
     } else {
@@ -5354,7 +5354,7 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     // is. Ranking by raw frequency against one fixed list is a positional guess:
     // whichever branch the program happens to use most is handed JumpIfEq. On the
     // `comparisons(a, b)` probe in real Roblox bytecode that mislabels the most
-    // frequent branch — a plain `a < b` reads back as `a ~= b`.
+    // frequent branch - a plain `a < b` reads back as `a ~= b`.
     //
     // Split the candidates on the one axis that IS recoverable from structure:
     // whether the byte was ever used to materialise a boolean (see `bool_mat`).
@@ -5381,7 +5381,7 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Combined order for anything the split could not place. This pass is NOT
     // optional: the two lists hold four entries each, so one class can run dry
     // while the other has spare capacity, and a comparison byte left unmapped
-    // here is handed straight to detect_newtable — which mistakes an unmapped AD
+    // here is handed straight to detect_newtable - which mistakes an unmapped AD
     // branch for a NEWTABLE candidate. Consuming the same number of candidate
     // bytes as the old single list keeps that input unchanged.
     const FALLBACK_ORDER: [LuauOpcode; 6] = [
@@ -5441,7 +5441,7 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///   any instruction whose low word is 0 or 1), still require `hits >= 2` to
 ///   avoid stealing LOADK / MOVE bytes whose "next word" happens to be tiny.
 ///   (Attempted `hits >= 1` in Phase 4 regressed JumpXEqKNil 45→42 and
-///   JumpXEqKB 2→0 while only gaining 1 entry for JumpXEqKS — NOT worth it.)
+///   JumpXEqKB 2→0 while only gaining 1 entry for JumpXEqKS - NOT worth it.)
 fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Per-opcode counters: (matching_hits, total_hits_as_jumpxeq_candidate)
     let mut str_cand: HashMap<u8, (usize, usize)> = HashMap::new();
@@ -5452,7 +5452,7 @@ fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         // Walk TRUE instruction positions, skipping AUX words of known opcodes.
         // This prevents AUX data (e.g. GETIMPORT's 32-bit constant index) from
-        // being treated as potential JumpXEqK* instructions — their low byte might
+        // being treated as potential JumpXEqK* instructions - their low byte might
         // coincide with the real ForGLoopINext (Deprecated61) byte and accumulate
         // false JumpXEqKB hits (since aux_low31 <= 1 is very permissive).
         let mut i = 0usize;
@@ -5630,11 +5630,11 @@ fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
 }
 
 /// JUMPBACK: AD format, D < 0 (backwards jump)
-/// Note: A is typically 0 but we don't require it — just check D < 0 and valid target
+/// Note: A is typically 0 but we don't require it - just check D < 0 and valid target
 ///
 /// VM jump target is `pc + d + 1`, which must be a valid (non-negative) PC.
 /// Threshold lowered from `count >= 3` to `count >= 1`: a single backward jump
-/// with an in-bounds target is a very strong signal — there is no other AD
+/// with an in-bounds target is a very strong signal - there is no other AD
 /// opcode that uses a *negative* D field, so false positives are effectively
 /// impossible (excluded only by A-field or AUX constraints, which we don't
 /// apply here because the D-sign check alone is already discriminating).
@@ -6004,7 +6004,7 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
     // A single matching instruction is not evidence: this detector FORCE-assigns,
     // and MOVE's shape (A,B registers, C=0) is shared by LOADK, GETVARARGS,
     // GETUPVAL and the unary ops. On a short script that contains no MOVE at all
-    // — common; MOVE is absent from 7 of the 47 canonical corpus programs — a
+    // - common; MOVE is absent from 7 of the 47 canonical corpus programs - a
     // lone LOADK would otherwise be force-labelled MOVE and the real LOADK left
     // homeless. Require at least two occurrences before claiming the byte.
     let min_count: usize = if ctx.total_insns > 1000 {
@@ -6030,8 +6030,8 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
         // MOVE's A and B are both register indices and its C is unused, so EVERY
         // occurrence of the real MOVE byte satisfies A,B < max_stack_size and
         // C == 0. LOADN is AD-format with D = an integer literal; a small
-        // non-negative literal decodes as B = literal, C = 0 — exactly the shape
-        // scored above — and LOADN is both more frequent than MOVE and present in
+        // non-negative literal decodes as B = literal, C = 0 - exactly the shape
+        // scored above - and LOADN is both more frequent than MOVE and present in
         // more protos, so absolute counts favour it. Nothing else here separates
         // the two.
         //
@@ -6040,7 +6040,7 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
         // true MOVE byte satisfies the full shape in 262/262 occurrences and the
         // true LOADN byte in 407/587 (69%); on a 314-proto Roblox module the true
         // MOVE byte scored 454/454. Testing the whole shape over EVERY occurrence
-        // — rather than the register window over the surviving ones — is what
+        // - rather than the register window over the surviving ones - is what
         // makes the ratio meaningful.
         //
         // 5% slack absorbs AUX words that happen to carry this byte value.
@@ -6061,7 +6061,7 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
         // distinction from GETUPVAL, but a 1.5x multiplier does not enforce it:
         // MOVE is the highest-frequency instruction, so the raw `total` term
         // lets a byte win outright while never once appearing in an
-        // upvalue-free proto — which is precisely what GETUPVAL cannot avoid
+        // upvalue-free proto - which is precisely what GETUPVAL cannot avoid
         // and MOVE cannot do.
         //
         // Measured on the v7 CoreGui set (1880 files, no measured permutation
@@ -6088,9 +6088,9 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
         // `MOVE Rn, Rn` is a no-op the Luau compiler never emits, so it is
         // tempting to DISQUALIFY any candidate with self-moves rather than
         // merely decline to reward it. It correctly rejects both bytes that
-        // stole this slot in CameraModule — CAPTURE `ABC(type, id, 0)` reads
+        // stole this slot in CameraModule - CAPTURE `ABC(type, id, 0)` reads
         // as `MOVE R{type}, R{id}`, and GETUPVAL's B is an upvalue index, not
-        // a register — and it cut semantic defects corpus-wide by 72.
+        // a register - and it cut semantic defects corpus-wide by 72.
         //
         // But it cost 4 files on the compile gate (600 -> 596). The compile
         // gate is decided by the Luau compiler and cannot be blunted by a
@@ -6113,14 +6113,14 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
         sb.cmp(&sa).then_with(|| a.0.cmp(&b.0))
     });
     if let Some(&(op, _, _)) = verified.first() {
-        // Force assignment — C=0-for-all-instances + high frequency is a very strong discriminator
+        // Force assignment - C=0-for-all-instances + high frequency is a very strong discriminator
         ctx.try_assign_force(op, LuauOpcode::Move as u8);
     }
 }
 
 /// Sequence-based arithmetic detector.
 ///
-/// Detects arithmetic ladders — sequences of 5+ consecutive ABC instructions where:
+/// Detects arithmetic ladders - sequences of 5+ consecutive ABC instructions where:
 ///   - A is monotonically increasing by 1 (each inst targets the next register)
 ///   - B is identical across all instructions (shared left operand)
 ///   - C is consistent: either always the SAME register, OR always a (possibly varying)
@@ -6143,7 +6143,7 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// `detect_arith_sequence` looks for a monotonic-A run, which compound
 /// assignment never produces: `n += 1; n -= 2; n *= 3; n /= 4` writes the SAME
 /// register every time, so A == B == r throughout and the run length under the
-/// monotonic test is 1. `detect_arithmetic_k` cannot see these either — each op
+/// monotonic test is 1. `detect_arithmetic_k` cannot see these either - each op
 /// occurs once or twice, far below its `count >= 3` floor. The ladder itself is
 /// the only evidence: consecutive words, one register, distinct opcode bytes,
 /// every C indexing a Number.
@@ -6329,7 +6329,7 @@ fn detect_arith_sequence(chunk: &Chunk, ctx: &mut DetectCtx) {
                 }
             }
 
-            // If no anchor and sequence length < 7, too risky — skip
+            // If no anchor and sequence length < 7, too risky - skip
             // If no anchor but sequence is maximal (7 distinct bytes), assume it starts at 0
             let base = match anchor_offset {
                 Some(off) => off,
@@ -6391,7 +6391,7 @@ fn detect_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    // Arithmetic ops are individually uncommon — each typically < 5% of instructions.
+    // Arithmetic ops are individually uncommon - each typically < 5% of instructions.
     // Filter out candidates with suspiciously high frequency (likely CALL, GETTABLE, etc.)
     // Be stricter: 3% instead of 10% to avoid false positives
     let max_arith_freq = if ctx.total_insns > 100 {
@@ -6431,7 +6431,7 @@ fn detect_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 }
 
-/// MODK together with the JUMPXEQKN that tests its result — a parity pair.
+/// MODK together with the JUMPXEQKN that tests its result - a parity pair.
 ///
 /// MODK is unreachable by frequency: it appears once or twice per script, far
 /// under detect_arithmetic_k's `count >= 3` floor, and it is byte-identical in
@@ -6439,7 +6439,7 @@ fn detect_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// a VM invariant on the value rather than the encoding: `x % k` always lands in
 /// `[0, |k|)`. So a compare-against-constant that immediately follows a reg-K
 /// arithmetic on the SAME destination register, whose comparand lies inside that
-/// range, is a modulo fingerprint — the `if n % 7 == 3` idiom.
+/// range, is a modulo fingerprint - the `if n % 7 == 3` idiom.
 ///
 /// Both halves are claimed together because neither is separable alone, and the
 /// pair is claimed BEFORE detect_comparison_jumps_aux: in the parity-test files
@@ -6578,8 +6578,8 @@ fn detect_arithmetic_k(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         let code = &proto.code;
         // Walk TRUE instruction positions, skipping the AUX word of an
-        // already-mapped AUX-bearing opcode. An AUX word is arbitrary data —
-        // a constant index, a register, an import path — so its low byte is
+        // already-mapped AUX-bearing opcode. An AUX word is arbitrary data -
+        // a constant index, a register, an import path - so its low byte is
         // some unrelated value, and reading it as an instruction credits
         // whatever byte that happens to be with an arithmetic-K sighting.
         // The shape being matched here is weak enough for that to matter: the
@@ -6589,7 +6589,7 @@ fn detect_arithmetic_k(chunk: &Chunk, ctx: &mut DetectCtx) {
         //
         // Worth +2 correct byte-slots across seven permutation seeds (two seeds
         // better, none worse) and, more usefully, it stops this detector
-        // manufacturing votes for bytes a file does not contain — the ballots
+        // manufacturing votes for bytes a file does not contain - the ballots
         // in parser::consensus are only as good as the evidence behind them.
         // The real Roblox module's opcode map is unchanged by it.
         let mut i = 0usize;
@@ -6617,7 +6617,7 @@ fn detect_arithmetic_k(chunk: &Chunk, ctx: &mut DetectCtx) {
             i += 1;
         }
     }
-    // ArithK ops are individually uncommon — cap at 10% of total instructions
+    // ArithK ops are individually uncommon - cap at 10% of total instructions
     let max_arithk_freq = if ctx.total_insns > 100 {
         ctx.total_insns / 10
     } else {
@@ -6738,7 +6738,7 @@ fn detect_register_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // Register arithmetic ops are individually uncommon — each typically < 5% of instructions.
+    // Register arithmetic ops are individually uncommon - each typically < 5% of instructions.
     let max_arith_freq = if ctx.total_insns > 100 {
         ctx.total_insns / 30
     } else {
@@ -6816,7 +6816,7 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Then after collecting, score each candidate by how many instances have
     // "real unary" context: target register consumed by a later arithmetic or
     // comparison op, OR source register produced by an earlier numeric-loading
-    // op. Candidates with no such context are rejected — much safer than
+    // op. Candidates with no such context are rejected - much safer than
     // assigning MINUS/NOT blindly and corrupting module-level registers when
     // the real MINUS byte has zero usage in a given script.
     let mut instances: HashMap<u8, Vec<(usize, usize, u8, u8)>> = HashMap::new();
@@ -6835,7 +6835,7 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // STRICT numeric consumers — ops where a register input is guaranteed
+    // STRICT numeric consumers - ops where a register input is guaranteed
     // to be used as a NUMBER. Do NOT include SetTableKS (uses A as table),
     // Return (just reads registers), Concat (string), or comparison jumps
     // (those can compare any type). Only pure arithmetic ops qualify.
@@ -6912,7 +6912,7 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
         scored.push((op, total, ctx_hits));
     }
 
-    // Unary ops are rare — typically < 5% of instructions
+    // Unary ops are rare - typically < 5% of instructions
     let max_unary_freq = if ctx.total_insns > 100 {
         ctx.total_insns / 20
     } else {
@@ -6925,7 +6925,7 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     //   (3) ctx_hits >= 2 (at least two independent confirmations)
     //   (4) ctx_hits * 2 >= total (majority of instances show real context)
     // A byte that fails the context check is almost certainly a misdetection
-    // and must not be assigned to MINUS/NOT — better to leave unmapped than
+    // and must not be assigned to MINUS/NOT - better to leave unmapped than
     // to corrupt output with `(-tbl).field = ...` patterns.
     let mut viable: Vec<(u8, usize, usize)> = scored
         .into_iter()
@@ -6947,7 +6947,7 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     });
 
     // Try to assign NOT and MINUS (in that order, as MINUS is slightly rarer).
-    // Don't assign LENGTH here — let detect_unary_ops handle that.
+    // Don't assign LENGTH here - let detect_unary_ops handle that.
     let unary_ops = [LuauOpcode::Not, LuauOpcode::Minus];
     let mut std_idx = 0;
     for &(op, _total, _hits) in viable.iter() {
@@ -7049,14 +7049,14 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// shot. We do NOT assign NOT or MINUS here: `detect_unary_not_minus` already
 /// applies context validation (numeric consumers + viable path), and if it
 /// declined to assign them, picking from raw frequency here would silently
-/// overwrite with the wrong byte — which is exactly how 0xF6 was getting tagged
+/// overwrite with the wrong byte - which is exactly how 0xF6 was getting tagged
 /// as MINUS on the ground-truth ModuleScript when the real MINUS is 0x39.
 ///
 /// LENGTH is a slightly weaker case because its result is always numeric AND
-/// it's commonly used on strings/tables — we confirm the result register R(A)
+/// it's commonly used on strings/tables - we confirm the result register R(A)
 /// is consumed by a numeric sink (arithmetic, comparison, numeric-for prep,
 /// FASTCALL builtin argument) within 8 instructions. Without that confirmation,
-/// we leave it unmapped — following the "prefer UNMAPPED over WRONG" rule.
+/// we leave it unmapped - following the "prefer UNMAPPED over WRONG" rule.
 fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // First ensure MOVE, GETUPVAL, SETUPVAL are mapped to avoid false positives.
     let move_mapped = ctx.find_shuffled(LuauOpcode::Move as u8).is_some();
@@ -7065,7 +7065,7 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
         return;
     }
 
-    // Skip entirely if LENGTH is already mapped — nothing to do.
+    // Skip entirely if LENGTH is already mapped - nothing to do.
     if ctx.assigned[LuauOpcode::Length as usize] {
         return;
     }
@@ -7138,7 +7138,7 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // Cap on frequency — LENGTH is rarely more than ~2% of all instructions.
+    // Cap on frequency - LENGTH is rarely more than ~2% of all instructions.
     let max_length_freq = if ctx.total_insns > 100 {
         ctx.total_insns / 50
     } else {
@@ -7146,7 +7146,7 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     };
 
     // Gate: total >= 3, ctx_hits >= 2, ctx_hits*2 >= total, within frequency cap.
-    // These are the same constraints detect_unary_not_minus applies — a byte
+    // These are the same constraints detect_unary_not_minus applies - a byte
     // that clears them is almost certainly a real unary op.
     let mut viable: Vec<(u8, usize, usize)> = candidates
         .iter()
@@ -7190,7 +7190,7 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
         .collect();
     rare.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
-    // Only assign from a small pool — more than 2 rare candidates means we
+    // Only assign from a small pool - more than 2 rare candidates means we
     // can't tell LENGTH apart from other unmapped single-instance ops.
     if rare.len() <= 2 {
         if let Some(&(op, _, _)) = rare.first() {
@@ -7255,7 +7255,7 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
         return;
     }
 
-    // Broader consumer set than detect_unary_ops — LENGTH results are commonly
+    // Broader consumer set than detect_unary_ops - LENGTH results are commonly
     // used in comparisons (`if #t > 0`), passed to calls (`foo(#t)`), or returned.
     let consumer_ops: &[LuauOpcode] = &[
         // Arithmetic (standard LENGTH consumers)
@@ -7405,7 +7405,7 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// `detect_unary_not_minus` and `detect_unary_ops` scan only 8 instructions
 /// ahead of an ABC-unary-shaped candidate looking for a numeric consumer of
 /// R(A). That window is insufficient for patterns like ModuleScript.luac's
-/// `M.logical` — a MINUS at pc=0 whose result feeds a JumpIfLE at pc=10 after
+/// `M.logical` - a MINUS at pc=0 whose result feeds a JumpIfLE at pc=10 after
 /// intervening LENGTH/NOT/AND/OR/ANDK/ORK (the `return notx or (neg < len)`
 /// expression).
 ///
@@ -7417,14 +7417,14 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///   (R(A) isn't written by a preceding instruction). This captures the
 ///   "fresh-register unary result" signature.
 /// - B < num_params (source register is a function parameter), so we know
-///   the source is a real value at runtime — not a throwaway temporary.
+///   the source is a real value at runtime - not a throwaway temporary.
 /// - Source register R(B) must NOT be written later between the unary and
 ///   its consumer (the consumer sees the unary result, not a re-assign).
 ///
 /// Targets: Not (50), Minus (51), Length (52). Runs AFTER the core unary
 /// detectors so it only fires when they declined.
 ///
-/// Currently unused — kept for future refinement. When enabled, even with
+/// Currently unused - kept for future refinement. When enabled, even with
 /// the structural guards the fixed MINUS/NOT/LENGTH assignment order mis-
 /// paired real bytes on small modules (ModuleScript.luac put NOT at the byte
 /// that actually is MINUS). Re-enabling requires per-opcode structural
@@ -7516,7 +7516,7 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
         return;
     }
 
-    // Frequency cap: unary ops are rare — strictly < 2% of all instructions.
+    // Frequency cap: unary ops are rare - strictly < 2% of all instructions.
     let max_freq: u32 = if ctx.total_insns > 100 {
         ctx.total_insns / 50
     } else {
@@ -7531,7 +7531,7 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
             let insn = code[pc];
             let op = insn_op(insn);
             let a = insn_a(insn);
-            // Treat any unmapped byte as "may write" — conservative.
+            // Treat any unmapped byte as "may write" - conservative.
             if !ctx.is_mapped(op) {
                 if a == r {
                     return true;
@@ -7684,7 +7684,7 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
         eprintln!("[B44B unary] consumer_bytes: {:?}", numeric_consumer_bytes);
     }
 
-    // Bail if more than 3 viable bytes — we can't reliably distinguish NOT / MINUS / LENGTH
+    // Bail if more than 3 viable bytes - we can't reliably distinguish NOT / MINUS / LENGTH
     // from each other when many bytes share the pattern.
     if viable.len() > 3 {
         return;
@@ -7722,7 +7722,7 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///   2. Target PC `pc + d + 1` is in-bounds AND within 6 PCs.
 ///   3. Body (pc+2 .. target_pc) contains a mapped RETURN.
 ///   4. AUX word is EXACTLY 0x00000000 (→ KNil) or EXACTLY 0x00000001 (→ KB).
-///      The full 32-bit word must match — upper bits being set indicates a
+///      The full 32-bit word must match - upper bits being set indicates a
 ///      different AUX format (e.g., register-comparison AUX with NOT flag).
 ///   5. The byte appears AT MOST 2 times across the whole chunk at
 ///      instruction positions. A higher-frequency byte is almost certainly
@@ -7837,7 +7837,7 @@ fn detect_xeq_single_hit_return_target(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // If more than 2 bytes are KNil candidates, we can't pick reliably — bail
+    // If more than 2 bytes are KNil candidates, we can't pick reliably - bail
     // on that bucket. Same for KB.
     if knil_cands.len() <= 2 && !ctx.assigned[LuauOpcode::JumpXEqKNil as usize] {
         if let Some(&op) = knil_cands.first() {
@@ -7948,7 +7948,7 @@ fn detect_getvarargs(chunk: &Chunk, ctx: &mut DetectCtx) {
 
 /// Sites where an unmapped byte in a vararg proto is immediately followed by a
 /// multret RETURN (B == 0) or a multret CALL (B == 0) based at the register the
-/// candidate just filled — i.e. `return ...` and `f(...)`.
+/// candidate just filled - i.e. `return ...` and `f(...)`.
 ///
 /// This is the positive half of GETVARARGS detection. The look-alikes cannot
 /// reach it: `return nil` compiles to LOADNIL plus a FIXED-count RETURN (B == 2),
@@ -7989,7 +7989,7 @@ fn getvarargs_multret_sites(chunk: &Chunk, ctx: &DetectCtx) -> HashMap<u8, usize
 /// GETVARARGS rescue for protos holding exactly ONE `...` expansion.
 ///
 /// The `count >= 2` gate above deliberately protects the shared degenerate
-/// (A, B, C=0) pool — LOADNIL, LOADB and CLOSEUPVALS have the same shape, and in
+/// (A, B, C=0) pool - LOADNIL, LOADB and CLOSEUPVALS have the same shape, and in
 /// an all-vararg chunk the "appears only in vararg protos" filter separates
 /// nothing. That gate also loses every file whose sole GETVARARGS is a bare
 /// `return ...` or `f(...)` forward.
@@ -8004,7 +8004,7 @@ fn detect_getvarargs_single_multret(chunk: &Chunk, ctx: &mut DetectCtx) {
         return;
     }
     let sites = getvarargs_multret_sites(chunk, ctx);
-    // Two different bytes both look like the sole GETVARARGS — no way to choose,
+    // Two different bytes both look like the sole GETVARARGS - no way to choose,
     // so claim neither.
     if sites.len() != 1 {
         return;
@@ -8200,7 +8200,7 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
 }
 
 /// FASTCALL (base): A=builtin_id, B=0 (unused), C=jump offset to CALL. No AUX word.
-/// The critical differentiator is B=0 — FASTCALL1 has B=arg register, FASTCALL2/2K/3 have AUX.
+/// The critical differentiator is B=0 - FASTCALL1 has B=arg register, FASTCALL2/2K/3 have AUX.
 fn detect_fastcall(chunk: &Chunk, ctx: &mut DetectCtx) {
     let call_shuffled = match ctx.find_shuffled(LuauOpcode::Call as u8) {
         Some(op) => op,
@@ -8285,7 +8285,7 @@ fn detect_idivk(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    // IDivK is rare — cap at 2% of total instructions
+    // IDivK is rare - cap at 2% of total instructions
     let max_idivk_freq = if ctx.total_insns > 100 {
         (ctx.total_insns / 50) as usize
     } else {
@@ -8319,7 +8319,7 @@ fn validate_frequency_plausibility(_chunk: &Chunk, ctx: &mut DetectCtx) {
         }
         if ctx.locked[shuffled as usize] {
             continue;
-        } // cache-seeded — authoritative
+        } // cache-seeded - authoritative
         let freq = ctx.freq[shuffled as usize];
         let pct = freq * 1000 / ctx.total_insns; // per-mille (0.1%)
 
@@ -8358,7 +8358,7 @@ fn validate_frequency_plausibility(_chunk: &Chunk, ctx: &mut DetectCtx) {
             LuauOpcode::Call | LuauOpcode::Return | LuauOpcode::Move => {
                 // These should each be at least 1% of instructions
                 // But don't unassign if based on strong detectors (tier 1-3)
-                false // Don't unassign common ops — they were detected by strong detectors
+                false // Don't unassign common ops - they were detected by strong detectors
             }
             _ => false,
         };
@@ -8387,7 +8387,7 @@ fn validate_aux_alignment(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
         if ctx.locked[shuffled as usize] {
             continue;
-        } // cache-seeded — authoritative
+        } // cache-seeded - authoritative
         let op = LuauOpcode::from_u8(standard);
         if !op.has_aux() {
             continue;
@@ -8406,8 +8406,8 @@ fn validate_aux_alignment(chunk: &Chunk, ctx: &mut DetectCtx) {
                     let aux_word = proto.code[i + 1];
                     // A word below 256 has EVERY operand field zero (`OP 0,0,0`,
                     // or `OP A=0 D=0`). That is what a small ordinal AUX looks
-                    // like — SETLIST's 1-based start index, a comparison jump's
-                    // right-hand register, NEWTABLE's array-size hint — and it
+                    // like - SETLIST's 1-based start index, a comparison jump's
+                    // right-hand register, NEWTABLE's array-size hint - and it
                     // is not a shape the compiler emits as a standalone
                     // instruction mid-stream. Counting those as "looks like an
                     // instruction" made this check fire on correct mappings
@@ -8431,7 +8431,7 @@ fn validate_aux_alignment(chunk: &Chunk, ctx: &mut DetectCtx) {
         // expected base rate, this mapping is probably wrong.
         // Base rate: ~mapped_count/256 of random bytes will match a mapped opcode.
         // But AUX data (string/constant indices) clusters in the low range (0-83),
-        // so the effective base rate is much higher — often 60-80%.
+        // so the effective base rate is much higher - often 60-80%.
         // Only reject when the rate is very high AND well above the base rate.
         let mapped_count = ctx.map.iter().filter(|&&v| v != 255).count() as u32;
         let base_rate_pct = mapped_count * 100 / 256; // expected % by chance
@@ -8468,7 +8468,7 @@ fn detect_elimination_pass(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // NOP and BREAK are very rare in compiled bytecode — map the rarest unmapped opcodes
+    // NOP and BREAK are very rare in compiled bytecode - map the rarest unmapped opcodes
     let remaining_nop = !ctx.assigned[LuauOpcode::Nop as usize];
     let remaining_break = !ctx.assigned[LuauOpcode::Break as usize];
     let remaining_coverage = !ctx.assigned[LuauOpcode::Coverage as usize];
@@ -8505,7 +8505,7 @@ fn detect_elimination_pass(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///
 /// Threshold lowered from `count >= 2` to `count >= 1`: requiring the CALL to
 /// land exactly at `pc + c + 1` AND a valid value-type constant at AUX is an
-/// extremely strong joint signal — a single match is effectively impossible to
+/// extremely strong joint signal - a single match is effectively impossible to
 /// fake from random bytecode.
 fn detect_fastcall2k(chunk: &Chunk, ctx: &mut DetectCtx) {
     let call_shuffled = match ctx.find_shuffled(LuauOpcode::Call as u8) {
@@ -8601,14 +8601,14 @@ fn detect_fastcall3(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// Roblox native bitwise operator detection.
 ///
 /// Roblox Luau added native bitwise ops beyond canonical 83 (FastCall3):
-///   Band (84): A = B & C  — ABC format, both B and C are registers
-///   Bor  (85): A = B | C  — ABC format
-///   Bxor (86): A = B ~ C  — ABC format (XOR)
-///   Bnot (87): A = ~B     — ABC format, C always 0 (unary)
-///   Shl  (88): A = B << C — ABC format
-///   Shr  (89): A = B >> C — ABC format
-///   Bandk(90): A = B & K(C) — ABC format, C is constant index
-///   Bork (91): A = B | K(C) — ABC format, C is constant index
+///   Band (84): A = B & C  - ABC format, both B and C are registers
+///   Bor  (85): A = B | C  - ABC format
+///   Bxor (86): A = B ~ C  - ABC format (XOR)
+///   Bnot (87): A = ~B     - ABC format, C always 0 (unary)
+///   Shl  (88): A = B << C - ABC format
+///   Shr  (89): A = B >> C - ABC format
+///   Bandk(90): A = B & K(C) - ABC format, C is constant index
+///   Bork (91): A = B | K(C) - ABC format, C is constant index
 ///
 /// Detection strategy: scan all instruction positions (AUX-aware) and for each
 /// unmapped byte compute: c_zero ratio (→ unary group), c_const ratio (→ K group),
@@ -8617,20 +8617,20 @@ fn detect_fastcall3(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///
 /// Requires all 6 standard arithmetic ops to be mapped first (same ABC format).
 fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
-    // DISABLED — this pass invents opcodes that are not in the bytecode.
+    // DISABLED - this pass invents opcodes that are not in the bytecode.
     //
     // Luau source has no bitwise operators. `bit32.band`/`bor`/`bxor` are plain
     // library functions and compile to ordinary calls, so the stock Roblox
     // compiler does not emit opcodes 84-91 at all. Detection here rests only on
-    // operand SHAPE (C==0, C within the constant range, ...) — properties every
-    // ABC-format instruction also satisfies — so it reliably mislabels real
+    // operand SHAPE (C==0, C within the constant range, ...) - properties every
+    // ABC-format instruction also satisfies - so it reliably mislabels real
     // opcodes as bitwise ones.
     //
     // Measured on a 1286-script corpus from a live client: once all six
     // arithmetic ops were pinned from measured ground truth, the guard below
     // started passing and this pass then assigned BAND/BOR/BNOT/SHL/SHR/BANDK
     // across 262 files. It emitted `bit32.band(x, nil)`, `bit32.band(0.5, ...)`
-    // and `bit32.band(self.Position, self.Position)` — bitwise operations on
+    // and `bit32.band(self.Position, self.Position)` - bitwise operations on
     // nil, on floats and on a Vector3, none of which can occur. One case
     // reduced to `atan2(band(X,Z) - band(Z,X), band(X,X) + band(Z,Z))` where the
     // source plainly computed `X*Z - Z*X`: the byte was MUL. Every emission was
@@ -8647,7 +8647,7 @@ fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     #[allow(unreachable_code)]
     return;
 
-    // Require all 6 standard arithmetic ops mapped first — they share the same ABC format.
+    // Require all 6 standard arithmetic ops mapped first - they share the same ABC format.
     // Without this guard, detect_bitwise_ops can steal arith bytes that look like bitwise.
     let all_arith_mapped = [
         LuauOpcode::Add,
@@ -8689,7 +8689,7 @@ fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(insn);
             let mapped = ctx.map[op as usize];
             if mapped != 255 {
-                // Known opcode — skip AUX word if it has one
+                // Known opcode - skip AUX word if it has one
                 if LuauOpcode::from_u8(mapped).has_aux() && i + 1 < code.len() {
                     i += 2;
                 } else {
@@ -8728,7 +8728,7 @@ fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Categorize each unmapped byte into one of three groups.
-    // Thresholds are deliberately generous — we'd rather assign a byte to the
+    // Thresholds are deliberately generous - we'd rather assign a byte to the
     // wrong specific operator than leave it unassigned (silent code drop).
     let mut unary_group: Vec<(u8, usize)> = Vec::new(); // → Bnot, then Shl, Shr
     let mut k_group: Vec<(u8, usize)> = Vec::new(); // → Bandk, Bork
@@ -8898,7 +8898,7 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
         if ctx.is_mapped(op) {
             continue;
         }
-        // Allow single-occurrence bytes — the structural signature (C=0 for unary,
+        // Allow single-occurrence bytes - the structural signature (C=0 for unary,
         // C=register for binary) is distinctive enough with just 1 occurrence,
         // especially since we require all 15 prerequisite ops to be mapped first.
         if st.pos_hits == 0 {
@@ -8971,7 +8971,7 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// LOADKX: AD format, A = target register, AUX = constant index (for large constants)
 ///
 /// The defining structural invariant of LOADKX is D=0 (bits 16-31 of the instruction
-/// are ALWAYS zero — a reserved field). No other Luau opcode has this property:
+/// are ALWAYS zero - a reserved field). No other Luau opcode has this property:
 /// - AD-format opcodes (LOADK, LOADN, JUMP, etc.) use D for the operand/offset (non-zero)
 /// - ABC-format opcodes use bits 16-31 for B and C fields (non-zero in practice)
 /// - JumpX uses bits 16-31 as the high 16 bits of its 24-bit E offset (non-zero for
@@ -8985,13 +8985,13 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
 ///    the range. Protos with LOADKX may have ANY number of constants as long as ≥1
 ///    is accessed via LOADKX.
 ///
-/// 2. Removed inner guard `aux >= 32768`: same evidence — AUX=6081 is a valid
+/// 2. Removed inner guard `aux >= 32768`: same evidence - AUX=6081 is a valid
 ///    LOADKX constant index for a proto that has many constants (6081 < constants.len()).
 ///    The `(aux as usize) < proto.constants.len()` check already validates the index.
 ///
 /// 3. D=0 invariant is now the SOLE discriminator: any unmapped instruction byte with
 ///    D=0, valid register A, and a valid constant-table-index AUX is a LOADKX hit.
-///    This is highly specific — normal instructions rarely have D=0 coincidentally.
+///    This is highly specific - normal instructions rarely have D=0 coincidentally.
 ///
 /// 4. `count >= 1` (was >= 2): a single structural D=0 hit is sufficient.
 ///
@@ -9023,7 +9023,7 @@ fn detect_loadkx(chunk: &Chunk, ctx: &mut DetectCtx) {
     // poisoning the purity check and breaking LOADKX detection.
     //
     // `skip_next`: set when a mapped opcode has an AUX word. The very next iteration
-    // skips the word entirely — it is data, not an instruction.
+    // skips the word entirely - it is data, not an instruction.
     let mut total_appearances: HashMap<u8, u32> = HashMap::new();
     let mut d0_valid: HashMap<u8, u32> = HashMap::new();
 
@@ -9040,7 +9040,7 @@ fn detect_loadkx(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(insn);
 
             if skip_next {
-                // This word is the AUX of the previous mapped opcode — treat it as data.
+                // This word is the AUX of the previous mapped opcode - treat it as data.
                 skip_next = false;
                 continue;
             }
@@ -9056,7 +9056,7 @@ fn detect_loadkx(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
 
             // Unmapped byte: candidate for LOADKX.
-            // We need i+1 as AUX — only count if the next word exists.
+            // We need i+1 as AUX - only count if the next word exists.
             *total_appearances.entry(op).or_insert(0) += 1;
 
             if i + 1 < code_len {
@@ -9078,7 +9078,7 @@ fn detect_loadkx(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // Phase 2: purity filter — only bytes where EVERY appearance satisfies D=0+valid-AUX.
+    // Phase 2: purity filter - only bytes where EVERY appearance satisfies D=0+valid-AUX.
     // Any byte with even one D≠0 occurrence is definitively not LOADKX.
     let mut candidates: Vec<(u8, u32)> = d0_valid
         .iter()
@@ -9140,7 +9140,7 @@ fn detect_idiv(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    // IDiv is rare — cap at 2% of total instructions
+    // IDiv is rare - cap at 2% of total instructions
     let max_idiv_freq = if ctx.total_insns > 100 {
         (ctx.total_insns / 50) as usize
     } else {
@@ -9393,7 +9393,7 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
 /// and exactly one unmapped byte appears consistently at instruction positions, we can
 /// confidently assign it.
 fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
-    // Count unmapped standard opcodes — EXCLUDING structural-required ones.
+    // Count unmapped standard opcodes - EXCLUDING structural-required ones.
     // NEWTABLE, FORGLOOP, FORGPREP variants need dedicated structural evidence;
     // never guess them from frequency/AUX behavior.
     //
@@ -9437,7 +9437,7 @@ fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Walk instruction stream, counting occurrences of unmapped bytes at instruction positions.
     // When we hit a mapped opcode, we know its AUX status and can skip correctly.
-    // When we hit an unmapped byte, we step by 1 (conservative — may miscount if it has AUX,
+    // When we hit an unmapped byte, we step by 1 (conservative - may miscount if it has AUX,
     // but the frequency pattern still helps distinguish opcodes from data).
     let mut insn_pos_freq = [0u32; 256]; // frequency at instruction positions only
     for proto in &chunk.protos {
@@ -9447,7 +9447,7 @@ fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(code[i]);
             let mapped = ctx.map[op as usize];
             if mapped != 255 {
-                // Known opcode — count it and skip AUX if needed
+                // Known opcode - count it and skip AUX if needed
                 let standard_op = LuauOpcode::from_u8(mapped);
                 if standard_op.has_aux() {
                     i += 2;
@@ -9571,7 +9571,7 @@ fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 }
 
-/// TIER 9: Permutation completion — fills ALL remaining gaps using the bijection constraint.
+/// TIER 9: Permutation completion - fills ALL remaining gaps using the bijection constraint.
 ///
 /// The opcode shuffle is a permutation of opcodes 0-83: each real opcode maps to exactly
 /// one shuffled byte, and each shuffled byte in the active range maps to exactly one opcode.
@@ -9588,7 +9588,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     //
     // EXCLUDE structural-required opcodes: NewTable, ForGLoop, ForGPrep variants,
     // ForNPrep, ForNLoop. These need structural evidence from their dedicated
-    // detectors — guessing them via AUX-shape/frequency leads to catastrophic
+    // detectors - guessing them via AUX-shape/frequency leads to catastrophic
     // cache poisoning (e.g., `(-tbl).field` because NewTable got mapped to Not).
     // Prefer UNMAPPED over WRONG; cache accumulation will fill them in on
     // subsequent files where the structural signal is clear.
@@ -9642,7 +9642,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // Re-collect after Phase 0 assignments — still exclude structural-required
+    // Re-collect after Phase 0 assignments - still exclude structural-required
     // and chunk-impossible opcodes.
     let unmapped_standard: Vec<u8> = (0..84u8)
         .filter(|&s| {
@@ -9689,7 +9689,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
             let op_wants_aux = std_has_aux[standard as usize];
 
-            // AUX compatibility check — strong signal
+            // AUX compatibility check - strong signal
             if s_is_aux && !op_wants_aux {
                 continue;
             } // AUX byte can't be non-AUX opcode
@@ -9730,7 +9730,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Sort by score descending (integer-scaled to avoid NaN), then by shuffled byte then
-    // standard opcode ascending — deterministic under HashMap iteration noise.
+    // standard opcode ascending - deterministic under HashMap iteration noise.
     pairs.sort_by(|a, b| {
         let sa = (a.2 * 1000.0) as i64;
         let sb = (b.2 * 1000.0) as i64;
@@ -9739,7 +9739,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    // Greedy assignment — high-confidence pairs only.
+    // Greedy assignment - high-confidence pairs only.
     //
     // This cascade used to descend to 0.20 and then 0.15, which is where most of
     // the pipeline's invented mappings were actually made: by the time Phase 2
@@ -9762,7 +9762,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     // ── Phase 2: Small-N permutation brute force ──
     // When few opcodes remain, try all permutations to find the best global assignment.
     // This is far more accurate than frequency-rank zip matching for small N.
-    // Still exclude structural-required ops — even brute-force would assign them
+    // Still exclude structural-required ops - even brute-force would assign them
     // based on weak AUX-shape validation.
     let remaining_std: Vec<u8> = (0..84u8)
         .filter(|&s| {
@@ -9837,7 +9837,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
                 // it. Nothing here used to check that; whatever the argmax returned
                 // was applied. Hold each pair to the same bar the greedy fallback
                 // uses, and to the same requirement that it beat the alternatives
-                // for its byte — otherwise leave the byte unmapped so it surfaces
+                // for its byte - otherwise leave the byte unmapped so it surfaces
                 // as an unresolved instruction instead of a confident guess.
                 let score = score_matrix[i][*j];
                 if score < PERMUTATION_MIN_SCORE {
@@ -9908,18 +9908,18 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
             COMPLETION_MIN_SCORE,
         );
 
-        // The third bucket — bytes whose AUX behaviour could not be classified at
-        // all — used to be handed EVERY remaining non-structural opcode with no
+        // The third bucket - bytes whose AUX behaviour could not be classified at
+        // all - used to be handed EVERY remaining non-structural opcode with no
         // score floor whatsoever. That is the most speculative assignment in the
         // pipeline: an unknown byte paired with an arbitrary opcode purely to
         // complete the bijection. Leaving those bytes unmapped lets `remap_chunk`
-        // report them as unresolved instructions, which is the honest outcome —
+        // report them as unresolved instructions, which is the honest outcome -
         // an unmapped opcode is visible, a wrong one is not.
         let _ = &ambiguous_shuffled;
     }
 
     // ── Final: assign remaining zero-freq shuffled bytes to any leftover standard opcodes ──
-    // (excluding structural-required — those must stay unmapped if not detected)
+    // (excluding structural-required - those must stay unmapped if not detected)
     let leftover_std: Vec<u8> = (0..84u8)
         .filter(|&s| {
             !ctx.assigned[s as usize] && !DetectCtx::is_structural_required_standard_opcode(s)
@@ -9945,7 +9945,7 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// Matches the first of the three thresholds Phase 1 of `permutation_complete`
 /// already applies. The greedy fallback below used to apply none at all: it
 /// computed a compatibility score for every pair, sorted by it, and then threw it
-/// away — the assignment loop destructured it into `_score`. Every remaining byte
+/// away - the assignment loop destructured it into `_score`. Every remaining byte
 /// was therefore mapped no matter how badly it fitted, purely to complete the
 /// bijection, and the result was indistinguishable in the output from a mapping
 /// the structural detectors had actually earned.
@@ -10007,7 +10007,7 @@ fn scored_greedy_assign(
     //
     // A score floor alone is toothless here, and it is worth saying why. The
     // per-pair score is dominated by `format_score_for_opcode`, which collapses
-    // the non-AUX opcodes into a handful of behavioural classes — a dozen of them
+    // the non-AUX opcodes into a handful of behavioural classes - a dozen of them
     // reduce to "A is a valid register". Most pairs therefore score near the top
     // of the range, and a threshold that rejects anything also rejects everything.
     //
@@ -10033,7 +10033,7 @@ fn scored_greedy_assign(
     for &(shuf, std_op, score) in &scored_pairs {
         if score < min_score {
             break;
-        } // sorted descending — nothing after this qualifies
+        } // sorted descending - nothing after this qualifies
         if ctx.is_mapped(shuf) || ctx.assigned[std_op as usize] {
             continue;
         }
@@ -10408,7 +10408,7 @@ fn format_score_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                     a < ms && (d as u16 as usize) < proto.child_protos.len().max(1)
                 }
                 // DUPCLOSURE: D is a CONSTANTS index, and constants[D] must be
-                // a Closure variant. This is NOT a child_protos index — validating
+                // a Closure variant. This is NOT a child_protos index - validating
                 // against child_protos.len() rejected legitimate DUPCLOSURE bytes,
                 // causing "unresolved closure" markers in the lifter output.
                 LuauOpcode::DupClosure => {
@@ -10544,7 +10544,7 @@ fn frequency_plausibility(ctx: &DetectCtx, shuffled_freq: u32, standard: u8) -> 
 ///
 /// Strategy:
 /// - Phase 1: Map near-zero opcodes to zero-frequency shuffled bytes (safe)
-/// - Phase 2: Match non-AUX opcodes by frequency rank (safe — wrong assignment just
+/// - Phase 2: Match non-AUX opcodes by frequency rank (safe - wrong assignment just
 ///   means wrong op name like ADD vs SUB, but no AUX cascading failures)
 /// - Phase 3: Match AUX opcodes with content validation (validates AUX word format)
 fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
@@ -10583,7 +10583,7 @@ fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // ── Phase 3: Format-validated non-AUX matching ──
     // ONLY assign non-AUX opcodes when we can structurally verify the match.
-    // We do NOT do blind frequency-rank matching — that causes catastrophic mis-mappings.
+    // We do NOT do blind frequency-rank matching - that causes catastrophic mis-mappings.
     // Instead, for each remaining unmapped non-AUX standard opcode, check if exactly one
     // unmapped shuffled byte passes format validation for that opcode.
     detect_format_validated_noaux(chunk, ctx, &aux_behavior, &aux_standard_ops);
@@ -10594,11 +10594,11 @@ fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Priority order for AUX opcodes (try most distinctive first).
     //
-    // NEWTABLE and FORGLOOP are intentionally EXCLUDED — both have dedicated
+    // NEWTABLE and FORGLOOP are intentionally EXCLUDED - both have dedicated
     // structural detectors (detect_newtable, detect_generic_for). If those
     // couldn't identify the byte, no amount of AUX-shape matching is trustworthy:
     // `validate_aux_for_opcode(NewTable)` only checks `c==0 && b<=64 && aux<=128`,
-    // which matches many wrong bytes. Prefer UNMAPPED over WRONG — cache
+    // which matches many wrong bytes. Prefer UNMAPPED over WRONG - cache
     // accumulation from other files will fill in the missing entry.
     let aux_priority: Vec<u8> = [
         // Most distinctive AUX formats (easy to validate)
@@ -10619,7 +10619,7 @@ fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
         LuauOpcode::JumpIfNotLT,
         LuauOpcode::JumpIfLE,
         LuauOpcode::JumpIfNotLE,
-        // Other AUX opcodes (NewTable and ForGLoop removed — structural-required)
+        // Other AUX opcodes (NewTable and ForGLoop removed - structural-required)
         LuauOpcode::SetList,
         LuauOpcode::FastCall2,
         LuauOpcode::FastCall2K,
@@ -10665,7 +10665,7 @@ fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // ── Phase 5: Handle ambiguous AUX bytes (no confident AUX behavior detected) ──
     // Some shuffled bytes may not have clear AUX/non-AUX classification.
-    // For these, try AUX validation — if a candidate validates well for an AUX opcode,
+    // For these, try AUX validation - if a candidate validates well for an AUX opcode,
     // assign it; otherwise leave it unmapped (safer than guessing).
     let ambiguous_shuffled: Vec<(u8, u32)> = (0..=255u8)
         .filter(|&s| !ctx.is_mapped(s) && ctx.freq[s as usize] > 0)
@@ -10794,7 +10794,7 @@ fn detect_format_validated_noaux(
     // the wrong byte from the pool of unmapped candidates. This is exactly how
     // 0xF6 was wrongly tagged as MINUS and 0x1C as NOT on ModuleScript.luac.
     // `detect_unary_not_minus` and `detect_unary_ops` apply context validation
-    // (numeric consumers) and are authoritative — if they decline, we leave
+    // (numeric consumers) and are authoritative - if they decline, we leave
     // these unmapped rather than corrupt output.  Rule: UNMAPPED > WRONG.
 
     // GETUPVAL: AB where C=0, A < maxstack, B < num_upvalues
@@ -11198,7 +11198,7 @@ fn detect_format_validated_noaux(
         );
     }
 
-    // FORNPREP / FORNLOOP are STRUCTURAL_REQUIRED — detect_numeric_for handles
+    // FORNPREP / FORNLOOP are STRUCTURAL_REQUIRED - detect_numeric_for handles
     // them as an atomic pair. Never format-match them independently: half-pair
     // assignment (FORNPREP without FORNLOOP, or vice versa) pollutes the cache
     // and corrupts loop-reconstruction in the lifter.
@@ -11209,7 +11209,7 @@ fn detect_format_validated_noaux(
     // pattern that matches *any* AD-format forward-jump instruction, including
     // JUMP, JUMPIF, JUMPIFNOT, JUMPBACK, NEWCLOSURE, LOADK, etc. In scripts
     // like Animate.lua (96KB, 24 real ipairs loops) the elimination_pass picks
-    // a wrong byte (e.g. 0xF6 — a JUMP-shaped byte) for ForGPrepINext and locks
+    // a wrong byte (e.g. 0xF6 - a JUMP-shaped byte) for ForGPrepINext and locks
     // it into the per-shuffle cache. Once cached, every subsequent script gets
     // the wrong assignment seeded as prior, blocking the structural pair
     // detector (detect_forgprep_inext_pair) from finding the real byte.
@@ -11496,7 +11496,7 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
     // and C is the register (right operand). In K variants, B is register, C is constant.
     //
     // Require all 6 standard arithmetic ops to be mapped first. This guarantees we can
-    // skip their AUX words (none — arith is single-word) during the instruction-position
+    // skip their AUX words (none - arith is single-word) during the instruction-position
     // walk, and it prevents detect_subrk_divrk from stealing arith bytes.
     let all_arith_mapped = [
         LuauOpcode::Add,
@@ -11517,7 +11517,7 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
     //   - rk_hits: number of instruction-position hits with a valid SUBRK shape
     //   - pos_hits: number of instruction-position hits at all (for purity ratio)
     //   - per_proto: for each proto, an ORDERED list of (pc, candidate_byte)
-    //     tuples — used for co-occurrence gating AND pair ordering by position.
+    //     tuples - used for co-occurrence gating AND pair ordering by position.
     // A byte that's REALLY SUBRK/DIVRK should have purity ≈ 1.0 (all its
     // instruction-position hits match the RK shape). AUX-pollution bytes or
     // other opcodes with coincidentally-similar shapes have lower purity.
@@ -11537,7 +11537,7 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(insn);
             let mapped = ctx.map[op as usize];
             if mapped != 255 {
-                // Known opcode — skip its AUX if needed
+                // Known opcode - skip its AUX if needed
                 let standard_op = LuauOpcode::from_u8(mapped);
                 if standard_op.has_aux() && i + 1 < code.len() {
                     i += 2;
@@ -11567,7 +11567,7 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    // SubRK/DivRK are semantically rare — cap at 0.5% of total instructions
+    // SubRK/DivRK are semantically rare - cap at 0.5% of total instructions
     // (was 2%). Tighter cap filters AUX-pollution look-alikes that happen to
     // have valid RK shape. Always allow at least 5 for small files.
     let max_rk_freq = if ctx.total_insns > 200 {
@@ -11611,11 +11611,11 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
     // emit SubRK + DivRK as siblings in the same proto; isolated look-alikes
     // (like a 1-hit AndK in a completely different proto) don't pair up.
     //
-    // STRICT reverse_k_arith signature (Phase 12 tightening — 2026-04-11):
+    // STRICT reverse_k_arith signature (Phase 12 tightening - 2026-04-11):
     //   1. Proto has EXACTLY 2 co-occurring rk-shape candidates (not more, not less).
-    //   2. Proto is small (≤ 32 instructions) — reverse_k_arith is a tiny function.
-    //   3. The pair sits at pc 0 and pc 1 — at the very start of the proto.
-    //   4. The next instruction (pc 2) is ADD — the reverse_k_arith pattern
+    //   2. Proto is small (≤ 32 instructions) - reverse_k_arith is a tiny function.
+    //   3. The pair sits at pc 0 and pc 1 - at the very start of the proto.
+    //   4. The next instruction (pc 2) is ADD - the reverse_k_arith pattern
     //      combines the SubRK and DivRK results with an Add.
     //
     // Why this strictness: on batch/game bytecode the simpler "exactly 2 in
@@ -11623,7 +11623,7 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
     // that coincidentally pass the RK shape check. This pollutes ctx.map and
     // cascades wrong assignments through the known_shuffles augmenter. The
     // strict signature matches the exact compiler pattern for `(K1 - x) + (K2 / x)`
-    // at a function's top — no false positives observed on batch input.
+    // at a function's top - no false positives observed on batch input.
     //
     // If multiple protos match, pick by proto index asc (deterministic). Within
     // a pair, order by FIRST-OCCURRENCE PC: the candidate at pc 0 is SubRK,
@@ -11638,7 +11638,7 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
             .copied()
             .filter(|&(_, op)| is_candidate(op))
             .collect();
-        // Require exactly 2 — not more (noise), not less (no pair).
+        // Require exactly 2 - not more (noise), not less (no pair).
         if proto_candidates.len() != 2 {
             continue;
         }
@@ -11649,7 +11649,7 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
         if pc_first != 0 || pc_second != 1 {
             continue;
         }
-        // STRICT: small proto only — reverse_k_arith is tiny.
+        // STRICT: small proto only - reverse_k_arith is tiny.
         let proto = &chunk.protos[pi];
         if proto.code.len() > 32 {
             continue;
@@ -12121,8 +12121,8 @@ mod tests {
     #[test]
     fn detect_forgprep_variants_prefers_inext_when_forgloop_is_ipairs() {
         // A chunk whose only generic-for is an ipairs loop must yield
-        // FORGPREP_INEXT, not plain FORGPREP. Assigning FORGPREP here — which the
-        // frequency-ordered fallback does — leaves the real FORGPREP byte homeless
+        // FORGPREP_INEXT, not plain FORGPREP. Assigning FORGPREP here - which the
+        // frequency-ordered fallback does - leaves the real FORGPREP byte homeless
         // and was the single most seed-stable confusion in the corpus.
         let prep: u8 = 0xA1;
         let loop_b: u8 = 0xB2;
@@ -12248,7 +12248,7 @@ mod tests {
         let mut ctx = DetectCtx::new();
         ctx.compute_frequencies(&chunk);
 
-        // Simulate no FORGLOOP detected yet — detect_numeric_for must exclude the
+        // Simulate no FORGLOOP detected yet - detect_numeric_for must exclude the
         // pair via the AUX hint.
         detect_numeric_for(&chunk, &mut ctx);
 
@@ -12288,7 +12288,7 @@ mod tests {
             ctx.map[forgloop_shuffled as usize],
             LuauOpcode::ForGLoop as u8
         );
-        // ForNPrep/ForNLoop must NOT be assigned — there is no numeric-for here.
+        // ForNPrep/ForNLoop must NOT be assigned - there is no numeric-for here.
         assert!(!ctx.assigned[LuauOpcode::ForNPrep as usize]);
         assert!(!ctx.assigned[LuauOpcode::ForNLoop as usize]);
     }
@@ -12349,7 +12349,7 @@ mod tests {
         for op in cmp_ops {
             assert!(
                 ctx.assigned[op as usize],
-                "comparison op {:?} was not assigned — JumpIfLE/JumpIfNotLE regression",
+                "comparison op {:?} was not assigned - JumpIfLE/JumpIfNotLE regression",
                 op
             );
         }
@@ -12526,7 +12526,7 @@ mod tests {
             insn_abc(divrk_byte, 3, 0, 0),
             // pc 2: ADD R4 = R2 + R3 (strict signature requirement)
             insn_abc(add_byte, 4, 2, 3),
-            // pc 3: GETTABLEKS R1, R0, "key" — its AUX at pc 4 has the polluter byte
+            // pc 3: GETTABLEKS R1, R0, "key" - its AUX at pc 4 has the polluter byte
             insn_abc(gettableks_byte, 1, 0, 0),
             aux_polluter_word, // pc 4: AUX word whose low byte is polluter
         ];
@@ -12555,7 +12555,7 @@ mod tests {
 
         detect_subrk_divrk(&chunk, &mut ctx);
 
-        // The polluter byte (0x11) must NOT have been assigned SUBRK or DIVRK —
+        // The polluter byte (0x11) must NOT have been assigned SUBRK or DIVRK -
         // it only appeared inside an AUX word, never at a true instruction position.
         assert_ne!(
             ctx.map[polluter_byte as usize],
@@ -12600,39 +12600,39 @@ mod tests {
         // input where random unmapped bytes coincidentally pass the weaker
         // co-occurrence gate.
         //
-        // Setup (single proto — reverse_k_arith-shaped layout):
+        // Setup (single proto - reverse_k_arith-shaped layout):
         //   pc 0: byte A (rare, 1 rk_hit / 1 pos_hit → 100% purity)  → SubRK
         //   pc 1: byte B (common, 2 rk_hit / 2 pos_hit → 100% purity) → DivRK
-        //   pc 2: ADD (pre-mapped — required by strict gate)
+        //   pc 2: ADD (pre-mapped - required by strict gate)
         //   pc 3: byte B again (2nd hit after ADD)
-        //   pc 4-7: byte C (polluted, 1 rk_hit / 4 pos_hit → 25% purity — FILTERED)
+        //   pc 4-7: byte C (polluted, 1 rk_hit / 4 pos_hit → 25% purity - FILTERED)
         let rare_pure_byte: u8 = 0x88;
         let common_pure_byte: u8 = 0x99;
         let polluted_byte: u8 = 0x77;
         let add_byte: u8 = 0x21;
 
         // All candidate instructions sit at true instruction positions (no AUX
-        // words between them). `b` is the constant index — index 0 is a Number
+        // words between them). `b` is the constant index - index 0 is a Number
         // (→ RK-shape valid), index 1 is a String (→ RK-shape invalid).
         let code = vec![
-            // pc 0: byte A — 1 hit, RK-shaped (b=0 → Number). SubRK candidate.
+            // pc 0: byte A - 1 hit, RK-shaped (b=0 → Number). SubRK candidate.
             insn_abc(rare_pure_byte, 1, 0, 0),
-            // pc 1: byte B — 1st hit, RK-shaped. DivRK candidate.
+            // pc 1: byte B - 1st hit, RK-shaped. DivRK candidate.
             insn_abc(common_pure_byte, 2, 0, 0),
-            // pc 2: ADD — Phase 12 strict gate requires this slot to be ADD.
+            // pc 2: ADD - Phase 12 strict gate requires this slot to be ADD.
             insn_abc(add_byte, 3, 1, 2),
-            // pc 3: byte B — 2nd hit (keeps B's purity at 100%).
+            // pc 3: byte B - 2nd hit (keeps B's purity at 100%).
             insn_abc(common_pure_byte, 4, 0, 0),
-            // pc 4-7: byte C — 4 pos_hits, only pc 4 is RK-shaped.
-            insn_abc(polluted_byte, 5, 0, 0), // pc 4 — b=0 → rk_hit
-            insn_abc(polluted_byte, 6, 1, 0), // pc 5 — b=1 → pos only
-            insn_abc(polluted_byte, 7, 1, 0), // pc 6 — b=1 → pos only
-            insn_abc(polluted_byte, 1, 1, 0), // pc 7 — b=1 → pos only
+            // pc 4-7: byte C - 4 pos_hits, only pc 4 is RK-shaped.
+            insn_abc(polluted_byte, 5, 0, 0), // pc 4 - b=0 → rk_hit
+            insn_abc(polluted_byte, 6, 1, 0), // pc 5 - b=1 → pos only
+            insn_abc(polluted_byte, 7, 1, 0), // pc 6 - b=1 → pos only
+            insn_abc(polluted_byte, 1, 1, 0), // pc 7 - b=1 → pos only
         ];
         let mut chunk = chunk_from_code(code, 8);
         chunk.protos[0].constants = vec![
-            Constant::Number(100.0),                      // idx 0 — RK-shape pass
-            Constant::String("not a number".to_string()), // idx 1 — RK-shape fail
+            Constant::Number(100.0),                      // idx 0 - RK-shape pass
+            Constant::String("not a number".to_string()), // idx 1 - RK-shape fail
         ];
 
         let mut ctx = DetectCtx::new();
@@ -12668,7 +12668,7 @@ mod tests {
         // polluted_byte (25% purity) must be rejected outright.
         assert_eq!(
             ctx.map[polluted_byte as usize], 255,
-            "polluted byte (25% purity) must remain unmapped — purity gate failed"
+            "polluted byte (25% purity) must remain unmapped - purity gate failed"
         );
     }
 
@@ -12688,10 +12688,10 @@ mod tests {
         // is assigned (UNMAPPED > WRONG).
         //
         // Setup (two protos):
-        //   Proto 0 — "noise" proto with 4 distinct rk-shape bytes. All pass
+        //   Proto 0 - "noise" proto with 4 distinct rk-shape bytes. All pass
         //             the purity gate (100% each) but the exactly-2 gate
         //             rejects the proto, so none are assigned from here.
-        //   Proto 1 — "real" proto with exactly 2 rk-shape bytes at pc 0/1
+        //   Proto 1 - "real" proto with exactly 2 rk-shape bytes at pc 0/1
         //             (the reverse_k_arith signature). These survive the
         //             purity gate AND the exactly-2 gate. Earlier pc wins
         //             SubRK.
@@ -12715,11 +12715,11 @@ mod tests {
             insn_abc(noise_d, 4, 0, 0),
             insn_abc(add_byte, 5, 0, 1), // terminator
         ];
-        // Proto 1: exactly 2 candidates — the real reverse-k-arith pair.
+        // Proto 1: exactly 2 candidates - the real reverse-k-arith pair.
         let proto1_code = vec![
-            insn_abc(real_subrk_byte, 2, 0, 0), // pc 0 — SubRK (earlier)
-            insn_abc(real_divrk_byte, 3, 0, 0), // pc 1 — DivRK (later)
-            insn_abc(add_byte, 4, 2, 3),        // pc 2 — ADD R4 = R2 + R3
+            insn_abc(real_subrk_byte, 2, 0, 0), // pc 0 - SubRK (earlier)
+            insn_abc(real_divrk_byte, 3, 0, 0), // pc 1 - DivRK (later)
+            insn_abc(add_byte, 4, 2, 3),        // pc 2 - ADD R4 = R2 + R3
         ];
 
         let mut chunk = chunk_from_code(proto0_code, 8);
@@ -12771,7 +12771,7 @@ mod tests {
             LuauOpcode::DivRK as u8,
             "real DIVRK byte at proto 1 pc 1 must be assigned DIVRK"
         );
-        // Proto 0's 4 noise candidates must ALL remain unmapped — the
+        // Proto 0's 4 noise candidates must ALL remain unmapped - the
         // exactly-2 gate rejected that proto.
         for (label, byte) in [
             ("noise_a", noise_a),
@@ -12781,7 +12781,7 @@ mod tests {
         ] {
             assert_eq!(
                 ctx.map[byte as usize], 255,
-                "{} (0x{:02X}) was wrongly assigned — exactly-2 gate should reject noisy proto",
+                "{} (0x{:02X}) was wrongly assigned - exactly-2 gate should reject noisy proto",
                 label, byte
             );
         }
@@ -12793,7 +12793,7 @@ mod tests {
     fn opcode_can_appear_loadkx_requires_large_const_table() {
         let code = vec![insn_abc(0x01, 0, 0, 0)];
 
-        // Small const table — LoadKX excluded from permutation_complete
+        // Small const table - LoadKX excluded from permutation_complete
         let mut chunk_small = chunk_from_code(code.clone(), 4);
         chunk_small.protos[0].constants = vec![
             Constant::Number(1.0),
@@ -12805,7 +12805,7 @@ mod tests {
             "permutation_complete must exclude LoadKX when no proto has > 32768 constants"
         );
 
-        // Large const table — LoadKX allowed
+        // Large const table - LoadKX allowed
         let mut chunk_large = chunk_from_code(code, 4);
         chunk_large.protos[0].constants = (0..40000).map(|_| Constant::Nil).collect();
         assert!(
@@ -12832,7 +12832,7 @@ mod tests {
     fn detect_jumpxeq_assigns_single_string_hit() {
         // Regression test: a single JumpXEqKS occurrence with a String constant
         // in AUX must map. Old threshold (`hits >= 2`) dropped any proto that
-        // used `if x == "flag" then ... end` only once — very common in enum
+        // used `if x == "flag" then ... end` only once - very common in enum
         // checks.
         let jxs_byte: u8 = 0x55;
         let code = vec![
@@ -12858,7 +12858,7 @@ mod tests {
 
     /// Build a "module-style" proto where NEWTABLE creates the M table at the
     /// FIRST instruction position, then 50+ instructions of unrelated work happen,
-    /// then 5 SETTABLEKS calls fill R0 (the M table) — this exact shape was the
+    /// then 5 SETTABLEKS calls fill R0 (the M table) - this exact shape was the
     /// regression that drove the detect_newtable rewrite.
     fn build_module_proto(newtable_byte: u8, settableks_byte: u8) -> Chunk {
         // Pre-fill 50 filler instructions between the NEWTABLE and the first fill
@@ -12871,7 +12871,7 @@ mod tests {
         for _ in 0..50 {
             code.push(insn_abc(0xAA, 3, 0, 0));
         }
-        // 5 SETTABLEKS R(field), R0, "key" — fills R0 (B=0)
+        // 5 SETTABLEKS R(field), R0, "key" - fills R0 (B=0)
         for _ in 0..5 {
             code.push(insn_abc(settableks_byte, 4, 0, 0));
             code.push(0x00000001); // AUX = constant index 1 (string)
@@ -12917,7 +12917,7 @@ mod tests {
         // Companion regression: even though the NEWTABLE byte's "AUX" (at i+1=0)
         // happens to point to a String constant (K[0]="module_constant"), the
         // detector must REJECT it because the proto contains 5 SETTABLEKS that
-        // fill R(A) — a strong NEWTABLE signal.
+        // fill R(A) - a strong NEWTABLE signal.
         let newtable_byte: u8 = 0xFF;
         let settableks_byte: u8 = 0x30;
         let chunk = build_module_proto(newtable_byte, settableks_byte);
@@ -12958,7 +12958,7 @@ mod tests {
         let real_newtable: u8 = 0xFF; // op byte for the "real" NEWTABLE
         let settableks_byte: u8 = 0x30;
         // Construct two protos:
-        //  Proto A: real module-table — NEWTABLE R0 with B=9 (hash hint=256), then 5 fills
+        //  Proto A: real module-table - NEWTABLE R0 with B=9 (hash hint=256), then 5 fills
         //  Proto B: lots of 0x00000000 words followed by SETTABLEKS R_x R0
         //           (This simulates the noise that fooled the prior detector.)
         let mut code_a: Vec<u32> = Vec::new();
@@ -13033,12 +13033,12 @@ mod tests {
         // valid NEWTABLE candidate (C=0, valid A). The detector must NOT count
         // it because the AUX word is preceded by an already-mapped AUX-using op.
         let mapped_namecall_byte: u8 = 0x14; // pretend this is NAMECALL
-        let aux_low_byte: u8 = 0x42; // AUX word's low byte — should NOT be a candidate
+        let aux_low_byte: u8 = 0x42; // AUX word's low byte - should NOT be a candidate
         let real_newtable_byte: u8 = 0xCD;
         let settableks_byte: u8 = 0x30;
 
         // NAMECALL R0 R1:"foo"
-        // AUX = (0x42 with C=0) — this would falsely match NEWTABLE if walked
+        // AUX = (0x42 with C=0) - this would falsely match NEWTABLE if walked
         // NEWTABLE R0
         // AUX = 0
         // SETTABLEKS R3 R0 "k" + AUX
@@ -13098,7 +13098,7 @@ mod tests {
     // Unit tests on synthetic bytecode proved the detectors work in isolation, yet on
     // all 93 decompiled files NEWTABLE (53) and FORGLOOP (59) never get mapped. We
     // need to know: (a) which real byte IS NEWTABLE/FORGLOOP in the cached shuffle,
-    // and (b) why the detector rejects it. (a) is cheap — the test below walks every
+    // and (b) why the detector rejects it. (a) is cheap - the test below walks every
     // captured .luac with the cache applied and AUX-aware skipping, then looks for
     // unmapped bytes that match NEWTABLE / FORGLOOP structural shape.
 
@@ -13602,7 +13602,7 @@ mod tests {
                     continue;
                 }
 
-                // DO NOT filter on is_mapped — this is the whole point.
+                // DO NOT filter on is_mapped - this is the whole point.
                 let key = (op, target_op);
                 *pair_cand_unrestricted.entry(key).or_insert(0) += 1;
             }
@@ -13892,7 +13892,7 @@ mod tests {
                 let back = (target as i32) + td + 1;
                 let delta = (back - (i as i32 + 1)) as i64;
                 let a_match = a == ta;
-                // Only list pairs where BOTH bytes are currently unmapped — candidates
+                // Only list pairs where BOTH bytes are currently unmapped - candidates
                 // for real FORNPREP/FORNLOOP identification.
                 if ctx.map[op as usize] != 255 {
                     continue;
@@ -14320,7 +14320,7 @@ mod tests {
     /// and FORGLOOP-shape (AD format backward jump, preceded by a forward jumper).
     /// Report per-byte evidence so we can identify which bytes SHOULD be mapped.
     ///
-    /// This test is `#[ignore]` so it doesn't run on normal `cargo test` — invoke
+    /// This test is `#[ignore]` so it doesn't run on normal `cargo test` - invoke
     /// with `cargo test --release -p luau-core --lib -- --ignored diag_find_real_newtable_forgloop_bytes --nocapture`
     #[test]
     #[ignore]
@@ -14328,13 +14328,13 @@ mod tests {
         let cache = match load_cached_opmap() {
             Some(m) => m,
             None => {
-                eprintln!("no cache available — skipping diagnostic");
+                eprintln!("no cache available - skipping diagnostic");
                 return;
             }
         };
         let files = load_dumped_bytecode_files();
         if files.is_empty() {
-            eprintln!("no bytecode dumps available — skipping diagnostic");
+            eprintln!("no bytecode dumps available - skipping diagnostic");
             return;
         }
         eprintln!("loaded {} real bytecode files", files.len());
@@ -14385,7 +14385,7 @@ mod tests {
                         i += step;
                         continue;
                     }
-                    // Unmapped byte at a true instruction position — probe for shapes
+                    // Unmapped byte at a true instruction position - probe for shapes
                     let a = insn_a(insn);
                     let _b = insn_b(insn);
                     let c = insn_c(insn);
@@ -14500,15 +14500,15 @@ mod tests {
     fn diag_trace_c6_assignment_on_real_files() {
         let files = load_dumped_bytecode_files();
         if files.is_empty() {
-            eprintln!("no bytecode dumps available — skipping diagnostic");
+            eprintln!("no bytecode dumps available - skipping diagnostic");
             return;
         }
-        // Sort by descending size — larger files are more likely to have enough
+        // Sort by descending size - larger files are more likely to have enough
         // NEWTABLE usage for the detector to work.
         let mut sized: Vec<(String, Vec<u8>)> = files;
         sized.sort_by_key(|(_, d)| std::cmp::Reverse(d.len()));
 
-        // Seed with cache if available — this mirrors the production flow.
+        // Seed with cache if available - this mirrors the production flow.
         let prior = load_cached_opmap().unwrap_or([255u8; 256]);
         eprintln!(
             "== Running full OpcodeMap::detect_with_prior on {} files, reporting byte 0xC6 fate ==",
@@ -14811,7 +14811,7 @@ mod tests {
             eprintln!("  score: {}", score_fn(c6));
             eprintln!("  {:#?}", c6);
         } else {
-            eprintln!("\n0xC6 has NO candidate entry — it's being filtered out by `c != 0 || a >= max_stack`");
+            eprintln!("\n0xC6 has NO candidate entry - it's being filtered out by `c != 0 || a >= max_stack`");
         }
 
         // Re-run with STRICT b <= 15 filter (NEWTABLE's hash hint is log2 0-15)
@@ -15042,12 +15042,12 @@ mod tests {
     /// `pair_count >= 2` gate refused to map this case; the relaxed gate
     /// accepts it as long as the winning pair is the unique candidate.
     ///
-    /// Layout (matches real Luau VM semantics — FORNPREP's D jumps PAST
+    /// Layout (matches real Luau VM semantics - FORNPREP's D jumps PAST
     /// FORNLOOP, not TO it, so skip_target = prep_pc + 1 + D = PC 4 here
     /// and FORNLOOP lives at skip_target - 1 = prep_pc + D = PC 3):
     ///   PC 0  : FORNPREP A=0 D=+3   (skip target PC 4, loop_pc = 0+3 = 3)
     ///   PC 1,2: body filler
-    ///   PC 3  : FORNLOOP A=0 D=-3   (back to 3+1-3 = 1 — body start)
+    ///   PC 3  : FORNLOOP A=0 D=-3   (back to 3+1-3 = 1 - body start)
     ///   PC 4  : return-ish          (this is the skip target; past the loop)
     fn build_single_numeric_for_proto(prep_byte: u8, loop_byte: u8) -> Chunk {
         let code = vec![
@@ -15061,7 +15061,7 @@ mod tests {
     }
 
     /// Build a two-loop numeric-for proto using the specified shuffled bytes.
-    /// Layout (real Luau VM semantics — see build_single_numeric_for_proto):
+    /// Layout (real Luau VM semantics - see build_single_numeric_for_proto):
     ///   PC 0  : FORNPREP A=0 D=+3   (loop_pc = 0+3 = 3)
     ///   PC 1,2: body filler
     ///   PC 3  : FORNLOOP A=0 D=-3   (back to 1)
@@ -15144,7 +15144,7 @@ mod tests {
         );
         assert_eq!(
             ctx.map[prep_byte as usize], 255,
-            "prep byte 0x{:02X} must remain unmapped — no half-pair allowed",
+            "prep byte 0x{:02X} must remain unmapped - no half-pair allowed",
             prep_byte
         );
     }
@@ -15181,7 +15181,7 @@ mod tests {
     fn detect_numeric_for_rejects_ambiguous_single_pairs() {
         // Phase A Patch 1: when two DIFFERENT pair candidates each have count
         // 1 (two distinct prep_byte/loop_byte combos, neither repeated), the
-        // detector must not commit — the structural match is not unique
+        // detector must not commit - the structural match is not unique
         // enough to be safe. Half-mapping here would poison the cache.
         //
         // Build a proto with TWO single-loop patterns using DIFFERENT bytes:
@@ -15236,7 +15236,7 @@ mod tests {
             if let Some(prev) = first_map.as_ref() {
                 assert_eq!(
                     prev, &ctx.map,
-                    "detect_numeric_for output differed between runs — non-determinism regression"
+                    "detect_numeric_for output differed between runs - non-determinism regression"
                 );
             } else {
                 first_map = Some(ctx.map);
@@ -15252,7 +15252,7 @@ mod tests {
     fn is_structural_required_covers_unary_ops() {
         // Phase 3b contract: NOT, MINUS, LENGTH must be treated as structural-
         // required so greedy/format-match passes never guess them. Future
-        // refactors must not drop them from this list — if they do, the
+        // refactors must not drop them from this list - if they do, the
         // `0xF6 → MINUS` / `0x1C → NOT` regression from ground-truth
         // ModuleScript.luac will come back.
         assert!(
@@ -15288,7 +15288,7 @@ mod tests {
         prior[0xFD] = 1; // Break
         prior[0x08] = 2; // LoadNil
         prior[0x04] = 3; // LoadB
-                         // LoadN (4) omitted — variant 1 doesn't map it
+                         // LoadN (4) omitted - variant 1 doesn't map it
         prior[0x52] = 5; // LoadK
         prior[0x6F] = 6; // Move
         prior[0xFF] = 7; // GetGlobal
@@ -15301,7 +15301,7 @@ mod tests {
         prior[0xA9] = 14; // SetTable
         prior[0x4D] = 15; // GetTableKS
         prior[0x30] = 16; // SetTableKS
-                          // GetTableN(17), SetTableN(18), NewClosure(19) omitted — not in variant 1
+                          // GetTableN(17), SetTableN(18), NewClosure(19) omitted - not in variant 1
         prior[0xBC] = 20; // NameCall
         prior[0x9F] = 21; // Call
         prior[0x82] = 22; // Return
@@ -15316,10 +15316,10 @@ mod tests {
                           // JumpIfNotLE(31) omitted
         prior[0xB7] = 32; // JumpIfNotLT
         prior[0x87] = 33; // Add
-                          // Sub(34)..Pow(38) omitted — not in variant 1
+                          // Sub(34)..Pow(38) omitted - not in variant 1
         prior[0x11] = 39; // AddK
         prior[0x8C] = 40; // SubK
-                          // MulK(41) omitted — not in variant 1
+                          // MulK(41) omitted - not in variant 1
                           // DivK(42) omitted
         prior[0x1C] = 43; // ModK
         prior[0x78] = 44; // PowK
@@ -15329,8 +15329,8 @@ mod tests {
                           // OrK(48) omitted
         prior[0x73] = 49; // Concat
         prior[0x13] = 50; // Not
-                          // 0xD4 → Minus (51) intentionally omitted — augmenter should fill it
-                          // 0x56 → Length (52) intentionally omitted — augmenter should fill it
+                          // 0xD4 → Minus (51) intentionally omitted - augmenter should fill it
+                          // 0x56 → Length (52) intentionally omitted - augmenter should fill it
         prior[0x10] = 53; // NewTable
         prior[0xE2] = 54; // DupTable
         prior[0xD9] = 55; // SetList
@@ -15416,7 +15416,7 @@ mod tests {
             // Two instances with C=0 (unary-looking)
             insn_abc(unary_byte, 1, 2, 0),
             insn_abc(unary_byte, 3, 0, 0),
-            // One instance with C=3 (NOT unary format — breaks the "all C=0" rule)
+            // One instance with C=3 (NOT unary format - breaks the "all C=0" rule)
             insn_abc(unary_byte, 0, 1, 3),
             insn_abc(0xCC, 0, 0, 0),
         ];
@@ -15455,7 +15455,7 @@ mod tests {
 
     #[test]
     fn detect_loadnil_is_deterministic_under_tied_candidates() {
-        // Three bytes, each with 2 clean instances — LOADNIL detector MUST
+        // Three bytes, each with 2 clean instances - LOADNIL detector MUST
         // pick the lowest byte (ascending tiebreak) every time.
         let chunk = build_loadnil_tied_chunk(0x03, 0x04, 0x05);
 
@@ -15467,7 +15467,7 @@ mod tests {
             assert_eq!(
                 ctx.map[expected_winner as usize],
                 LuauOpcode::LoadNil as u8,
-                "run {}: detect_loadnil picked {:02X} instead of {:02X} — HashMap iteration leaked non-determinism",
+                "run {}: detect_loadnil picked {:02X} instead of {:02X} - HashMap iteration leaked non-determinism",
                 run, expected_winner, expected_winner
             );
             // The other two tied bytes must NOT have been assigned.
@@ -15494,7 +15494,7 @@ mod tests {
 
     #[test]
     fn detect_concat_is_deterministic_under_tied_candidates() {
-        // 0xBB and 0x73 both have 3 valid CONCAT hits — matches the
+        // 0xBB and 0x73 both have 3 valid CONCAT hits - matches the
         // previously-observed 9670b flake where CONCAT flipped between bytes.
         let chunk = build_concat_tied_chunk(0x73, 0xBB);
 
@@ -15539,7 +15539,7 @@ mod tests {
         // have e % 200 in-range, exercising the buggy code path.
         let mut code = Vec::new();
         for i in 0..200u32 {
-            // a = i % 8, d = (i % 5) + 1 (1..5) — small positive LOADN values
+            // a = i % 8, d = (i % 5) + 1 (1..5) - small positive LOADN values
             let a = (i % 8) as u8;
             let d = ((i % 5) + 1) as i16;
             code.push(insn_ad(0xAB, a, d));
@@ -15563,7 +15563,7 @@ mod tests {
 
         // Defense in depth: try_assign's is_rare_standard_opcode gate also
         // rejects JumpX on high-frequency bytes. Verify by calling try_assign
-        // directly — this exercises Patch 4b in isolation.
+        // directly - this exercises Patch 4b in isolation.
         let mut ctx2 = DetectCtx::new();
         ctx2.compute_frequencies(&chunk);
         let assigned = ctx2.try_assign(0xAB, LuauOpcode::JumpX as u8);
@@ -15597,7 +15597,7 @@ mod tests {
         code.push(insn_e(0x5A, 200));
         // pc=1..397: filler. Use a variety of bytes distinct from 0x5A so
         // none of them happen to pass the JumpX sublogic. insn_abc with
-        // c=0 makes the top byte 0, so (insn>>8) is small — fails |e|>127.
+        // c=0 makes the top byte 0, so (insn>>8) is small - fails |e|>127.
         for i in 1..398u32 {
             // Cycle over 6 filler bytes, none equal to 0x5A
             let fb = [0x10u8, 0x20, 0x30, 0x40, 0x11, 0x21][(i as usize) % 6];
@@ -15638,7 +15638,7 @@ mod tests {
     ///
     /// Phase B0 fixed the JumpX-sublogic twin of this bug in `detect_jump`.
     /// After Phase B0 landed, 0x8C on ModuleScript.luac immediately shifted
-    /// from `JumpX` to `JumpIfNot` via this sibling detector — same structural
+    /// from `JumpX` to `JumpIfNot` via this sibling detector - same structural
     /// class, different detector. Phase B0.1 caps the raw frequency inside
     /// `detect_conditional_jumps` to reject LOADN-shape candidates.
     ///
@@ -15647,7 +15647,7 @@ mod tests {
     fn detect_conditional_jumps_rejects_loadn_shaped_byte() {
         // Build a synthetic chunk with 500 LOADN-shaped words at byte 0xAB.
         // a is cycled across registers [1..8] (a > 0 always), d is small
-        // positive literals in [1..12] — all instances trivially pass the
+        // positive literals in [1..12] - all instances trivially pass the
         // (a > 0, a < max_stack, d > 0, target < code.len()) filter used by
         // `detect_conditional_jumps`.
         //
@@ -15804,7 +15804,7 @@ mod tests {
         );
         // Also verify direct try_assign path is blocked when the shuffled byte
         // has already been excluded. Here, since 0xAB is unmapped we test the
-        // detector-internal cap specifically — the try_assign 2%-cap does not
+        // detector-internal cap specifically - the try_assign 2%-cap does not
         // fire because JumpBack is not in `is_rare_standard_opcode`.
     }
 
@@ -16307,7 +16307,7 @@ mod tests {
         }
 
         // Replay detect_jump's JumpX sublogic on the SAME ctx state that existed
-        // right after validate_frequency_plausibility unassigned 0x8C — confirms
+        // right after validate_frequency_plausibility unassigned 0x8C - confirms
         // the sublogic is what re-claims 0x8C for JumpX in the 3rd pass.
         eprintln!("--- JumpX sublogic replay at the 3rd-pass state ---");
         let mut jx_hits: Vec<(u8, usize, usize)> = Vec::new(); // byte, valid_big_E, total_big_E
@@ -16661,7 +16661,7 @@ mod tests {
     ) -> Chunk {
         use crate::parser::types::Constant;
         // Phase B0.16: use a modest constant table (500 entries).
-        // detect_loadkx no longer requires > 32768 constants — D=0 purity is the discriminator.
+        // detect_loadkx no longer requires > 32768 constants - D=0 purity is the discriminator.
         let const_count = 500usize;
         let mut constants: Vec<Constant> = Vec::with_capacity(const_count);
         for _ in 0..const_count {
@@ -16720,7 +16720,7 @@ mod tests {
         }
     }
 
-    /// B0.12 fix 1: count >= 1 threshold — single LoadKX instruction is detected.
+    /// B0.12 fix 1: count >= 1 threshold - single LoadKX instruction is detected.
     #[test]
     fn b12_detect_loadkx_single_occurrence_detected() {
         let loadk_byte: u8 = 0x6F; // arbitrary LOADK shuffled byte
@@ -16922,10 +16922,10 @@ mod tests {
         // string_index = 193 → AUX word = 0x000000C1 → low byte = 0xC1, D=0.
         for _ in 0..10 {
             let getglobal_insn = getglobal_byte as u32 | (5u32 << 8); // A=5, D=0
-            let aux_string_idx: u32 = 193; // 0x000000C1 — low byte = loadkx_byte!
+            let aux_string_idx: u32 = 193; // 0x000000C1 - low byte = loadkx_byte!
             code.push(getglobal_insn); // mapped, has_aux → next word is AUX data
             code.push(aux_string_idx); // AUX: string index 193
-            code.push(filler_d1); // word after AUX — D≠0, will be seen as instruction
+            code.push(filler_d1); // word after AUX - D≠0, will be seen as instruction
         }
 
         // Real LoadKX instructions: 9 occurrences with D=0, A=2, valid const index.
@@ -16968,7 +16968,7 @@ mod tests {
             ctx.map[loadkx_byte as usize],
             LuauOpcode::LoadKX as u8,
             "detect_loadkx must assign 0x{:02X} to LoadKX even when GetGlobal AUX words \
-             have low byte = 0xC1 — AUX-aware scan should skip them",
+             have low byte = 0xC1 - AUX-aware scan should skip them",
             loadkx_byte
         );
     }
@@ -16977,7 +16977,7 @@ mod tests {
     /// detect_forgloopinext must identify the paired ForGLoopINext byte (0x35)
     /// and assign it to canonical 61 (Deprecated61).
     ///
-    /// Synthetic chunk layout — ipairs-style generic-for loop (no AUX word on loop-back):
+    /// Synthetic chunk layout - ipairs-style generic-for loop (no AUX word on loop-back):
     ///   PC 0: FORGPREP_INEXT (0x64) A=0 D=+2  → target = 0+2+1 = 3
     ///   PC 1: body filler (0xAA)
     ///   PC 2: body filler (0xBB)
@@ -16992,10 +16992,10 @@ mod tests {
     ///
     /// Layout used in this test:
     ///   PC 0: ForGPrepINext A=0, D=+2  →  jumps to ForGLoopINext at PC=3
-    ///   PC 1: (body instruction 1 — only reached by loop-back from end of body)
+    ///   PC 1: (body instruction 1 - only reached by loop-back from end of body)
     ///   PC 2: (body instruction 2)
     ///   PC 3: ForGLoopINext A=0, D=+3  →  exit to PC=3+3+1=7 when done; fall through to PC=4 when valid
-    ///   PC 4: (body instruction 3 — only reached by falling through from ForGLoopINext)
+    ///   PC 4: (body instruction 3 - only reached by falling through from ForGLoopINext)
     ///   PC 5: (body instruction 4)
     ///   PC 6: JUMPBACK to PC=3 (ForGLoopINext) at end of body
     ///   PC 7: post-loop (exit target: PC = 3 + 3 + 1 = 7)
@@ -17556,7 +17556,7 @@ mod tests {
 
     #[test]
     fn detect_call_rejects_c_always_zero_byte() {
-        // A byte with C=0 on every instance looks like GETUPVAL / MOVE / unary —
+        // A byte with C=0 on every instance looks like GETUPVAL / MOVE / unary -
         // NOT like CALL. detect_call requires C>0 for >=15% of instances.
         let fake_byte: u8 = 0xC5;
         let mut code: Vec<u32> = Vec::new();
@@ -17612,7 +17612,7 @@ mod tests {
 
     #[test]
     fn detect_namecall_rejects_non_string_aux() {
-        // AUX index points to a Number constant — not a method name — so NAMECALL
+        // AUX index points to a Number constant - not a method name - so NAMECALL
         // must NOT be assigned.
         let fake_byte: u8 = 0xE2;
         let call_byte: u8 = 0xC0;
@@ -17716,7 +17716,7 @@ mod tests {
         ctx.compute_frequencies(&chunk);
         detect_arithmetic(&chunk, &mut ctx);
 
-        // Assigns in order Add, Sub, Mul, ... — the single qualifying byte gets Add.
+        // Assigns in order Add, Sub, Mul, ... - the single qualifying byte gets Add.
         assert_eq!(
             ctx.map[arith_byte as usize],
             LuauOpcode::Add as u8,
@@ -17780,7 +17780,7 @@ mod tests {
 
     #[test]
     fn detect_arithmetic_k_rejects_string_constant_in_c() {
-        // Constants[0] is String, not Number — detector must not claim byte.
+        // Constants[0] is String, not Number - detector must not claim byte.
         let fake_byte: u8 = 0xB6;
         let mut code: Vec<u32> = Vec::new();
         for _ in 0..5 {
@@ -17803,7 +17803,7 @@ mod tests {
     #[test]
     fn comparing_a_register_with_itself_is_not_evidence_of_a_comparison_jump() {
         // 0xD2 outnumbers 0xD1 four sites to three, but every one of its sites
-        // compares a register with ITSELF — the shape JumpXEqKN produces for
+        // compares a register with ITSELF - the shape JumpXEqKN produces for
         // free whenever its constant index happens to equal A. Counting those
         // lets it outrank the byte that has real evidence and take the slot.
         //
@@ -17846,9 +17846,9 @@ mod tests {
         // Two comparison-jump bytes, identical in every respect the encoding can
         // show, separated only by the shape they sit in:
         //
-        //   0xC1  `repeat ... until a < b`  — jumps FORWARD over the backward
+        //   0xC1  `repeat ... until a < b`  - jumps FORWARD over the backward
         //                                     jump, so TRUE takes the branch
-        //   0xC2  a plain `if` guard        — TRUE falls through, so it is a
+        //   0xC2  a plain `if` guard        - TRUE falls through, so it is a
         //                                     NOT form
         //
         // Without the repeat-until site both land in the NOT bucket and 0xC1 is
@@ -17886,7 +17886,7 @@ mod tests {
 
     #[test]
     fn detect_arithmetic_k_does_not_read_aux_words_as_instructions() {
-        // The AUX word of an already-mapped AUX-bearing opcode is DATA — here a
+        // The AUX word of an already-mapped AUX-bearing opcode is DATA - here a
         // GETIMPORT path constant. Its low byte is whatever that datum happens
         // to be, and treating it as an instruction credits that byte with
         // arithmetic-K sightings it never had.
@@ -17956,12 +17956,12 @@ mod tests {
         // MOVE requires C=0 for ALL instances of the byte.
         // Even one C!=0 sample disqualifies THIS specific byte from being
         // picked as Move (detector may still pick a different qualifying byte,
-        // which is fine — we only assert the C!=0 byte itself is rejected).
+        // which is fine - we only assert the C!=0 byte itself is rejected).
         let fake_byte: u8 = 0x11;
         let code = vec![
             insn_abc(fake_byte, 1, 0, 0),
             insn_abc(fake_byte, 2, 0, 0),
-            insn_abc(fake_byte, 3, 1, 2), // C!=0 — disqualifies this byte
+            insn_abc(fake_byte, 3, 1, 2), // C!=0 - disqualifies this byte
             insn_abc(0xDD, 0, 0, 0),
         ];
         let chunk = chunk_from_code(code, 4);
@@ -18195,7 +18195,7 @@ mod tests {
 
         let mut ctx = DetectCtx::new();
         ctx.compute_frequencies(&chunk);
-        // Map Move but NOT GetUpval — should still bail.
+        // Map Move but NOT GetUpval - should still bail.
         ctx.map[0xAA as usize] = LuauOpcode::Move as u8;
         ctx.assigned[LuauOpcode::Move as usize] = true;
 
@@ -18257,7 +18257,7 @@ mod tests {
 
     #[test]
     fn detect_call_assigns_with_multireturn_c_zero_mix() {
-        // Mix of C=0 (multi-return) and C=1 (no return) — both qualify for the
+        // Mix of C=0 (multi-return) and C=1 (no return) - both qualify for the
         // c<=2 bucket. The c>0 ratio (50%) clears the >=15% gate.
         let call_byte: u8 = 0xC1;
         let mut code: Vec<u32> = Vec::new();
@@ -18288,7 +18288,7 @@ mod tests {
         // Without CALL pre-seeded, the detector requires count >= 2 AND >= 50%
         // string-AUX ratio. Two valid NAMECALLs (each AUX → string) must map.
         //
-        // "Without CALL" means ctx has not yet NAMED the CALL byte — not that
+        // "Without CALL" means ctx has not yet NAMED the CALL byte - not that
         // the code lacks one. Luau's VM falls out of the NAMECALL handler into
         // the CALL handler, so a NAMECALL with anything other than CALL two
         // words later is bytecode the compiler cannot emit. This fixture
@@ -18299,10 +18299,10 @@ mod tests {
         let code = vec![
             insn_abc(nc_byte, 2, 1, 0), // 0: NAMECALL → R2, self R1
             0x00000000,                 // 1: AUX → const 0 (string)
-            insn_abc(0xAA, 2, 1, 1),    // 2: the CALL, base R2 — byte not yet named
+            insn_abc(0xAA, 2, 1, 1),    // 2: the CALL, base R2 - byte not yet named
             insn_abc(nc_byte, 3, 2, 0), // 3: NAMECALL → R3, self R2
             0x00000000,                 // 4: AUX → const 0 (string)
-            insn_abc(0xAA, 3, 1, 1),    // 5: the CALL, base R3 — same byte
+            insn_abc(0xAA, 3, 1, 1),    // 5: the CALL, base R3 - same byte
             insn_abc(0xDD, 0, 0, 0),    // 6: filler
         ];
         let mut chunk = chunk_from_code(code, 8);
@@ -18324,7 +18324,7 @@ mod tests {
 
     #[test]
     fn detect_getimport_rejects_invalid_aux_count() {
-        // AUX has count=0 (invalid — must be 1..=3). Detector must skip.
+        // AUX has count=0 (invalid - must be 1..=3). Detector must skip.
         let gi_byte: u8 = 0xF2;
         let aux_bad = 0u32; // count = 0
         let code = vec![insn_ad(gi_byte, 5, 0), aux_bad, insn_abc(0xDD, 0, 0, 0)];
@@ -18384,7 +18384,7 @@ mod tests {
 
     #[test]
     fn detect_arithmetic_k_rejects_when_count_below_threshold() {
-        // Only 2 hits — below the count >= 3 gate. Must not assign.
+        // Only 2 hits - below the count >= 3 gate. Must not assign.
         let ak_byte: u8 = 0xB5;
         let code = vec![
             insn_abc(ak_byte, 0, 1, 0),
@@ -18443,7 +18443,7 @@ mod tests {
     #[test]
     fn detect_concat_requires_80pct_valid_ratio() {
         // 2 valid (B<C) and 3 invalid (B==C) for the same byte → 40% ratio.
-        // Below the 80% gate — must NOT be assigned.
+        // Below the 80% gate - must NOT be assigned.
         let cc_byte: u8 = 0xC8;
         let code = vec![
             insn_abc(cc_byte, 0, 1, 3), // valid
@@ -18534,7 +18534,7 @@ mod tests {
         let code = vec![
             insn_abc(fake_byte, 0, 0, 0),
             insn_abc(fake_byte, 1, 0, 0),
-            insn_abc(fake_byte, 2, 1, 0), // B=1 — disqualifying
+            insn_abc(fake_byte, 2, 1, 0), // B=1 - disqualifying
             insn_abc(0xDD, 0, 0, 0),
         ];
         let chunk = chunk_from_code(code, 4);
@@ -18582,7 +18582,7 @@ mod tests {
         let code = vec![
             insn_abc(fake, 0, 0, 0),
             insn_abc(fake, 0, 1, 0),
-            insn_abc(fake, 0, 2, 0), // B=2 — invalid for boolean
+            insn_abc(fake, 0, 2, 0), // B=2 - invalid for boolean
             insn_abc(0xDD, 0, 0, 0),
         ];
         let chunk = chunk_from_code(code, 4);
@@ -18857,7 +18857,7 @@ mod tests {
     #[test]
     fn detect_xeq_single_hit_accepts_not_flag_in_aux() {
         // AUX with bit 31 set (NOT flag) and low 31 bits == 0 must still map to
-        // JumpXEqKNil — the NOT flag just inverts the jump condition but the
+        // JumpXEqKNil - the NOT flag just inverts the jump condition but the
         // underlying compare is still against nil.
         let xeq_byte: u8 = 0x48;
         let chunk = build_xeq_return_proto(xeq_byte, 0, true); // AUX = 0x80000000
@@ -18876,7 +18876,7 @@ mod tests {
 
     #[test]
     fn detect_xeq_single_hit_rejects_aux_out_of_range() {
-        // AUX=5 (neither 0 nor 1) must NOT map to KNil/KB — that's a register
+        // AUX=5 (neither 0 nor 1) must NOT map to KNil/KB - that's a register
         // reference or a larger constant index.
         let xeq_byte: u8 = 0x49;
         let chunk = build_xeq_return_proto(xeq_byte, 5, false);
@@ -18909,10 +18909,10 @@ mod tests {
 
         let mut ctx = DetectCtx::new();
         ctx.compute_frequencies(&chunk);
-        // Seed RETURN+LOADK — but the body between pc+2 and target_pc
+        // Seed RETURN+LOADK - but the body between pc+2 and target_pc
         // (PCs 2 and 3) contains LOADK and FILLER only, no RETURN.
         // RETURN byte (0x82) is NOT in this chunk, so ctx.find_shuffled(Return)
-        // returns None — detector bails immediately.
+        // returns None - detector bails immediately.
         // To truly test has_return = false, we need Return mapped to a byte
         // not present in the body. Map it to 0x83 (not used in chunk).
         ctx.map[0x83u8 as usize] = LuauOpcode::Return as u8;
@@ -19033,7 +19033,7 @@ mod tests {
         // the conditional-jump shape test, and it is far more frequent than any
         // real branch. What gives it away is that D is a literal, not a
         // displacement, so a good share of its "targets" fall past the end of the
-        // proto — something a real branch never does.
+        // proto - something a real branch never does.
         let literal_byte: u8 = 0x39;
         let mut code = Vec::new();
         for _ in 0..6 {
@@ -19150,7 +19150,7 @@ mod tests {
     fn detect_loadk_counts_out_of_window_occurrences_as_impurity() {
         // Occurrences failing the `d >= 0 && a < max_stack` window are the very
         // evidence that the byte is not LOADK, yet the original accumulator only
-        // incremented inside that window — so they could never show up as
+        // incremented inside that window - so they could never show up as
         // impurity. A byte that is in-window a third of the time must be vetoed.
         let byte: u8 = 0x37;
         let mut code = Vec::new();
@@ -19175,7 +19175,7 @@ mod tests {
         // One structurally valid ForGPrepINext -> ForGLoopINext pair, but the
         // candidate loop byte occurs 40 times in the chunk. A real ForGLoopINext
         // is emitted once per ipairs loop, always as the target of its own prep,
-        // so 1 match cannot account for 40 occurrences — the byte is something
+        // so 1 match cannot account for 40 occurrences - the byte is something
         // else (on real Roblox bytecode it was LOADK, appearing 934 times).
         //
         // This matters more than a normal mis-assignment: the lifter emits

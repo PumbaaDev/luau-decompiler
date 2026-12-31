@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C5 — SETTABLEN / SETTABLE inline into pending table literals.
+//! Phase C5 - SETTABLEN / SETTABLE inline into pending table literals.
 //!
 //! Before C5: `local t = {}; t[1] = a; t[2] = b; return t` emitted the
 //! intermediate `t[N] = ...` as separate statements, leaving v\d+ temps
@@ -15,8 +15,8 @@
 //!   2. SETTABLEN non-contiguous index (falls back to `[N] = val`)
 //!   3. SETTABLE with constant Number key (same as SETTABLEN via different op)
 //!   4. SETTABLE with constant String key that's a valid identifier (Named)
-//!   5. SETTABLE with variable key (does NOT inline — dynamic key)
-//!   6. SETTABLEN after the table is read out (no inline — materialized)
+//!   5. SETTABLE with variable key (does NOT inline - dynamic key)
+//!   6. SETTABLEN after the table is read out (no inline - materialized)
 
 use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
@@ -106,7 +106,7 @@ fn c5_settablen_contiguous_becomes_array_literal() {
 // ─── 2. SETTABLEN non-contiguous → [N] = val form ───────────────────────────
 #[test]
 fn c5_settablen_noncontiguous_uses_indexed_field() {
-    // Set index 5 directly on empty table — no sequential run.
+    // Set index 5 directly on empty table - no sequential run.
     let code = vec![
         insn_abc(OP_NEWTABLE, 0, 0, 0),
         0u32,
@@ -182,7 +182,7 @@ fn c5_settable_const_string_key_inlines_named() {
 // ─── 5. SETTABLE with VARIABLE key (non-constant) does NOT inline ───────────
 #[test]
 fn c5_settable_variable_key_does_not_inline() {
-    // key comes from a parameter — not a constant — should fall back to stmt.
+    // key comes from a parameter - not a constant - should fall back to stmt.
     // proto has 1 param (R0 = key), then:
     //   R1 = {}         NEWTABLE
     //   R2 = 5          LOADN

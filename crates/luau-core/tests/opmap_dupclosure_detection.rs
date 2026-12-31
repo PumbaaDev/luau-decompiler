@@ -194,7 +194,7 @@ fn closure_opcode_is_mapped_for_multi_proto_chunks() {
     );
 }
 
-/// The consequence test — the one that would have caught RefCounter.
+/// The consequence test - the one that would have caught RefCounter.
 #[test]
 fn table_fields_are_not_all_the_same_unbound_register() {
     let files = bytecode_files();

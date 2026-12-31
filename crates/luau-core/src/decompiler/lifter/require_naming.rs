@@ -29,6 +29,7 @@ pub(super) enum Slot {
 
 pub(super) fn walk_expr(e: &mut Expr, f: &mut dyn FnMut(&mut String, Slot)) {
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values_mut(parts).for_each(|v| walk_expr(v, f)),
         Expr::Name(n) => f(n, Slot::Use),
         Expr::Field { object, .. } => walk_expr(object, f),
         Expr::Index { object, key } => {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C10Q — extend `{K="K"}` dead-local drop to any local name.
+//! Phase C10Q - extend `{K="K"}` dead-local drop to any local name.
 //!
 //! C10b originally only dropped `local v_N = { K = "K" }`. The the reference
 //! HUD corpus has ~1611 `Get = "Get"` occurrences inside deeply-nested
@@ -13,7 +13,7 @@
 //! write if the `local` disappeared).
 //!
 //! Tests in this module go directly against
-//! `eliminate_dead_key_eq_value_locals` — a private post-pass in
+//! `eliminate_dead_key_eq_value_locals` - a private post-pass in
 //! `lifter/mod.rs`. The pass is reachable from this submodule without
 //! a visibility change.
 
@@ -115,7 +115,7 @@ fn keeps_local_when_reassigned_later() {
 
 #[test]
 fn keeps_non_kv_table() {
-    // local Foo = {Get = 42}; — value is not a string matching the key
+    // local Foo = {Get = 42}; - value is not a string matching the key
     let mut stmts = vec![
         Stat::Local {
             names: vec!["Foo".to_string()],
@@ -135,7 +135,7 @@ fn keeps_non_kv_table() {
 
 #[test]
 fn keeps_kv_mismatch() {
-    // local Foo = {Get = "Got"}; — key != value
+    // local Foo = {Get = "Got"}; - key != value
     let mut stmts = vec![local_kv("Foo", "Get", "Got"), ret_nothing()];
     eliminate_dead_key_eq_value_locals(&mut stmts);
     assert_eq!(stmts.len(), 2, "K != V must not be dropped");

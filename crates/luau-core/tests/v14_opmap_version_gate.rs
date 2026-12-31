@@ -61,11 +61,11 @@ fn live_v14_chunk_decodes_in_the_default_library_mode() {
     let src = luau_core::decompile(&bc)
         .unwrap_or_else(|e| panic!("live v14 must decode from the measured entry: {e:#}"));
     let lines = src.lines().count();
-    // Reference oracle decompile of this script is 35 lines; the detector garbage was 7.
+    // reference decompiler's decompile of this script is 35 lines; the detector garbage was 7.
     // The floor was 25 until the value-join fold (1 Nov 2026) turned
     // `local v; if 0 < a then v = a < huge else v = false end; assert(v, ..)`
     // into the equivalent `assert(0 < a and a < huge, ..)` (checked by hand
-    // against reference oracle), giving 18 lines. The content checks keep it strict:
+    // against reference decompiler), giving 18 lines. The content checks keep it strict:
     // every assert message and the final arithmetic must survive.
     assert!(
         (15..=60).contains(&lines),

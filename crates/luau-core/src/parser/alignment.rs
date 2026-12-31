@@ -8,9 +8,9 @@
 //!
 //! Everything else in this crate *guesses* the permutation from structure, and
 //! guessing has a ceiling. This module does not guess. If you can obtain the
-//! same program compiled twice — once by a compiler whose opcode numbering is
+//! same program compiled twice - once by a compiler whose opcode numbering is
 //! documented (upstream `luau-compile`), once by the compiler whose numbering
-//! is secret — then the permutation is a fact you can read off, not a
+//! is secret - then the permutation is a fact you can read off, not a
 //! hypothesis you have to score.
 //!
 //! # The bootstrap problem, and why it does not exist here
@@ -36,7 +36,7 @@
 //! permutation relabels the opcode byte and nothing else, so at every
 //! instruction position bits 8..31 of the two words must be identical, and AUX
 //! words must match in full. 32-bit equality on every non-opcode bit is an
-//! extremely strong check — it fails immediately if the two compilers disagree
+//! extremely strong check - it fails immediately if the two compilers disagree
 //! about register allocation, jump distance, constant ordering or anything
 //! else.
 //!
@@ -48,7 +48,7 @@
 //!
 //! Resolve a disagreement. Every mapping produced here is exact or absent. If
 //! one canonical opcode is seen at two different bytes, or one byte is seen
-//! carrying two different opcodes, that is a contradiction — one of the two
+//! carrying two different opcodes, that is a contradiction - one of the two
 //! readings is wrong and there is no way to tell which. Both are dropped and
 //! the contradiction is reported. Majority voting belongs in `consensus`, where
 //! the inputs are guesses; it has no place where the inputs are observations.
@@ -104,7 +104,7 @@ pub struct ProtoReject {
 /// not the same code", which is information, not failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
-    /// Different instruction counts — different code, full stop.
+    /// Different instruction counts - different code, full stop.
     CodeLenMismatch { known: usize, unknown: usize },
     /// A byte in the KNOWN stream is not a canonical opcode, so the reference
     /// side is not what it claims to be (wrong compiler, or already shuffled).
@@ -268,7 +268,7 @@ impl Alignment {
     }
 }
 
-/// Is `map` a partial bijection — a function whose inverse is also a function?
+/// Is `map` a partial bijection - a function whose inverse is also a function?
 ///
 /// A permutation cannot send two bytes to the same opcode. If it appears to,
 /// the map was not derived by alignment and must not be treated as exact.
@@ -486,7 +486,7 @@ pub fn union_alignments(parts: &[Alignment]) -> Alignment {
 /// This checks something the derivation itself cannot: that the finished map,
 /// used the way the decompiler will use it, actually recovers the program we
 /// already know the answer for. The "known answer" is our own compilation of
-/// our own source — no external oracle is consulted.
+/// our own source - no external oracle is consulted.
 pub fn validate_against_canonical(
     map: &[u8; 256],
     known: &Chunk,

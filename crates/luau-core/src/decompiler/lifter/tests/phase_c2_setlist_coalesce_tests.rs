@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C2 pass #4 — SETLIST / sequential-integer-index table coalesce.
+//! Phase C2 pass #4 - SETLIST / sequential-integer-index table coalesce.
 //!
 //! The lifter emits `local t = {}; t[1] = a; t[2] = b; t[3] = c` for the
 //! SETLIST bytecode family.  After `reconstruct_table_constructors` runs,
@@ -16,7 +16,7 @@
 //!
 //! Tests:
 //!   1. basic 5-element array folds every field to Sequential
-//!   2. gap in indices (1, 2, 4 — missing 3) — fold only the 1,2 prefix,
+//!   2. gap in indices (1, 2, 4 - missing 3) - fold only the 1,2 prefix,
 //!      the gap entry stays `Indexed`
 
 use super::super::{coalesce_setlist_sequential, reconstruct_table_constructors};
@@ -124,7 +124,7 @@ fn c2_basic_five_element_array_folds_to_sequential() {
     }
 }
 
-// ─── Test 2: gap in indices (1, 2, 4 — missing 3) — must NOT fold gap ──
+// ─── Test 2: gap in indices (1, 2, 4 - missing 3) - must NOT fold gap ──
 
 #[test]
 fn c2_gap_in_indices_does_not_fold_past_gap() {
@@ -144,7 +144,7 @@ fn c2_gap_in_indices_does_not_fold_past_gap() {
     reconstruct_table_constructors(&mut stmts);
     coalesce_setlist_sequential(&mut stmts);
 
-    // All three field-assigns should still be absorbed into the Table —
+    // All three field-assigns should still be absorbed into the Table -
     // reconstruct_table_constructors folds any indexed writes.
     assert_eq!(
         stmts.len(),
@@ -197,7 +197,7 @@ fn c2_gap_in_indices_does_not_fold_past_gap() {
         other => panic!("expected Local seed, got {:?}", other),
     }
 
-    // Silence unused-import warning for `name` — we only use helper fns above.
+    // Silence unused-import warning for `name` - we only use helper fns above.
     let _ = name;
 }
 

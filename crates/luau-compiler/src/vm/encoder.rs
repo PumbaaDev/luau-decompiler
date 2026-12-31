@@ -38,8 +38,8 @@ struct Encoder {
 
 struct Frame {
     /// Index of the proto this frame is encoding into. Currently consumed
-    /// only by debug logging — the encoder uses `frames.last()` to access
-    /// the current frame's data — but Phase 5+ passes that walk the frame
+    /// only by debug logging - the encoder uses `frames.last()` to access
+    /// the current frame's data - but Phase 5+ passes that walk the frame
     /// stack from the outside need it.
     #[allow(dead_code)]
     proto_idx: usize,
@@ -56,14 +56,14 @@ struct Frame {
     /// operand backpatched to the loop's exit point. Pushed on loop entry,
     /// popped on loop exit.
     break_patches: Vec<Vec<usize>>,
-    /// Same shape for `continue` jumps — backpatched to loop top.
+    /// Same shape for `continue` jumps - backpatched to loop top.
     continue_patches: Vec<Vec<usize>>,
 }
 
 #[derive(Default)]
 struct Scope {
     locals: Vec<LocalBinding>,
-    /// `next_slot` value at scope entry — used to roll back local allocation
+    /// `next_slot` value at scope entry - used to roll back local allocation
     /// when the scope ends.
     base_slot: u16,
 }
@@ -883,7 +883,7 @@ impl Encoder {
         let delta = target as i32 - next_pc;
         let delta_instrs = delta / INSTR_WIDTH as i32;
         if delta_instrs > i16::MAX as i32 || delta_instrs < i16::MIN as i32 {
-            // Out of range — error here would surface bugs early. For Phase 1
+            // Out of range - error here would surface bugs early. For Phase 1
             // we panic loudly; Phase 6 will report this gracefully.
             panic!(
                 "jump out of i16 range: delta_instrs={delta_instrs} at={at} target={target}"

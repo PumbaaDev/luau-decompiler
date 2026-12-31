@@ -4,10 +4,10 @@
 //! Pre-branch seed SHAPE must not decide register identity at a branch.
 //!
 //! `premateralize_branch_escapes_spans` threads ONE identity through a branch
-//! for a register that (a) an arm writes and (c) later code reads — but its
+//! for a register that (a) an arm writes and (c) later code reads - but its
 //! shape gate only accepted registers holding a parked LITERAL. A COMPLEX-
-//! parked register — one holding a parked pure expression such as
-//! `self.Amount` or `self.Amount .. " Pair"` — fell through and lost the
+//! parked register - one holding a parked pure expression such as
+//! `self.Amount` or `self.Amount .. " Pair"` - fell through and lost the
 //! binding at the join exactly the way the literal shape used to (26f939b):
 //! the post-merge read minted `v2`, free_var_decls hoisted `local v2`, and the
 //! checker flagged declared_never_assigned. Census exhibits, both traced to
@@ -23,7 +23,7 @@
 //! already a declared local (`local X = f()`) rebound inside an arm. Pinning
 //! that already-declared name across the arm ranges bought +4 clean per corpus
 //! but threaded the name over reused compare/scratch operands and orphaned a
-//! later reader in TWO previously-clean files (476_BadgeMenu — clean bytecode —
+//! later reader in TWO previously-clean files (476_BadgeMenu - clean bytecode -
 //! and 111_Mechsquitos). It is a genuine residual, but pin-only threading is
 //! the wrong cure; excluded until a pass can tell a carried identity from a
 //! repurposed register.
@@ -109,7 +109,7 @@ fn vn_idents(out: &str) -> Vec<String> {
     found.into_iter().collect()
 }
 
-/// `local r = a(); if a then r = 7 else r = 8 end; a(r)` — NAME-seeded diamond:
+/// `local r = a(); if a then r = 7 else r = 8 end; a(r)` - NAME-seeded diamond:
 ///
 /// ```text
 /// pc0: MOVE R2, R0
@@ -158,7 +158,7 @@ fn name_seeded_register_keeps_identity_across_diamond() {
     assert_all_reads_bound(&out);
 }
 
-/// `local r = a + b; if a then r = 7 else r = 8 end; a(r)` — COMPLEX-parked
+/// `local r = a + b; if a then r = 7 else r = 8 end; a(r)` - COMPLEX-parked
 /// diamond. The pre-branch seed is a parked pure BinOp, not a literal:
 ///
 /// ```text
@@ -203,10 +203,10 @@ fn complex_parked_register_keeps_identity_across_diamond() {
     assert_all_reads_bound(&out);
 }
 
-/// `local r = a + b; if a then r = 7 end; a(r)` — the single-arm inline guard
+/// `local r = a + b; if a then r = 7 end; a(r)` - the single-arm inline guard
 /// over a complex-parked seed. The inline path hard-restores the snapshot, so
 /// pre-fix the arm write was annihilated SILENTLY (the join re-read the parked
-/// `a + b`, no unbound vN to flag — the checker-invisible half of the class):
+/// `a + b`, no unbound vN to flag - the checker-invisible half of the class):
 ///
 /// ```text
 /// pc0: ADD R2, R0, R1       -- r = a + b  → parked
@@ -248,7 +248,7 @@ fn complex_parked_register_survives_inline_guard() {
 //
 // The three tests above pass even pre-fix: literal-armed diamonds are
 // absorbed by the selection-expression reconstruction before the parked-arm
-// collapse can bite. The census exhibits are NOT that shape — their arms are
+// collapse can bite. The census exhibits are NOT that shape - their arms are
 // self-referencing or impure, which is exactly where the binding died.
 
 /// The identifier the final `arg1(...)` consumer reads.
@@ -259,8 +259,8 @@ fn final_call_arg(out: &str) -> String {
     rest[..end].trim().to_string()
 }
 
-/// Is there a bare (re)assignment statement line — `X = ...`, `X += ...`,
-/// `X ..= ...` — without a `local` prefix?
+/// Is there a bare (re)assignment statement line - `X = ...`, `X += ...`,
+/// `X ..= ...` - without a `local` prefix?
 fn has_reassignment_line(out: &str, id: &str) -> bool {
     out.lines().map(|l| l.trim()).any(|l| {
         let Some(rest) = l.strip_prefix(id) else {
@@ -310,11 +310,11 @@ fn complex_parked_selfref_arm_reaches_the_join() {
     assert!(
         !id.is_empty() && id.chars().all(|c| c.is_alphanumeric() || c == '_'),
         "consumer must read ONE bound identity, not an inlined stale \
-         expression — got `{id}`:\n{out}"
+         expression - got `{id}`:\n{out}"
     );
     assert!(
         has_reassignment_line(&out, &id),
-        "the arm write never reaches `{id}` — no reassignment emitted:\n{out}"
+        "the arm write never reaches `{id}` - no reassignment emitted:\n{out}"
     );
     assert_all_reads_bound(&out);
 }

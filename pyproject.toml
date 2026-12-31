@@ -1,0 +1,42 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "luau-decompiler"
+version = "0.4.0"
+authors = [{ name = "PumbaaDev" }]
+description = "Offline Luau bytecode decompiler, disassembler and control-flow graph export"
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.9"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Rust",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: GNU Affero General Public License v3",
+]
+
+[project.urls]
+Homepage = "https://github.com/PumbaaDev/luau-decompiler"
+Repository = "https://github.com/PumbaaDev/luau-decompiler"
+
+[tool.maturin]
+# The repository root is a virtual Cargo workspace, so point at the binding crate.
+manifest-path = "crates/luau-py/Cargo.toml"
+python-source = "python"
+module-name = "luau_decompiler._native"
+features = ["pyo3/abi3-py39"]
+strip = true
+# luau-core embeds this file at compile time, so a source distribution needs it.
+include = [{ path = "crates/luau-core/opmap_db/roblox_v9_live.json", format = "sdist" }]
+# Tests, their captured bytecode and examples are not needed to build and are not
+# published. Keep crates/luau-core/probe: the core embeds it at compile time.
+exclude = [
+    { path = "crates/luau-core/src/**/tests/fixtures/**", format = "sdist" },
+    { path = "crates/luau-core/tests/**", format = "sdist" },
+    { path = "crates/luau-core/examples/**", format = "sdist" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

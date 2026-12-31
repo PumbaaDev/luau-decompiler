@@ -10,14 +10,14 @@
 //! handler's "resolve Name arguments for string-arg methods" backward scan
 //! (opcode_handlers.rs, near the B0.128 comment) accepted ANY instruction
 //! that wrote the argument register and reinterpreted its raw D-field bits
-//! as a constant table index — without checking that instruction was
+//! as a constant table index - without checking that instruction was
 //! actually a LOADK. Here the writer was `MOVE Rdst Rsrc` (an ABC-format
 //! instruction copying a live DIV-result local into the argument
 //! register); MOVE's D-field reinterpretation is just its B/C register
 //! bytes (`B | C<<8`), which coincidentally equals a VALID string constant
 //! slot in the real corpus file (K15="CooldownLabel", unrelated debug
 //! text from an earlier `FindFirstChild("CooldownLabel")` in the same
-//! function) — so a genuine numeric local got silently replaced by an
+//! function) - so a genuine numeric local got silently replaced by an
 //! unrelated string literal.
 //!
 //! This test reproduces the exact shape with a MOVE from a DIV result
@@ -87,7 +87,7 @@ fn setattribute_move_arg_from_div_is_not_replaced_by_stale_constant() {
     // R8 = R6 / R7        <- the real value ("Text2"-equivalent), reg 8
     // NAMECALL R1, R0, aux="SetAttribute"  -> R2 = self(Cooldown), R1 pending
     // R3 = "Percentage"   (LOADK, arg1)
-    // R4 = R8             (MOVE, arg2 — the DIV result, NOT a LOADK)
+    // R4 = R8             (MOVE, arg2 - the DIV result, NOT a LOADK)
     // CALL R1 args=(self,arg1,arg2)=3 results=0
     // RETURN
     //

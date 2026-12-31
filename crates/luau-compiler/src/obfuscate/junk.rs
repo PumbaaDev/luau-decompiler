@@ -4,7 +4,7 @@
 //! Phase 4: decoy constants.
 //!
 //! Inject a handful of random byte strings into the constant pool. They're
-//! never referenced by any emitted instruction, so they're inert at runtime —
+//! never referenced by any emitted instruction, so they're inert at runtime -
 //! but because they contribute to the encrypted-byte hash (Phase 2's tamper
 //! protection), an attacker can't strip them without breaking decryption.
 

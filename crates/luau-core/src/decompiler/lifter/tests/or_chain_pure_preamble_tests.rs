@@ -9,7 +9,7 @@
 //! `find_or_chain_return_guard` used to accept only BARE interior links, so the
 //! chain stopped after one link, the plain if/else structurer flattened the
 //! guard, and the shared terminal was emitted after `return true` and removed as
-//! dead code — the call vanished (`calls_not_emitted`; reproduced from canonical
+//! dead code - the call vanished (`calls_not_emitted`; reproduced from canonical
 //! `luau-compile -O1` and on AdoptMe `ToppingsHelper`-style guards). These tests
 //! hand-assemble that shape and pin that the terminal's call survives, guarded,
 //! before the trailing `return true`.
@@ -62,7 +62,7 @@ fn chunk_of(code: Vec<u32>, constants: Vec<Constant>, num_params: u8) -> Chunk {
 /// The entry link computes its tested value with a CALL (as `ToppingsHelper`'s
 /// `get_equipped_by_category(..)[1]` does), which keeps the shape out of
 /// `Region::GuardedTailIf` (that matcher wants a pure entry) and routes it to
-/// the OR-chain matcher — the path that used to reject the second link.
+/// the OR-chain matcher - the path that used to reject the second link.
 ///
 /// ```lua
 /// -- params: get (R0), warn (R1)

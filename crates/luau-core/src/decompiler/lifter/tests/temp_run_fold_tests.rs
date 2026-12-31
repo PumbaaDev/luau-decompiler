@@ -23,7 +23,7 @@ fn cframe_new(k: usize) -> Expr {
     }
 }
 
-/// `{ "Keyframe", k, { { "body", <slot>, 0, {} } } }` — 00316's keyframe row.
+/// `{ "Keyframe", k, { { "body", <slot>, 0, {} } } }` - 00316's keyframe row.
 fn keyframe(k: usize, slot: Expr) -> Expr {
     let pose = Expr::Table {
         fields: vec![

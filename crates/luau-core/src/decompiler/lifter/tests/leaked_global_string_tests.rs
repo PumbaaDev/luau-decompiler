@@ -59,7 +59,7 @@ fn decompile(chunk: &Chunk) -> String {
     decompile_proto(&mut ctx, &chunk.protos[0], 0, 0)
 }
 
-/// `return "error", true` — the 1b8591b7 shape.
+/// `return "error", true` - the 1b8591b7 shape.
 fn return_error_tag_chunk() -> Chunk {
     let code = vec![
         insn_ad(OP_LOADK, 0, 0),      // R0 = K0 "error"
@@ -69,7 +69,7 @@ fn return_error_tag_chunk() -> Chunk {
     make_chunk(code, vec![Constant::String("error".into())], 0)
 }
 
-/// `arg0.Status = "math"` — a SETTABLEKS value that equals a library name.
+/// `arg0.Status = "math"` - a SETTABLEKS value that equals a library name.
 fn settableks_math_chunk() -> Chunk {
     let code = vec![
         insn_ad(OP_LOADK, 1, 1), // R1 = K1 "math"

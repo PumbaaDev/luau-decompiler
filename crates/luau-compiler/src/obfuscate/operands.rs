@@ -8,11 +8,11 @@
 //! operand bytes (positions +1..+5 of the instruction) get XORed with a
 //! per-instruction key derived from `(proto_key, byte_offset)`. The Phase 2
 //! global keystream then XORs every byte uniformly on top, so the operand
-//! scrambling sits *inside* the encryption layer — even after Phase 2
+//! scrambling sits *inside* the encryption layer - even after Phase 2
 //! decryption, operand values remain garbled until the dispatcher reverses
 //! the scramble at decode time.
 //!
-//! Opcode bytes (offset +0) are NOT touched here — Phase 5 already permutes
+//! Opcode bytes (offset +0) are NOT touched here - Phase 5 already permutes
 //! them and we don't want to interfere with that mapping.
 
 use crate::vm::{Module, INSTR_WIDTH};

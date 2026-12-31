@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.46A — post-AST `while true do <body>; if cond then break end end`
+//! Phase B0.46A - post-AST `while true do <body>; if cond then break end end`
 //! → `repeat <body> until cond` rewriter.
 //!
 //! These tests target `convert_while_true_break_to_repeat` directly
@@ -257,7 +257,7 @@ fn b046a_positive_nested_inside_outer_loop() {
 
 #[test]
 fn b046a_helper_rejects_empty_body() {
-    // Just `if cond then break end` alone — body.len() == 1, no preceding
+    // Just `if cond then break end` alone - body.len() == 1, no preceding
     // stmts. Must NOT match (we require a non-empty repeat body).
     let body = vec![if_break(name("cond"))];
     assert!(!matches_repeat_until_shape(&body));
@@ -265,7 +265,7 @@ fn b046a_helper_rejects_empty_body() {
 
 #[test]
 fn b046a_helper_rejects_then_body_more_than_break() {
-    // if cond then x=1; break end — then_body has 2 stmts, not just Break.
+    // if cond then x=1; break end - then_body has 2 stmts, not just Break.
     let bad_if = Stat::If {
         condition: name("cond"),
         then_body: vec![assign("x", num(1.0)), Stat::Break],
@@ -278,7 +278,7 @@ fn b046a_helper_rejects_then_body_more_than_break() {
 
 #[test]
 fn b046a_helper_rejects_then_body_not_break() {
-    // if cond then return end — then_body's single stmt is Return, not Break.
+    // if cond then return end - then_body's single stmt is Return, not Break.
     let bad_if = Stat::If {
         condition: name("cond"),
         then_body: vec![Stat::Return { values: vec![] }],

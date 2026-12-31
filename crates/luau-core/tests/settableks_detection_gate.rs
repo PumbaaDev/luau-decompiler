@@ -11,9 +11,9 @@
 //! (crates/luau-core/src/parser/opmap.rs) runs BEFORE `detect_table_ops` and
 //! claims whichever byte scores highest on its survivor count.
 //!
-//! Once a byte is claimed, `detect_table_ops` skips it forever —
+//! Once a byte is claimed, `detect_table_ops` skips it forever -
 //!     if ctx.is_mapped(op) { continue; }
-//! — and every later pass carries the same filter. There is NO recovery
+//! - and every later pass carries the same filter. There is NO recovery
 //! path. So when NAMECALL wins the byte that is really SETTABLEKS, the chunk
 //! is decompiled with no SETTABLEKS mapping at all: every `t.k = v` in that
 //! file is decoded as something else, or invented by bijection completion in
@@ -37,13 +37,13 @@
 //!      have a clear winner or the test fails on that instead.
 //!
 //!   2. The denominator is the PRESENCE MASK, not the file list. A file that
-//!      never contains the byte is an absence, not a miss, and is excluded —
+//!      never contains the byte is an absence, not a miss, and is excluded -
 //!      the same distinction `OpcodeMap::present_byte_mask` exists to make.
 //!      Presence is measured by the AUX-skipping instruction walk, so an AUX
 //!      data word whose low byte happens to equal the subject byte cannot be
 //!      mistaken for an occurrence of it.
 //!
-//!   3. The assertion is on the PRE-COMPLETION map — real evidence only.
+//!   3. The assertion is on the PRE-COMPLETION map - real evidence only.
 //!      Tier 9 bijection completion will happily fill SETTABLEKS in from the
 //!      leftovers; that fill is a guess with nothing behind it, and counting
 //!      it would make this test green while the defect is untouched. That is
@@ -302,7 +302,7 @@ fn settableks_is_detected_wherever_its_byte_occurs() {
         "byte 0x{:02X} was elected SETTABLEKS by {} chunk(s) but the presence \
          walk says it never occurs at a true instruction position anywhere. \
          The election and the presence mask disagree, which means one of them \
-         is broken — this is not a pass.",
+         is broken - this is not a pass.",
         subject_byte,
         winner_votes
     );
@@ -314,7 +314,7 @@ fn settableks_is_detected_wherever_its_byte_occurs() {
          Those files are decompiled with no SETTABLEKS mapping: every field \
          store in them is decoded as some other opcode, or invented outright \
          by Tier 9 bijection completion.\n\
-         This is a detector-ordering defect, not a measurement artifact — see \
+         This is a detector-ordering defect, not a measurement artifact - see \
          this file's doc comment. Fix the detector; do not relax the test.",
         failures.len(),
         contains_byte,

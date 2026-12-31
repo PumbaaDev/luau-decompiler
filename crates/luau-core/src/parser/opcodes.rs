@@ -223,7 +223,7 @@ pub enum LuauOpcode {
     // ── Roblox-specific extensions: native bitwise operators (Roblox Luau v4+) ──
     // These opcodes are Roblox additions beyond open-source Luau canonical 83.
     // All use ABC format (A=dest, B=left, C=right register OR constant index).
-    // No AUX word — single-word instructions.
+    // No AUX word - single-word instructions.
     /// A: target; B: left register; C: right register  →  R(A) = R(B) & R(C)
     Band = 84,
     /// A: target; B: left register; C: right register  →  R(A) = R(B) | R(C)
@@ -244,36 +244,36 @@ pub enum LuauOpcode {
     // ── Roblox-specific extensions beyond canonical 91 ──
     // Exact semantics unknown; unary shape (A=dst, B=src, C=0) confirmed from corpus.
     // Emitted as placeholder calls in the decompiler output.
-    /// A: target; B: source; C: 0  — Roblox extension, unary, exact op unknown
+    /// A: target; B: source; C: 0  - Roblox extension, unary, exact op unknown
     RbxExt92 = 92,
-    /// A: target; B: source; C: 0  — Roblox extension, unary, exact op unknown
+    /// A: target; B: source; C: 0  - Roblox extension, unary, exact op unknown
     RbxExt93 = 93,
-    /// A: target; B: source; C: 0  — Roblox extension, unary, exact op unknown
+    /// A: target; B: source; C: 0  - Roblox extension, unary, exact op unknown
     RbxExt94 = 94,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt95 = 95,
-    /// A: target; B: source; C: 0  — Roblox extension, unary, exact op unknown
+    /// A: target; B: source; C: 0  - Roblox extension, unary, exact op unknown
     RbxExt96 = 96,
-    /// A: target; B: source; C: 0  — Roblox extension, unary, exact op unknown
+    /// A: target; B: source; C: 0  - Roblox extension, unary, exact op unknown
     RbxExt97 = 97,
-    /// A: target; B: source; C: 0  — Roblox extension, unary, exact op unknown
+    /// A: target; B: source; C: 0  - Roblox extension, unary, exact op unknown
     RbxExt98 = 98,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt99 = 99,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt100 = 100,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt101 = 101,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt102 = 102,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt103 = 103,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt104 = 104,
-    /// A: target; B: left; C: right  — Roblox extension, binary, exact op unknown
+    /// A: target; B: left; C: right  - Roblox extension, binary, exact op unknown
     RbxExt105 = 105,
 
-    /// CALLFB — Roblox v11+ call-feedback opcode: a plain CALL (same A/B/C
+    /// CALLFB - Roblox v11+ call-feedback opcode: a plain CALL (same A/B/C
     /// operands) followed by one feedback-slot AUX word. The live v12 client
     /// emits it in place of CALL wherever call feedback is on. It carries an
     /// AUX word (see `has_aux`); `remap_chunk` normalises it to a bare CALL and
@@ -281,7 +281,7 @@ pub enum LuauOpcode {
     /// semantics with every jump offset preserved.
     CallFb = 106,
 
-    /// FASTPCALL — v14+ fast path for `pcall`/`xpcall`. Same shape as FASTCALL:
+    /// FASTPCALL - v14+ fast path for `pcall`/`xpcall`. Same shape as FASTCALL:
     /// A = protected-function id (0 pcall, 1 xpcall), B = explicit argument
     /// count, C = jump offset to the following CALL, NO aux word. Like the other
     /// FASTCALL forms it is a speculative mirror of that CALL, so `remap_chunk`
@@ -292,40 +292,40 @@ pub enum LuauOpcode {
     // Internal numbers 108.. are private to this decompiler: no Roblox shuffle
     // or measured opmap targets them, so Roblox v3-v9 decoding is untouched.
     // They are reached only through `OpcodeMap::upstream_luau`.
-    /// GETUDATAKS (v9+) — atom-based userdata field read. Same operands as
+    /// GETUDATAKS (v9+) - atom-based userdata field read. Same operands as
     /// GETTABLEKS, except only the LOW 16 BITS of AUX are the constant index
     /// (the high bits are a runtime cache). A: target; B: userdata register.
     GetUdataKS = 108,
-    /// SETUDATAKS (v9+) — userdata field write; SETTABLEKS with a 16-bit AUX
+    /// SETUDATAKS (v9+) - userdata field write; SETTABLEKS with a 16-bit AUX
     /// constant index. A: source; B: userdata register.
     SetUdataKS = 109,
-    /// NAMECALLUDATA (v9+) — userdata method call prep; NAMECALL with a 16-bit
+    /// NAMECALLUDATA (v9+) - userdata method call prep; NAMECALL with a 16-bit
     /// AUX constant index. A: target; B: object register.
     NameCallUdata = 110,
-    /// CMPPROTO (v11+) — A: closure register; D: jump offset taken when the
+    /// CMPPROTO (v11+) - A: closure register; D: jump offset taken when the
     /// closure's proto id does NOT match; AUX: proto id. Guards a speculative
     /// fast path; the jump target is the generic path that is valid for any
     /// callee, so `remap_chunk` rewrites it to an unconditional JUMP there.
     CmpProto = 111,
-    /// NEWCLASSMEMBER (v10 / v100) — register a method on a class object.
+    /// NEWCLASSMEMBER (v10 / v100) - register a method on a class object.
     /// A: class register; B: visibility; C: value register; AUX: member name
     /// constant (public) or private method index in the low 8 bits.
     NewClassMember = 112,
-    /// NEWCLASS (v100) — reify a class object. A: target; B: superclass register
+    /// NEWCLASS (v100) - reify a class object. A: target; B: superclass register
     /// (0xFF none); C: bit 0 = open; AUX: constant index of the class shape.
     NewClass = 113,
-    /// CONSTRUCT (v100) — speculative object construction. A: target;
+    /// CONSTRUCT (v100) - speculative object construction. A: target;
     /// B: register likely holding a class; AUX: feedback slot id.
     Construct = 114,
-    /// FINCONSTRUCT (v100) — finishes a CONSTRUCT or falls back to the CALL
+    /// FINCONSTRUCT (v100) - finishes a CONSTRUCT or falls back to the CALL
     /// that follows. A: source; C: jump offset to that CALL. NO aux word; a
     /// fastcall-shaped mirror of the CALL, so the lifter skips it.
     FinConstruct = 115,
-    /// GETPRIVATEFIELD (v100) — A: target; B: instance/class register;
+    /// GETPRIVATEFIELD (v100) - A: target; B: instance/class register;
     /// C: upvalue index of the expected class; AUX: low 8 bits field offset,
     /// bit 8 static, bit 9 namecall.
     GetPrivateField = 116,
-    /// SETPRIVATEFIELD (v100) — A: source; B: instance register; C: upvalue
+    /// SETPRIVATEFIELD (v100) - A: source; B: instance register; C: upvalue
     /// index of the expected class; AUX: low 8 bits field offset.
     SetPrivateField = 117,
 

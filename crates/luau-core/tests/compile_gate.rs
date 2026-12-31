@@ -12,7 +12,7 @@
 //!   * `free_var_decls` declared dropped values at chunk top, which took
 //!     `undefined_local` to 0 while leaving 532 files silently nil
 //!
-//! This check cannot be blunted, because I do not decide the outcome — the
+//! This check cannot be blunted, because I do not decide the outcome - the
 //! Luau compiler does. Output either parses and compiles or it does not.
 //! There is no heuristic, no threshold, and no judgement call.
 //!
@@ -22,8 +22,8 @@
 //! definitively broken, and no argument can rescue it.
 //!
 //! ── WHAT IT CANNOT DO ───────────────────────────────────────────────────
-//! True round-trip verification — run the original and the recovered source
-//! and compare behaviour — is impossible for this corpus. Roblox bytecode
+//! True round-trip verification - run the original and the recovered source
+//! and compare behaviour - is impossible for this corpus. Roblox bytecode
 //! references `game`, `workspace` and `Enum`, none of which exist in a
 //! standalone Luau VM. So compiling is as far as local verification reaches.
 //!
@@ -47,7 +47,7 @@ fn luau_compile() -> Option<PathBuf> {
 
 /// The compiler's diagnostic, with the leading file path stripped.
 ///
-/// The first version matched any line containing ':' — which is the file path
+/// The first version matched any line containing ':' - which is the file path
 /// prefix on every diagnostic line. Result: 66 failures all reported as the
 /// path, classified "other", and no idea what was actually wrong. A harness
 /// that reports failures without their cause is barely better than a count.
@@ -161,7 +161,7 @@ fn our_output_compiles() {
 
     eprintln!();
     eprintln!("================================================================");
-    eprintln!("  COMPILE GATE — the Luau compiler decides, not us");
+    eprintln!("  COMPILE GATE - the Luau compiler decides, not us");
     eprintln!("================================================================");
     eprintln!("  {}", dir);
     eprintln!();
@@ -264,7 +264,7 @@ fn gate_rejects_known_bad_source() {
         .expect("run");
     assert!(
         !out.status.success(),
-        "gate accepted syntactically invalid source — the harness is not testing anything"
+        "gate accepted syntactically invalid source - the harness is not testing anything"
     );
 
     let good = dir.join("good.lua");
@@ -276,7 +276,7 @@ fn gate_rejects_known_bad_source() {
         .expect("run");
     assert!(
         out2.status.success(),
-        "gate rejected valid source — it would report false failures"
+        "gate rejected valid source - it would report false failures"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

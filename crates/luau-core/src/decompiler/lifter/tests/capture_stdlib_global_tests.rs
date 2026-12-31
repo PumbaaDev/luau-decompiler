@@ -7,12 +7,12 @@
 //! Before this change, `capture_global_upvals` (and the matching population
 //! site in opcode_handlers.rs) trusted a CAPTURE-inferred name through the
 //! `is_stdlib_shadow_name` guard ONLY for the three Roblox instance globals
-//! (`game` / `workspace` / `script`) — see
+//! (`game` / `workspace` / `script`) - see
 //! `capture_param_global_upval_tests::val_capture_of_script_global_keeps_the_global_name`.
 //! Any OTHER stdlib global captured the identical way (`local error = error`,
 //! `task.spawn(error, msg)`, `for k, v in next, t do`) was refused by the
-//! guard and surfaced as a bare `upval_N`, or — once a sibling usage-based
-//! heuristic ran — an unbound placeholder like `func`/`func_2`/`lib`.
+//! guard and surfaced as a bare `upval_N`, or - once a sibling usage-based
+//! heuristic ran - an unbound placeholder like `func`/`func_2`/`lib`.
 //!
 //! Real corpus origins (11-game v12 live capture): BloxFruits
 //! `ReplicatedStorage_Modules_Net_netutil.lua` (`for k, v in upval_1, tbl`
@@ -22,11 +22,11 @@
 //! sites across every game once the naming heuristic's placeholder was
 //! traced back to its CAPTURE.
 //!
-//! The fix widens the SAME mechanism (never invents a name — only lets a
+//! The fix widens the SAME mechanism (never invents a name - only lets a
 //! CAPTURE-proven one through the shadow guard) from the 3-name allowlist to
 //! `is_stdlib_shadow_name` at large, and additionally makes a `CAPTURE upval`
 //! re-capture of an already-trusted PARENT upvalue inherit that trust by
-//! walking the parent's own trust set (never by probing a register — for a
+//! walking the parent's own trust set (never by probing a register - for a
 //! type-2 capture `cap_idx` is an upvalue INDEX, not a register, and
 //! `regs[cap_idx]` would test an unrelated value that happens to share the
 //! same small index).
@@ -34,7 +34,7 @@
 use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
 
-// Canonical Luau opcode bytes (identity opmap, Chunk.version = 6) — same
+// Canonical Luau opcode bytes (identity opmap, Chunk.version = 6) - same
 // encoding `capture_param_global_upval_tests.rs` uses.
 const OP_GETGLOBAL: u8 = 7;
 const OP_GETUPVAL: u8 = 9;
@@ -124,7 +124,7 @@ fn val_capture_of_ordinary_stdlib_global_keeps_the_global_name() {
 }
 
 /// Two sibling closures each capture a DIFFERENT ordinary stdlib global by
-/// value from the SAME parent. Both must resolve — the fix must not be
+/// value from the SAME parent. Both must resolve - the fix must not be
 /// order-sensitive or apply to only the first capture in a proto (the exact
 /// inconsistency a prior, reverted attempt at this family left in place:
 /// one of two structurally identical sibling closures kept the unbound
@@ -179,7 +179,7 @@ fn val_captures_of_two_sibling_stdlib_globals_both_resolve() {
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
     // "func" as a standalone identifier (the unbound-usage-guess placeholder
-    // this family's `func`/`func_2` symptom uses) — not merely as a substring
+    // this family's `func`/`func_2` symptom uses) - not merely as a substring
     // of the `function` keyword, which every closure literal contains.
     let has_bare_func_placeholder = out
         .split(|c: char| !c.is_alphanumeric() && c != '_')

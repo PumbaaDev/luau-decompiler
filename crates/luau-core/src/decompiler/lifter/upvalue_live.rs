@@ -83,6 +83,7 @@ fn for_each_stat_expr(stat: &Stat, f: &mut dyn FnMut(&Expr)) {
 fn visit_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(expr);
     match expr {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).for_each(|v| visit_expr(v, f)),
         Expr::Field { object, .. } => visit_expr(object, f),
         Expr::Index { object, key } => {
             visit_expr(object, f);

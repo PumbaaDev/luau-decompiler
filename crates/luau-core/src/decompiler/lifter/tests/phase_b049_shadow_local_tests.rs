@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.49 — shadow-declare a new `local` when a register is
+//! Phase B0.49 - shadow-declare a new `local` when a register is
 //! reassigned with a NEW semantic name.
 //!
 //! Problem: Luau bytecode reuses registers across a proto.  Example from
@@ -137,7 +137,7 @@ fn b049_is_semantic_local_name_classifies_semantic_names() {
     assert!(is_semantic_local_name("arg1"));
     assert!(is_semantic_local_name("tbl"));
     assert!(is_semantic_local_name("fn"));
-    // Edge: "v" alone (no digits) is semantic — it's a valid id and
+    // Edge: "v" alone (no digits) is semantic - it's a valid id and
     // wasn't necessarily produced by the `v\d+` fallback.
     assert!(is_semantic_local_name("v"));
     // Edge: letter after digits → semantic
@@ -159,7 +159,7 @@ fn b049_classify_write_first_decl_on_fresh_register() {
 
 #[test]
 fn b049_classify_write_shadow_on_semantic_rename() {
-    // R1 first written as "arithmetic" then as "reverse_k_arith" —
+    // R1 first written as "arithmetic" then as "reverse_k_arith" -
     // second write must be Shadow, not Reassign.
     let mut tracker = LocalTracker::new(0);
     let _ = tracker.classify_write(1, "arithmetic");
@@ -188,7 +188,7 @@ fn b049_classify_write_reassign_on_same_name() {
 
 #[test]
 fn b049_classify_write_suppresses_shadow_on_generic_rename() {
-    // `v1` → `v12` (both generic) must NOT shadow — this is the
+    // `v1` → `v12` (both generic) must NOT shadow - this is the
     // Phase B0.44A regression trap we must avoid.
     let mut tracker = LocalTracker::new(0);
     let (k1, _) = tracker.classify_write(3, "v3");
@@ -221,7 +221,7 @@ fn b049_classify_write_suppresses_shadow_when_one_side_generic() {
 
 #[test]
 fn b049_classify_write_params_never_shadow() {
-    // Parameter registers always reassign — the register IS the param.
+    // Parameter registers always reassign - the register IS the param.
     let mut tracker = LocalTracker::new(2);
     let (kind, name) = tracker.classify_write(0, "renamed_arg");
     assert_eq!(kind, WriteKind::Reassign, "param reg must never shadow");
@@ -275,7 +275,7 @@ fn b049_two_newclosures_with_distinct_debug_names_emit_shadow_local() {
     //
     // Before B0.49, pc=5's NEWCLOSURE wrote
     //     reverse_k_arith = function()...end
-    // (global assignment — `reverse_k_arith` was never a declared local).
+    // (global assignment - `reverse_k_arith` was never a declared local).
     // After B0.49 + B0.47/B0.48, this collapses into:
     //     local v0 = { arithmetic = function()...end,
     //                  reverse_k_arith = function()...end }
@@ -331,7 +331,7 @@ fn b049_two_newclosures_with_distinct_debug_names_emit_shadow_local() {
         "MUST NOT emit bare `reverse_k_arith = function` (global write); got:\n{}",
         out
     );
-    // Module-table must be present — either as a seeded local (`local v0 = {` /
+    // Module-table must be present - either as a seeded local (`local v0 = {` /
     // `local tbl = {`) or inlined directly into return (`return {`).
     // B0.104 allows single-use table inlining.
     let has_table =
@@ -355,13 +355,13 @@ fn b049_two_newclosures_with_distinct_debug_names_emit_shadow_local() {
 fn b049_arithmetic_self_mutation_stays_as_assign() {
     // `count = count + 1` pattern from B0.3 / B0.43C.  This is a
     // two-write sequence to the same register that MUST stay as a
-    // plain Reassign — shadowing here would emit
+    // plain Reassign - shadowing here would emit
     //     local count = count + 1
     // which re-declares a shadow local and breaks iteration semantics.
     //
     // We drive this via `classify_write` directly (the arithmetic
     // self-mutation path in `store_complex` never reaches
-    // classify_write when the register already holds a Name — the
+    // classify_write when the register already holds a Name - the
     // function short-circuits to plain Assign.  Test guards that if
     // classify_write IS invoked with the same name, Reassign wins).
     let mut tracker = LocalTracker::new(0);
@@ -436,7 +436,7 @@ fn b049_b045a_single_use_inline_preserved() {
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
-    // Must declare as a local (first write to R0) — NOT a global.
+    // Must declare as a local (first write to R0) - NOT a global.
     assert!(out.contains("local myFn = function") || out.contains("local function myFn") || out.contains("return function"),
         "expected `local myFn = function` / `local function myFn` / inlined `return function`; got:\n{}", out);
     // Must NOT emit `myFn = function` as a global write.
@@ -451,7 +451,7 @@ fn b049_b045a_single_use_inline_preserved() {
 
 #[test]
 fn b049_fresh_register_always_first_decl_regardless_of_name_kind() {
-    // Even `v17` on a never-declared register is FirstDecl — we
+    // Even `v17` on a never-declared register is FirstDecl - we
     // don't Shadow a register that was never written before.
     let mut tracker = LocalTracker::new(0);
     let (kind, name) = tracker.classify_write(17, "v17");
@@ -518,7 +518,7 @@ fn b049_single_newclosure_followed_by_field_assign_no_shadow() {
         "MUST NOT emit bare `arithmetic = function` (global); got:\n{}",
         out
     );
-    // Module-table must be present — either as a seeded local or inlined into return.
+    // Module-table must be present - either as a seeded local or inlined into return.
     let has_table =
         out.contains("local v0 = {") || out.contains("local tbl = {") || out.contains("return {");
     assert!(
@@ -532,7 +532,7 @@ fn b049_single_newclosure_followed_by_field_assign_no_shadow() {
 
 #[test]
 fn b049_snapshot_still_works_after_shadow() {
-    // snapshot/new_since track `declared` only — Shadow on an
+    // snapshot/new_since track `declared` only - Shadow on an
     // already-declared register doesn't add a new entry, so
     // new_since must return empty.  Guards hoist_loop_locals behavior.
     let mut tracker = LocalTracker::new(0);

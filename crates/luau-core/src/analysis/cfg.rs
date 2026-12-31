@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use crate::limits;
 use crate::parser::opcodes::LuauOpcode;
 use crate::parser::types::*;
 
@@ -105,7 +106,7 @@ impl ControlFlowGraph {
                     // lifter recognises the same exact shape and stores the
                     // comparison straight into the destination register.
                     //
-                    // The same holds for an `and`/`or` chain — but only while
+                    // The same holds for an `and`/`or` chain - but only while
                     // the chain really is the sole way into its own span. When
                     // an *outside* jump lands in the middle of it, the span is
                     // shared with real control flow: suppressing the split
@@ -272,7 +273,7 @@ impl ControlFlowGraph {
 
         // Step 3: Connect edges
         for &start in &leader_vec {
-            // Bounds-checked lookup — `start` is always in `blocks` for
+            // Bounds-checked lookup - `start` is always in `blocks` for
             // well-formed input (leader_vec seeds blocks), but prefer
             // graceful skip on malformed state.
             let block_end = match blocks.get(&start) {
@@ -312,7 +313,7 @@ impl ControlFlowGraph {
                 b.branch_pc = Some(last_pc);
             }
 
-            // Bounds-checked — malformed `block_end` could exceed code length.
+            // Bounds-checked - malformed `block_end` could exceed code length.
             let insn = match code.get(last_pc) {
                 Some(&i) => i,
                 None => continue,
@@ -413,6 +414,11 @@ impl ControlFlowGraph {
         }
     }
 
+    /// Immediate dominator of every reachable block.
+    ///
+    /// Bounded: at most one pass per block, and every step ticks the work
+    /// budget. When either bound is hit the map is partial and the decode is
+    /// marked degraded.
     pub fn compute_dominators(&self) -> HashMap<usize, usize> {
         let mut idom: HashMap<usize, usize> = HashMap::new();
         idom.insert(self.entry, self.entry);
@@ -420,16 +426,31 @@ impl ControlFlowGraph {
         let rpo_index: HashMap<usize, usize> =
             rpo.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
+        // The iteration settles within (loop nesting + 3) passes, which is
+        // never more than the block count plus three.
+        let max_passes = rpo.len().saturating_add(3);
         let mut changed = true;
+        let mut passes = 0usize;
         while changed {
+            if passes == max_passes {
+                crate::toggles::note_degraded();
+                break;
+            }
+            passes += 1;
             changed = false;
             for &b in &rpo {
                 if b == self.entry {
                     continue;
                 }
-                let preds = &self.blocks[&b].predecessors;
+                if limits::budget_tick().is_err() {
+                    crate::toggles::note_degraded();
+                    return idom;
+                }
+                let Some(block) = self.blocks.get(&b) else {
+                    continue;
+                };
                 let mut new_idom: Option<usize> = None;
-                for &p in preds {
+                for &p in &block.predecessors {
                     if !idom.contains_key(&p) {
                         continue;
                     }
@@ -449,6 +470,9 @@ impl ControlFlowGraph {
         idom
     }
 
+    /// Nearest common dominator of `a` and `b`. Each step climbs the tree, so
+    /// two full climbs bound the walk; past that (or with the budget gone) the
+    /// entry block, which dominates everything, is the answer.
     fn intersect(
         &self,
         idom: &HashMap<usize, usize>,
@@ -456,39 +480,46 @@ impl ControlFlowGraph {
         mut a: usize,
         mut b: usize,
     ) -> usize {
+        let index = |n: usize| rpo_index.get(&n).copied().unwrap_or(usize::MAX);
+        let mut steps = rpo_index.len().saturating_mul(2).saturating_add(2);
         while a != b {
-            while rpo_index.get(&a).copied().unwrap_or(usize::MAX)
-                > rpo_index.get(&b).copied().unwrap_or(usize::MAX)
-            {
-                a = *idom.get(&a).unwrap_or(&a);
+            if steps == 0 || limits::budget_tick().is_err() {
+                return self.entry;
             }
-            while rpo_index.get(&b).copied().unwrap_or(usize::MAX)
-                > rpo_index.get(&a).copied().unwrap_or(usize::MAX)
-            {
+            steps -= 1;
+            if index(a) > index(b) {
+                a = *idom.get(&a).unwrap_or(&a);
+            } else {
                 b = *idom.get(&b).unwrap_or(&b);
             }
         }
         a
     }
 
+    /// Reverse post-order of the blocks reachable from the entry. Iterative, so
+    /// a chain of any length needs heap, not stack.
     pub fn reverse_postorder(&self) -> Vec<usize> {
-        let mut visited = BTreeSet::new();
+        let mut visited = BTreeSet::from([self.entry]);
         let mut order = Vec::new();
-        self.rpo_visit(self.entry, &mut visited, &mut order);
-        order.reverse();
-        order
-    }
-
-    fn rpo_visit(&self, node: usize, visited: &mut BTreeSet<usize>, order: &mut Vec<usize>) {
-        if !visited.insert(node) {
-            return;
-        }
-        if let Some(block) = self.blocks.get(&node) {
-            for &succ in &block.successors {
-                self.rpo_visit(succ, visited, order);
+        // (block, index of its next successor): the recursion made explicit.
+        let mut stack = vec![(self.entry, 0usize)];
+        while let Some(top) = stack.last_mut() {
+            let (node, next) = *top;
+            match self.blocks.get(&node).and_then(|b| b.successors.get(next)) {
+                Some(&succ) => {
+                    top.1 += 1;
+                    if visited.insert(succ) {
+                        stack.push((succ, 0));
+                    }
+                }
+                None => {
+                    stack.pop();
+                    order.push(node);
+                }
             }
         }
-        order.push(node);
+        order.reverse();
+        order
     }
 
     pub fn find_loops(&self) -> Vec<NaturalLoop> {
@@ -514,6 +545,10 @@ impl ControlFlowGraph {
             if b == a {
                 return true;
             }
+            // Loop finding is edges times depth: it spends the same budget.
+            if limits::budget_tick().is_err() {
+                return false;
+            }
             match idom.get(&b) {
                 Some(&dom) if dom != b => b = dom,
                 _ => return false,
@@ -531,6 +566,10 @@ impl ControlFlowGraph {
         let mut worklist = VecDeque::new();
         worklist.push_back(back_edge_src);
         while let Some(node) = worklist.pop_front() {
+            if limits::budget_tick().is_err() {
+                crate::toggles::note_degraded();
+                break;
+            }
             if let Some(block) = self.blocks.get(&node) {
                 for &pred in &block.predecessors {
                     if body.insert(pred) {
@@ -620,4 +659,57 @@ pub struct NaturalLoop {
     pub header: usize,
     pub back_edge_source: usize,
     pub body: BTreeSet<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(len: usize) -> ControlFlowGraph {
+        let blocks = (0..len)
+            .map(|id| {
+                let block = BasicBlock {
+                    id,
+                    start: id,
+                    end: id + 1,
+                    successors: if id + 1 < len { vec![id + 1] } else { Vec::new() },
+                    predecessors: if id > 0 { vec![id - 1] } else { Vec::new() },
+                    branch_pc: None,
+                };
+                (id, block)
+            })
+            .collect();
+        ControlFlowGraph {
+            blocks,
+            entry: 0,
+            pc_to_block: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_very_long_chain_needs_no_stack() {
+        let cfg = chain(200_000);
+        let order = cfg.reverse_postorder();
+        assert_eq!(order.len(), 200_000);
+        assert_eq!((order[0], order[199_999]), (0, 199_999));
+        assert_eq!(cfg.compute_dominators()[&199_999], 199_998);
+    }
+
+    #[test]
+    fn reverse_postorder_follows_successor_order() {
+        // 0 -> [1, 2], 1 -> [3], 2 -> [3]: the first successor is explored
+        // first, so it lands last of the two arms.
+        let mut cfg = chain(4);
+        cfg.blocks.get_mut(&0).unwrap().successors = vec![1, 2];
+        cfg.blocks.get_mut(&1).unwrap().successors = vec![3];
+        assert_eq!(cfg.reverse_postorder(), vec![0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn a_tripped_budget_ends_the_dominator_walk() {
+        let cfg = chain(5000);
+        let idom =
+            limits::with_budget(limits::DecompileBudget::new(1), || cfg.compute_dominators());
+        assert!(idom.len() < 5000);
+    }
 }

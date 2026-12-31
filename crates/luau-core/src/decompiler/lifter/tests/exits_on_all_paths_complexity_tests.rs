@@ -18,8 +18,8 @@
 //! `if cond then return end` walls) drove `exits_on_all_paths` past **100 million
 //! calls** and hung the decompiler. The fix returns the suffix result directly
 //! (`return exits_on_all_paths(&stmts[idx + 1..])`), which is exactly equivalent
-//! — a fall-through guard-if makes the list exit-on-all-paths iff its suffix does
-//! — and O(n).
+//! - a fall-through guard-if makes the list exit-on-all-paths iff its suffix does
+//! - and O(n).
 //!
 //! These tests pin BOTH properties: the boolean result is unchanged on the
 //! shapes the `return`-vs-fall-through rewrite could plausibly affect, and a

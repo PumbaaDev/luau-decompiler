@@ -4,7 +4,7 @@
 //! Structural audit: does the production opcode map silently mis-decode chunks?
 //!
 //! The premise, from docs/GENERATED_NAME_ORIGINS.md: "zero unmapped" does not
-//! mean "correctly mapped". A byte assigned the WRONG opcode is silent — no
+//! mean "correctly mapped". A byte assigned the WRONG opcode is silent - no
 //! unresolved count, a plausible instruction, full coverage reported. The
 //! reproducer `258_..._SunBear2Init` shows 541 constants but zero constant-load
 //! opcodes under the production map, which is impossible for valid bytecode.
@@ -12,7 +12,7 @@
 //! This test measures that impossibility across the whole corpus, using facts
 //! that cannot lie:
 //!
-//!   * The CONSTANT TABLE is parsed structurally from the chunk header — no
+//!   * The CONSTANT TABLE is parsed structurally from the chunk header - no
 //!     opcode map involved. It tells us, per proto, exactly which constant
 //!     TYPES exist (Import, Closure, Table, String, Number).
 //!
@@ -25,7 +25,7 @@
 //!     map-free ground truth; only the opcode side depends on the map, and that
 //!     is exactly the side under suspicion.
 //!
-//! The opcode side is read from `disassemble_with_opmap` — the SAME production
+//! The opcode side is read from `disassemble_with_opmap` - the SAME production
 //! function the `disassemble --opmap --opmap-cache` path uses, i.e. the exact
 //! view the reproducer evidence in the doc came from. The pool is built the same
 //! way `batch` builds it: one ballot per file, pooled before decoding.
@@ -38,7 +38,7 @@ use luau_core::parser::types::Constant;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Per-proto constant-type census — parsed structurally, map-free.
+/// Per-proto constant-type census - parsed structurally, map-free.
 #[derive(Default, Clone)]
 struct Census {
     import: usize,
@@ -340,7 +340,7 @@ fn body_by_proto(disasm: &str) -> BTreeMap<usize, Vec<(String, String)>> {
 #[test]
 fn loadk_jumpifnot_confusion_across_the_corpus() {
     let Some(dir) = corpus_dir() else {
-        println!("AUDIT_CORPUS unset — skipping");
+        println!("AUDIT_CORPUS unset - skipping");
         return;
     };
     let files = bin_files(&dir);
@@ -431,7 +431,7 @@ fn loadk_jumpifnot_confusion_across_the_corpus() {
 #[test]
 fn constants_versus_constant_loads_across_the_corpus() {
     let Some(dir) = corpus_dir() else {
-        println!("AUDIT_CORPUS unset — skipping");
+        println!("AUDIT_CORPUS unset - skipping");
         return;
     };
     let files = bin_files(&dir);
@@ -565,7 +565,7 @@ fn constants_versus_constant_loads_across_the_corpus() {
 #[test]
 fn reproducer_sunbear_census_versus_decode() {
     let Some(dir) = corpus_dir() else {
-        println!("AUDIT_CORPUS unset — skipping");
+        println!("AUDIT_CORPUS unset - skipping");
         return;
     };
     let files = bin_files(&dir);
@@ -577,7 +577,7 @@ fn reproducer_sunbear_census_versus_decode() {
             .is_some_and(|s| s.contains("SunBear2Init"))
     });
     let Some(f) = target else {
-        println!("reproducer SunBear2Init not present in corpus — skipping");
+        println!("reproducer SunBear2Init not present in corpus - skipping");
         return;
     };
 

@@ -5,9 +5,9 @@
 //!
 //! A register written across if/else(if) arms and read after the merge lost
 //! its value three ways at once: the arm writes were PARKED in the register
-//! file (no statements emitted), the join collapsed the disagreeing parks —
+//! file (no statements emitted), the join collapsed the disagreeing parks -
 //! `merge_regs` to `Unknown` at the region level, `*regs = regs_snapshot` on
-//! the inline paths — and `is_empty_if` then deleted the statement-free arms.
+//! the inline paths - and `is_empty_if` then deleted the statement-free arms.
 //! Every post-merge read arrived as a permanently-nil hoisted `vN`. Census
 //! exhibits: 95_TaskTypes GetStat (`LOADNIL R2` + three-way ORK diamond +
 //! `SUB R2 ...` after the merge, whole diamond deleted), 180_NPC (three
@@ -130,7 +130,7 @@ fn diamond_register_read_after_merge_is_a_bound_name() {
     // identity threaded through the arms this is the premateralized local
     // (`local v2 = nil` + `v2 = 7/8/9`); a reconstructed expression that
     // inlines the values is equally acceptable. What is NOT acceptable is the
-    // pre-fix shape — a `vN` that appears only as a read.
+    // pre-fix shape - a `vN` that appears only as a read.
     for cap in regex_lite_reads(&out) {
         assert!(
             out.contains(&format!("{cap} =")) || out.contains(&format!("local {cap}")),
@@ -139,7 +139,7 @@ fn diamond_register_read_after_merge_is_a_bound_name() {
     }
 }
 
-/// `local r = nil; if a then r = b(1) else r = 9 end; b(r)` — the impure-arm
+/// `local r = nil; if a then r = b(1) else r = 9 end; b(r)` - the impure-arm
 /// diamond. A CALL in the then-arm defeats the value-join reconstruction (it
 /// only claims pure arms), so this MUST come out as a statement-form if/else,
 /// which is exactly the path where the arm writes used to be parked and then
@@ -185,7 +185,7 @@ fn impure_arm_diamond_keeps_one_identity_across_the_merge() {
     eprintln!("=== emitted source ===\n{}\n======================", out);
 
     // The CALL makes the then-arm a statement, so this cannot be folded to a
-    // selection expression — the if/else must survive with BOTH arm writes.
+    // selection expression - the if/else must survive with BOTH arm writes.
     assert!(out.contains("if "), "if/else structure disappeared:\n{out}");
     assert!(
         out.contains("9"),

@@ -10,7 +10,7 @@
 //! tables that were already DEAD: the literal a `for _, v in {a, b, c} do`
 //! iterated (MOVEd into the loop base, never read again) and the copy sitting in
 //! the loop base itself. Each was re-emitted inside the loop body as a
-//! byte-for-byte duplicate — one live module's `start_server` printed
+//! byte-for-byte duplicate - one live module's `start_server` printed
 //! `local tbl2 = {workspace, ReplicatedStorage, ServerStorage,
 //! ServerScriptService}` plus a second copy under a hint name, where the
 //! bytecode has ONE `NEWTABLE`+`SETLIST` before the loop and no reader after

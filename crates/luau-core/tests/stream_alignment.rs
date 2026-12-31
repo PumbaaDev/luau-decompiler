@@ -8,7 +8,7 @@
 //! decompiled output and inferring backwards, and all five were wrong
 //! (inlining, FASTCALL1 AUX, NAMECALL mis-decode, GET/SET swap, LOADK vs
 //! GETUPVAL). The two fixes that HELD came from evidence in the bytecode
-//! itself — a proto flag, and opcode-byte assignment counts.
+//! itself - a proto flag, and opcode-byte assignment counts.
 //!
 //! So: measure a property of the bytecode, not of the output.
 //!
@@ -20,7 +20,7 @@
 //!
 //! If the walk overshoots or stops short, the decoder is reading words at the
 //! wrong offsets from that point on. Every opcode after the desync is then
-//! meaningless regardless of how correct the opcode MAP is — which would mean
+//! meaningless regardless of how correct the opcode MAP is - which would mean
 //! chasing individual byte assignments cannot fix those protos.
 //!
 //! A misaligned walk has exactly two possible causes, and both are actionable:
@@ -101,7 +101,7 @@ fn instruction_streams_land_exactly_on_their_length() {
                 i += if op.has_aux() { 2 } else { 1 };
             }
             // Landing past the end means the final instruction claimed an AUX
-            // word that does not exist — the classic desync signature.
+            // word that does not exist - the classic desync signature.
             if i != len {
                 protos_misaligned += 1;
                 bad_here += 1;
@@ -140,7 +140,7 @@ fn instruction_streams_land_exactly_on_their_length() {
     eprintln!();
     if suspect_ops.is_empty() {
         eprintln!("  Every proto walks cleanly to its exact length.");
-        eprintln!("  The stream is ALIGNED — remaining damage is not a desync,");
+        eprintln!("  The stream is ALIGNED - remaining damage is not a desync,");
         eprintln!("  so opcode-assignment work is the right target after all.");
     } else {
         eprintln!("  LAST OPCODE BEFORE AN OVERSHOOT (the AUX-arity suspects)");

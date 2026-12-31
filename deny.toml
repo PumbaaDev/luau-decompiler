@@ -1,0 +1,39 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# Run with: cargo deny check
+
+[advisories]
+# RustSec advisory database, hosted on GitHub.
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = []
+
+[licenses]
+# Anything not listed here is denied, including crates with no detectable license.
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-DFS-2015",
+    # Required by unicode-ident.
+    "Unicode-3.0",
+    # The AGPL core crates.
+    "AGPL-3.0-only",
+    "MPL-2.0",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+]
+
+[bans]
+multiple-versions = "warn"
+skip = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[sources.allow-org]
+github = ["PumbaaDev"]

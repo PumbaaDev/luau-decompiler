@@ -8,6 +8,12 @@ mod probe_cmd;
 mod opmap_db_cmd;
 mod run_manifest;
 
+// musl static builds only: mimalloc as the global allocator (the glibc/MSVC
+// system allocator is already fast; mimalloc pays off on musl).
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -18,11 +24,10 @@ use std::time::{Duration, SystemTime};
 #[derive(Parser, Debug)]
 #[command(
     name = "luau-decompiler",
-    about = "Fast, fully-offline Luau bytecode decompiler by PumbaaDev",
+    about = "The best Luau bytecode decompiler: runs 100% locally",
     version,
     long_about = "A fast, fully offline Luau bytecode decompiler.\n\
-                   Supports bytecode v3-14 | Windows, macOS, Linux.\n\
-                   Author: PumbaaDev (https://github.com/PumbaaDev/luau-decompiler)\n\n\
+                   Supports bytecode v3-9 | Windows, macOS, Linux.\n\n\
                    Quick start:\n  \
                      luau-decompiler script.bin         # decompile a file\n  \
                      luau-decompiler watch ./dir        # auto-decompile folder\n  \
@@ -75,6 +80,92 @@ struct Cli {
     /// Verbose logging
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    #[command(flatten)]
+    toggles: ToggleArgs,
+}
+
+/// Opt-in output toggles and control-flow graph export. All off by default.
+#[derive(clap::Args, Debug)]
+struct ToggleArgs {
+    /// Annotate locals and parameters with inferred types
+    #[arg(long, global = true)]
+    types: bool,
+
+    /// Type environment for --types: auto, roblox or generic
+    #[arg(long, global = true, value_name = "ENV", default_value = "auto")]
+    types_env: luau_core::TypesEnv,
+
+    /// Recover backtick string interpolation: format or concat
+    #[arg(long, global = true, value_name = "MODE")]
+    string_interp: Option<luau_core::StringInterpMode>,
+
+    /// Local naming scheme: default or oracle
+    #[arg(long, global = true, value_name = "SCHEME", default_value = "default")]
+    naming: luau_core::NamingMode,
+
+    /// Print one function's control-flow graph as JSON instead of source
+    #[arg(long, global = true, conflicts_with_all = ["cfg_dot", "cfg_mermaid"])]
+    cfg_json: bool,
+
+    /// Print one function's control-flow graph as Graphviz DOT
+    #[arg(long, global = true, conflicts_with = "cfg_mermaid")]
+    cfg_dot: bool,
+
+    /// Print one function's control-flow graph as a Mermaid flowchart
+    #[arg(long, global = true)]
+    cfg_mermaid: bool,
+
+    /// Proto index for the --cfg-* exports
+    #[arg(long, global = true, value_name = "N", default_value_t = 0)]
+    cfg_proto: usize,
+
+    /// Most blocks a --cfg-* export emits (0 = no limit)
+    #[arg(long, global = true, value_name = "N", default_value_t = 0)]
+    cfg_max_blocks: usize,
+}
+
+type CfgRender = fn(&[u8], usize, usize) -> Result<String>;
+
+impl ToggleArgs {
+    fn options(&self) -> luau_core::DecompileOptions<'static> {
+        luau_core::DecompileOptions {
+            types: self.types,
+            types_env: self.types_env,
+            string_interp: self.string_interp,
+            naming: self.naming,
+            ..Default::default()
+        }
+    }
+
+    fn cfg_render(&self) -> Option<CfgRender> {
+        if self.cfg_json {
+            Some(luau_core::cfg_json)
+        } else if self.cfg_dot {
+            Some(luau_core::cfg_dot)
+        } else if self.cfg_mermaid {
+            Some(luau_core::cfg_mermaid)
+        } else {
+            None
+        }
+    }
+}
+
+/// `--cfg-*`: export a graph in place of a decompile.
+fn run_cfg(cli: &Cli, render: CfgRender, _db: &DbSelection) -> Result<()> {
+    let input = match &cli.command {
+        Some(Commands::Decompile { input }) => input.as_deref(),
+        None => cli.input.as_deref(),
+        _ => anyhow::bail!("--cfg-* works with `decompile <file>` or `<file>` only"),
+    };
+    if cli.opmap_db.is_some() || cli.opmap_db_entry.is_some() {
+        anyhow::bail!("--cfg-* uses the bundled opcode database and takes no --opmap-db options");
+    }
+    let data = read_input(input)?;
+    // The renderers install the v10+ policy themselves, for a chunk the bundled
+    // database verifies.
+    let text = render(&data, cli.toggles.cfg_proto, cli.toggles.cfg_max_blocks)?;
+    write_output(cli.output.as_deref(), &text)
 }
 
 #[derive(Subcommand, Debug)]
@@ -199,7 +290,7 @@ enum Commands {
     #[command(subcommand, name = "opmap-db")]
     OpmapDb(OpmapDbCmd),
 
-    /// Validate Luau source — syntax-check a .lua/.luau file
+    /// Validate Luau source - syntax-check a .lua/.luau file
     ///
     /// Uses external `luau`/`luau-analyze` if found on PATH for a full parse.
     /// Otherwise falls back to a built-in lexical sanity check (balanced
@@ -217,7 +308,7 @@ enum Commands {
         no_color: bool,
     },
 
-    /// Compare two Luau source files — line diff + Jaccard similarity
+    /// Compare two Luau source files - line diff + Jaccard similarity
     ///
     /// Reports a unified line diff plus Jaccard similarity computed on
     /// whitespace-normalized non-blank lines. Exit code is 0 if identical,
@@ -285,7 +376,7 @@ enum ProbeCmd {
     /// Write the probe source set to a folder, ready to be compiled twice
     ///
     /// These are ordinary Luau programs, written to force the compiler to emit
-    /// every opcode it can be made to emit — including the ones no real script
+    /// every opcode it can be made to emit - including the ones no real script
     /// ever produces by accident.
     Emit {
         /// Folder to write the sources and manifest into
@@ -305,7 +396,7 @@ enum ProbeCmd {
     /// skipped. Nothing is ever guessed to fill a gap.
     Align {
         /// Folder (or single file) of probe sources compiled by upstream
-        /// `luau-compile` — the numbering we already know
+        /// `luau-compile` - the numbering we already know
         #[arg(long)]
         canonical: PathBuf,
 
@@ -355,6 +446,17 @@ fn main() -> Result<()> {
         entry_id: cli.opmap_db_entry.clone(),
     };
 
+    if let Some(render) = cli.toggles.cfg_render() {
+        return run_cfg(&cli, render, &db);
+    }
+
+    // Installed for the whole command, so every decode path below (database
+    // entry, pooled prior, bundled) applies the same toggles.
+    let options = cli.toggles.options();
+    luau_core::with_output_toggles(&options, || run_command(cli, store, db))
+}
+
+fn run_command(cli: Cli, store: Option<PathBuf>, db: DbSelection) -> Result<()> {
     match cli.command {
         Some(Commands::Decompile { input }) => {
             let data = read_input(input.as_deref())?;
@@ -407,7 +509,7 @@ fn main() -> Result<()> {
             print_group("WRONG (provable defects)", &wrong);
             print_group("SUSPICIOUS (dropped-value / gaming-risk candidates)", &suspect);
             if wrong.is_empty() && suspect.is_empty() {
-                println!("no findings — no provable defect and no suspicious candidate.");
+                println!("no findings - no provable defect and no suspicious candidate.");
             }
         }
 
@@ -415,13 +517,13 @@ fn main() -> Result<()> {
             let data = read_input(input.as_deref())?;
             let text = if opmap {
                 // Diagnostic view of what the lifter actually processes, so it
-                // must apply the same map the lifter would — including the
+                // must apply the same map the lifter would - including the
                 // shared store, or it would show a map the decompile never used.
                 //
                 // The DATABASE has to be resolved here too, with the same
                 // DB-first precedence as `decompile_with_store`. It was not,
                 // so on any chunk a measured entry covers this printed a
-                // detector map the decompile never touched — the case where
+                // detector map the decompile never touched - the case where
                 // the listing is most likely to be believed.
                 //
                 // Every branch below mirrors one branch of
@@ -433,25 +535,26 @@ fn main() -> Result<()> {
                 // detection). Before, a custom-database miss went straight to
                 // detection here while the decompile found the bundled
                 // measured entry, so the listing showed a map it never used.
-                enable_v10plus_for(&data);
-                if let Some(entry) = resolve_db_entry(&db, &data)? {
-                    luau_core::disassemble_with_plan(
-                        &data,
-                        &luau_core::DecodePlan { prior: None, exact: Some(&entry) },
-                    )?
-                } else if let Some(p) = store.as_ref() {
-                    let (prior, ballot) = consult_store(p, &data);
-                    let text = luau_core::disassemble_with_plan(
-                        &data,
-                        &luau_core::DecodePlan { prior: prior.as_ref(), exact: None },
-                    )?;
-                    if let Some(b) = ballot {
-                        cast_ballot(p, &b);
+                with_v10plus_for(&data, || -> Result<String> {
+                    if let Some(entry) = resolve_db_entry(&db, &data)? {
+                        luau_core::disassemble_with_plan(
+                            &data,
+                            &luau_core::DecodePlan { prior: None, exact: Some(&entry) },
+                        )
+                    } else if let Some(p) = store.as_ref() {
+                        let (prior, ballot) = consult_store(p, &data);
+                        let text = luau_core::disassemble_with_plan(
+                            &data,
+                            &luau_core::DecodePlan { prior: prior.as_ref(), exact: None },
+                        )?;
+                        if let Some(b) = ballot {
+                            cast_ballot(p, &b);
+                        }
+                        Ok(text)
+                    } else {
+                        luau_core::disassemble_with_opmap_options(&data, &cli_decode_options())
                     }
-                    text
-                } else {
-                    luau_core::disassemble_with_opmap(&data, None)?
-                }
+                })?
             } else if matches!(data.first(), Some(10..=14)) {
                 // The plain listing of a v10-v14 chunk goes through a measured
                 // map (its raw stream is shuffled), so it must be the entry
@@ -553,8 +656,8 @@ fn main() -> Result<()> {
 
         Some(Commands::Compare { a, b, stats_only, no_color, max_lines }) => {
             let color = ansi::choose(!no_color);
-            let src_a = fs::read_to_string(&a)?;
-            let src_b = fs::read_to_string(&b)?;
+            let src_a = String::from_utf8(read_file_capped(&a, max_input_bytes())?)?;
+            let src_b = String::from_utf8(read_file_capped(&b, max_input_bytes())?)?;
             let report = compare::compare(&src_a, &src_b);
             let exit_code = compare::print_report(
                 &a.display().to_string(),
@@ -573,7 +676,7 @@ fn main() -> Result<()> {
                 let source = decompile_with_store(&data, store.as_ref(), &db)?;
                 write_output(cli.output.as_deref(), &source)?;
             } else {
-                // No args at all — print help hint
+                // No args at all - print help hint
                 let c = ansi::choose(true);
                 eprintln!("{}Luau Decompiler v{}{}", c.bold, env!("CARGO_PKG_VERSION"), c.reset);
                 eprintln!();
@@ -596,7 +699,7 @@ fn main() -> Result<()> {
 // ── Shared opcode-shuffle evidence store ──
 //
 // A decompiler invocation normally sees one script and must infer the whole
-// opcode permutation from it. That is weak evidence — a typical script
+// opcode permutation from it. That is weak evidence - a typical script
 // exercises well under half the opcode set, so most of the permutation is
 // simply not observable from it. Scripts from one client version all share the
 // SAME permutation, though, so pooling one independent reading per script and
@@ -618,7 +721,7 @@ fn store_path(cli: &Cli) -> Option<PathBuf> {
 
 /// Pool the store's evidence into a prior for THIS script.
 ///
-/// Only ballots that describe the same opcode permutation take part — a store
+/// Only ballots that describe the same opcode permutation take part - a store
 /// that outlives a Roblox client update holds readings of two different
 /// permutations, and pooling those produces a map correct for neither. The
 /// script's own reading is the probe used to pick its peers, so a store may
@@ -626,7 +729,7 @@ fn store_path(cli: &Cli) -> Option<PathBuf> {
 ///
 /// A missing or unreadable store is not an error: it means "no evidence yet",
 /// and the caller correctly falls back to solo detection. Corrupt lines are
-/// skipped rather than fatal — a truncated tail from an interrupted write must
+/// skipped rather than fatal - a truncated tail from an interrupted write must
 /// cost at most the ballots in it.
 fn load_prior(path: &Path, probe: &luau_core::parser::consensus::Ballot) -> Option<[u8; 256]> {
     let text = fs::read_to_string(path).ok()?;
@@ -648,7 +751,7 @@ fn load_prior(path: &Path, probe: &luau_core::parser::consensus::Ballot) -> Opti
 /// Contribute this script's own independent reading of the shuffle.
 ///
 /// Append-only, one JSON line per ballot, keyed by content hash so that
-/// re-decompiling the same script REPLACES its vote instead of adding another —
+/// re-decompiling the same script REPLACES its vote instead of adding another -
 /// otherwise a script that happens to be processed often would outweigh the
 /// rest of the corpus. Failures are silent by design: contributing evidence is
 /// a side benefit, and it must never turn a successful decompile into an error.
@@ -667,7 +770,7 @@ fn cast_ballot(path: &Path, ballot: &luau_core::parser::consensus::Ballot) {
 
 /// The prior for this script, and the ballot to file once it is decoded.
 ///
-/// `None` for bytecode carrying no Roblox shuffle — canonical Luau must neither
+/// `None` for bytecode carrying no Roblox shuffle - canonical Luau must neither
 /// read from nor vote in a Roblox tally.
 fn consult_store(
     path: &Path,
@@ -681,14 +784,14 @@ fn consult_store(
 
 /// Contribute one reading per file to the store, decoding nothing.
 ///
-/// Returns how many files actually had a reading to give — canonical Luau
+/// Returns how many files actually had a reading to give - canonical Luau
 /// carries no Roblox shuffle, so it neither votes nor is an error. Unreadable
 /// files are skipped for the same reason a failed decompile does not abort a
 /// batch: collecting evidence is best-effort.
 fn cast_ballots(store: &Path, files: &[PathBuf]) -> usize {
     let mut cast = 0usize;
     for f in files {
-        if let Ok(data) = fs::read(f) {
+        if let Ok(data) = read_file_capped(f, max_input_bytes()) {
             if let Some(b) = luau_core::observe_ballot(&data) {
                 cast_ballot(store, &b);
                 cast += 1;
@@ -724,7 +827,7 @@ pub struct DbSelection {
 ///
 /// The bundled fallback is existence-guarded and read-only, and the database
 /// itself only ever installs an entry that ANCHOR-MATCHES the chunk (a miss is a
-/// no-op — see `opmap_db`), so shipping a verified entry can only make matching
+/// no-op - see `opmap_db`), so shipping a verified entry can only make matching
 /// files decode from a measurement instead of a guess; it can never corrupt a
 /// chunk from a different client build. This is what turns the measured
 /// permutation into the DEFAULT decode path for the client build it describes,
@@ -747,8 +850,11 @@ fn db_path(cli: &Cli) -> Option<PathBuf> {
 /// repo root or from an installed location. Returns `None` when no bundled
 /// database exists, which restores the exact prior behaviour.
 fn bundled_db_path() -> Option<PathBuf> {
-    const REL: &str = "opmap_db/roblox_v9_live.json";
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from(REL)];
+    // The repository keeps the database inside `luau-core`; the short form is
+    // for a copy placed beside an installed binary's working directory.
+    const REL: &str = "crates/luau-core/opmap_db/roblox_v9_live.json";
+    let mut candidates: Vec<PathBuf> =
+        vec![PathBuf::from(REL), PathBuf::from("opmap_db/roblox_v9_live.json")];
     if let Ok(exe) = std::env::current_exe() {
         // exe lives at target/<profile>/luau-decompiler.exe; the repo root is
         // two directories up.
@@ -805,7 +911,11 @@ fn decompile_with_store(
     store: Option<&PathBuf>,
     db: &DbSelection,
 ) -> Result<String> {
-    enable_v10plus_for(data);
+    with_v10plus_for(data, || decompile_scoped(data, store, db))
+}
+
+/// The body of [`decompile_with_store`], run with the v10+ policy in force.
+fn decompile_scoped(data: &[u8], store: Option<&PathBuf>, db: &DbSelection) -> Result<String> {
     if let Some(entry) = resolve_db_entry(db, data)? {
         return luau_core::decompile_with_plan(
             data,
@@ -818,7 +928,7 @@ fn decompile_with_store(
     }
 
     let Some(path) = store else {
-        return luau_core::decompile(data);
+        return luau_core::decompile_with_options(data, &cli_decode_options());
     };
     let (prior, ballot) = consult_store(path, data);
     // Detection with the pooled prior and NO database: the database was
@@ -830,7 +940,7 @@ fn decompile_with_store(
     )
     .map(|(src, _)| src);
     // Cast only after a successful decode, and only what this script itself
-    // observed — never the prior it was handed.
+    // observed - never the prior it was handed.
     if out.is_ok() {
         if let Some(b) = ballot {
             cast_ballot(path, &b);
@@ -856,7 +966,7 @@ fn run_watch(
     let mut last_mod: std::collections::HashMap<PathBuf, SystemTime> = Default::default();
 
     eprintln!("╔══════════════════════════════════════════╗");
-    eprintln!("║  Luau Decompiler — Watch Mode            ║");
+    eprintln!("║  Luau Decompiler - Watch Mode            ║");
     eprintln!("╠══════════════════════════════════════════╣");
     eprintln!("║  Watching: {:<29}║", format!("{}", folder.display()));
     eprintln!("║  Output:   {:<29}║", format!("{}", out.display()));
@@ -885,7 +995,7 @@ fn run_watch(
 
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
 
-                match fs::read(&path) {
+                match read_file_capped(&path, max_input_bytes()) {
                     Ok(data) if !data.is_empty() => {
                         // Decompile
                         match decompile_with_store(&data, store, db) {
@@ -894,16 +1004,17 @@ fn run_watch(
                                 let _ = fs::write(&p, &source);
                                 eprintln!("  ✓ {} → {}", path.display(), p.display());
                             }
-                            Err(e) => eprintln!("  ✗ {} — {}", path.display(), e),
+                            Err(e) => eprintln!("  ✗ {} - {}", path.display(), e),
                         }
                         // Disasm
                         if disasm {
-                            if let Ok(text) = luau_core::disassemble(&data, true) {
+                            if let Ok(text) = disassemble_beside_output(&data) {
                                 let p = out.join(format!("{}.disasm", stem));
                                 let _ = fs::write(&p, &text);
                             }
                         }
                     }
+                    Err(e) => eprintln!("  ✗ {} - {}", path.display(), e),
                     _ => {}
                 }
             }
@@ -926,7 +1037,7 @@ fn run_batch(
     // already holds output from a different binary silently mixes generations,
     // and any percentage taken from a mixed folder is meaningless because
     // nothing records which build produced which file. `keep = 3` retains the
-    // last few runs for comparison and removes older ones — and only ever
+    // last few runs for comparison and removes older ones - and only ever
     // touches `run_*` folders this tool created.
     let base = out_dir.map(|p| p.to_path_buf()).unwrap_or_else(|| input.join("decompiled"));
     let out = run_manifest::prepare_run_dir(&base, 3)?;
@@ -948,9 +1059,9 @@ fn run_batch(
     // using more of the evidence that is already present, and it is decisive:
     // measured over a 628-file dump it takes the compile gate from 600 to 613
     // and semantically-clean files from 88 to 224, because the
-    // {GETTABLEKS, SETTABLEKS, NAMECALL} trio — three opcodes with an identical
+    // {GETTABLEKS, SETTABLEKS, NAMECALL} trio - three opcodes with an identical
     // instruction shape, which single-file detection routinely confuses and
-    // which was the cause of the `return {}` export-table losses — is resolved
+    // which was the cause of the `return {}` export-table losses - is resolved
     // by the majority once every file has voted.
     //
     // When the caller named a shared store we honour it (it may pool across
@@ -966,7 +1077,7 @@ fn run_batch(
     //
     // Decompiling straight through would make the evidence ramp up as it went,
     // so the first script decoded would see almost none of it. That is not a
-    // small effect — the same folder scores ~63% decoded in arrival order
+    // small effect - the same folder scores ~63% decoded in arrival order
     // against ~69% once every script has contributed. A batch, unlike a live
     // stream, knows its own boundary, so there is no reason to make the early
     // files pay for arriving early.
@@ -982,9 +1093,13 @@ fn run_batch(
             eprintln!("FILE\t{}", stem);
         }
 
-        let data = match fs::read(&path) {
+        let data = match read_file_capped(&path, max_input_bytes()) {
             Ok(d) => d,
-            Err(_) => { fail += 1; continue; }
+            Err(e) => {
+                eprintln!("  failed to read {}: {e}", path.display());
+                fail += 1;
+                continue;
+            }
         };
 
         // A leading 0 byte is not a version. Luau writes it, followed by a
@@ -1020,7 +1135,7 @@ fn run_batch(
         };
         fs::write(out.join(format!("{}.lua", stem)), &source)?;
         if disasm {
-            if let Ok(text) = luau_core::disassemble(&data, true) {
+            if let Ok(text) = disassemble_beside_output(&data) {
                 let _ = fs::write(out.join(format!("{}.disasm", stem)), &text);
             }
         }
@@ -1109,7 +1224,7 @@ fn enclosing_function(src: &str, line: Option<usize>) -> Option<String> {
 /// Also writes `SEMANTIC_REPORT.tsv` beside the output: one row per defect,
 /// naming the FILE and LINE. The summary alone counts defects without saying
 /// where they are, and a count with no file list cannot be acted on or
-/// re-checked later — a defect ledger kept that way goes stale silently and
+/// re-checked later - a defect ledger kept that way goes stale silently and
 /// then gets quoted as if it were current. The per-file rows are the evidence;
 /// the summary in MANIFEST.md is derived from exactly these rows.
 fn summarise_semantics(dir: &Path) -> Option<run_manifest::SemanticSummary> {
@@ -1223,7 +1338,7 @@ fn summarise_semantics(dir: &Path) -> Option<run_manifest::SemanticSummary> {
     })
 }
 
-/// Describe where the opcode map came from — it changes the output enough
+/// Describe where the opcode map came from - it changes the output enough
 /// that a result is not interpretable without it.
 fn describe_opmap_source(store: Option<&PathBuf>, db: &DbSelection) -> String {
     if let Some(dbp) = &db.path {
@@ -1253,13 +1368,13 @@ fn describe_opmap_source(store: Option<&PathBuf>, db: &DbSelection) -> String {
 /// pool the folder it was handed. A caller that receives scripts one at a time
 /// has no folder to hand over at the moment it must decide, and decoding in
 /// arrival order makes every early script pay for the evidence it has not
-/// collected yet — measured at 0 of 47 corpus files recovered in arrival order
+/// collected yet - measured at 0 of 47 corpus files recovered in arrival order
 /// against 6-10 once the whole set has voted first. Exposing the pre-pass on
 /// its own lets such a caller scan first and decompile second.
 fn run_scan(input: &Path, extensions: &str, store: Option<&PathBuf>) -> Result<()> {
     let Some(path) = store else {
         anyhow::bail!(
-            "scan has nowhere to record what it reads — pass --opmap-cache <PATH> \
+            "scan has nowhere to record what it reads - pass --opmap-cache <PATH> \
              (or set LUAU_OPMAP_CACHE)"
         );
     };
@@ -1283,39 +1398,82 @@ fn run_scan(input: &Path, extensions: &str, store: Option<&PathBuf>) -> Result<(
 // ── Helpers ──
 
 /// Live Roblox clients ship v10-v14 bytecode with a shuffled opcode table and
-/// call-feedback (CALLFB) opcodes. The parser gates v10+ behind two env vars so
-/// canonical-upstream callers keep the old behaviour; here, on the user-facing
-/// decode path, we flip both on automatically for a v10-14 chunk. v3-9 is left
-/// untouched (both flags are version-gated to >= 10 inside the parser), so this
-/// cannot change any existing decode. RAW mode is correct because the CLI decodes
-/// Roblox client bytecode, whose CALLFB is un-shuffled and neutralised by the
-/// measured opmap DB entry rather than by the upstream fixup.
-fn enable_v10plus_for(data: &[u8]) {
-    if matches!(data.first(), Some(10..=14)) {
-        if std::env::var_os("LUAU_ALLOW_V10PLUS").is_none() {
-            std::env::set_var("LUAU_ALLOW_V10PLUS", "1");
-        }
-        if std::env::var_os("LUAU_V10PLUS_RAW").is_none() {
-            std::env::set_var("LUAU_V10PLUS_RAW", "1");
-        }
+/// call-feedback (CALLFB) opcodes. The parser rejects v10+ by default, so for a
+/// v10-v14 chunk the CLI runs `job` under the Roblox client policy. The policy
+/// is scoped to this thread and this call: the process environment is never
+/// modified, and an exported `LUAU_ALLOW_V10PLUS` / `LUAU_V10PLUS_RAW` still
+/// wins. v3-v9 input runs `job` unchanged.
+fn with_v10plus_for<T>(data: &[u8], job: impl FnOnce() -> T) -> T {
+    use luau_core::parser::v10plus;
+    match v10plus::roblox_policy_for(data) {
+        Some(policy) => v10plus::with_policy(policy, job),
+        None => job(),
     }
+}
+
+/// How the CLI routes a v10-v14 chunk through the library: decode every one as
+/// Roblox client bytecode, by detection when no measured map verifies.
+fn cli_decode_options<'a>() -> luau_core::DecompileOptions<'a> {
+    luau_core::DecompileOptions {
+        v10plus: luau_core::V10PlusMode::DetectorFallback,
+        ..Default::default()
+    }
+}
+
+/// The `.disasm` listing `batch` and `watch` write: the parsed instruction
+/// stream, with no opcode map applied.
+fn disassemble_beside_output(data: &[u8]) -> Result<String> {
+    let opts = luau_core::DecompileOptions {
+        v10plus: luau_core::V10PlusMode::Off,
+        ..Default::default()
+    };
+    with_v10plus_for(data, || luau_core::disassemble_with_options(data, true, &opts))
+}
+
+/// Largest input the CLI loads into memory: the core's default input cap.
+fn max_input_bytes() -> u64 {
+    luau_core::limits::DecodeLimits::default().max_input_bytes as u64
+}
+
+/// Read at most `cap` bytes, failing rather than buffering anything longer.
+fn read_capped(source: impl Read, cap: u64, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    source.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        anyhow::bail!("{label} is larger than the {cap} byte input limit");
+    }
+    Ok(buf)
+}
+
+/// [`read_capped`] for a file. The size on disk is checked before any read; the
+/// bounded read still covers pipes and files that grow while being read.
+fn read_file_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > cap {
+        anyhow::bail!(
+            "{} is {len} bytes, over the {cap} byte input limit",
+            path.display()
+        );
+    }
+    read_capped(file, cap, &path.display().to_string())
 }
 
 fn read_input(path: Option<&Path>) -> Result<Vec<u8>> {
     match path {
-        Some(p) if p.to_str() != Some("-") => Ok(fs::read(p)?),
-        _ => {
-            let mut buf = Vec::new();
-            io::stdin().read_to_end(&mut buf)?;
-            Ok(buf)
-        }
+        Some(p) if p.to_str() != Some("-") => read_file_capped(p, max_input_bytes()),
+        _ => read_capped(io::stdin().lock(), max_input_bytes(), "stdin"),
     }
 }
 
 fn write_output(path: Option<&Path>, content: &str) -> Result<()> {
     match path {
         Some(p) => {
-            if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
             fs::write(p, content)?;
             eprintln!("→ {}", p.display());
         }
@@ -1348,6 +1506,56 @@ fn format_info(info: &luau_core::BytecodeInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn toggles(args: &[&str]) -> Result<ToggleArgs, clap::Error> {
+        let argv = ["luau-decompiler", "in.luac"].iter().chain(args);
+        Cli::try_parse_from(argv).map(|cli| cli.toggles)
+    }
+
+    #[test]
+    fn toggles_are_all_off_by_default() {
+        let t = toggles(&[]).unwrap();
+        assert!(!t.types && t.string_interp.is_none() && t.cfg_render().is_none());
+        assert_eq!(t.types_env, luau_core::TypesEnv::Auto);
+        assert_eq!(t.naming, luau_core::NamingMode::Default);
+        assert_eq!((t.cfg_proto, t.cfg_max_blocks), (0, 0));
+    }
+
+    #[test]
+    fn every_toggle_flag_is_accepted() {
+        let t = toggles(&[
+            "--types",
+            "--types-env=roblox",
+            "--string-interp=concat",
+            "--naming=oracle",
+            "--cfg-proto=3",
+            "--cfg-max-blocks=40",
+        ])
+        .unwrap();
+        assert!(t.types);
+        assert_eq!(t.types_env, luau_core::TypesEnv::Roblox);
+        assert_eq!(t.string_interp, Some(luau_core::StringInterpMode::Concat));
+        assert_eq!(t.naming, luau_core::NamingMode::Oracle);
+        assert_eq!((t.cfg_proto, t.cfg_max_blocks), (3, 40));
+        for flag in ["--cfg-json", "--cfg-dot", "--cfg-mermaid"] {
+            assert!(toggles(&[flag]).unwrap().cfg_render().is_some(), "{flag}");
+        }
+        assert!(Cli::try_parse_from(["luau-decompiler", "decompile", "in.luac", "--types"]).is_ok());
+    }
+
+    #[test]
+    fn bad_toggle_values_and_two_exports_are_rejected() {
+        for args in [
+            &["--types-env=lua"][..],
+            &["--string-interp=all"],
+            &["--naming=smart"],
+            &["--cfg-proto=-1"],
+            &["--cfg-json", "--cfg-dot"],
+            &["--cfg-dot", "--cfg-mermaid"],
+        ] {
+            assert!(toggles(args).is_err(), "{args:?}");
+        }
+    }
 
     /// A scratch folder under the OS temp dir, removed when the test ends.
     struct TempDir(PathBuf);
@@ -1420,6 +1628,37 @@ mod tests {
         let cast = cast_ballots(&store, &[d.join("junk.bin"), d.join("absent.bin")]);
         assert_eq!(cast, 0, "nothing observable must mean no ballots");
         assert!(!store.exists(), "an empty pass must not create a store");
+    }
+
+    #[test]
+    fn read_capped_accepts_up_to_the_cap_and_rejects_one_byte_more() {
+        assert_eq!(read_capped(&b"abc"[..], 4, "in").unwrap(), b"abc");
+        assert_eq!(read_capped(&b"abcd"[..], 4, "in").unwrap(), b"abcd");
+        let err = read_capped(&b"abcde"[..], 4, "in").unwrap_err();
+        assert!(err.to_string().contains("input limit"), "{err}");
+    }
+
+    #[test]
+    fn read_capped_stops_on_an_endless_stream() {
+        assert!(read_capped(io::repeat(0), 1024, "stdin").is_err());
+    }
+
+    #[test]
+    fn read_file_capped_rejects_an_oversized_file() {
+        let d = TempDir::new("cap");
+        fs::write(d.join("big.bin"), [0u8; 9]).unwrap();
+        assert!(read_file_capped(&d.join("big.bin"), 8).is_err());
+        assert_eq!(read_file_capped(&d.join("big.bin"), 9).unwrap().len(), 9);
+    }
+
+    #[test]
+    fn v10plus_policy_leaves_the_environment_alone() {
+        let before = std::env::var_os("LUAU_ALLOW_V10PLUS");
+        let raw_before = std::env::var_os("LUAU_V10PLUS_RAW");
+        with_v10plus_for(&[12, 0], || {
+            assert_eq!(std::env::var_os("LUAU_ALLOW_V10PLUS"), before);
+            assert_eq!(std::env::var_os("LUAU_V10PLUS_RAW"), raw_before);
+        });
     }
 
     #[test]

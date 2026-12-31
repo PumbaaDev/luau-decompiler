@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Corpus-wide semantic scan — the real quality baseline.
+//! Corpus-wide semantic scan - the real quality baseline.
 //!
 //! Marker counting said the corpus was in decent shape. Reading four files by
 //! hand found 16 provably wrong defects that every marker check scored as
@@ -101,7 +101,7 @@ fn scan_whole_corpus() {
     let broken = total - clean;
     eprintln!();
     eprintln!("========================================================");
-    eprintln!("  SEMANTIC BASELINE — {} files", total);
+    eprintln!("  SEMANTIC BASELINE - {} files", total);
     eprintln!("========================================================");
     eprintln!(
         "  clean                {:>5}  ({:.1}%)",

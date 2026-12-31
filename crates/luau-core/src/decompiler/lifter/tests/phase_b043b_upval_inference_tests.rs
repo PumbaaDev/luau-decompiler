@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.43B — expand `infer_main_proto_upval_names` with three new
+//! Phase B0.43B - expand `infer_main_proto_upval_names` with three new
 //! patterns:
 //!
 //!   1. `SETGLOBAL R(A), "X"` following `GETUPVAL R(A), U(idx)`
@@ -100,7 +100,7 @@ fn b043b_is_sane_identifier_rejects_bad_strings() {
 
 #[test]
 fn b043b_setglobal_from_upval_names_by_global_name() {
-    // K[0] = "MyConfig" — the global being assigned to.
+    // K[0] = "MyConfig" - the global being assigned to.
     //
     // Bytecode:
     //   0: GETUPVAL R0, U0      -- R0 = upval_0
@@ -126,7 +126,7 @@ fn b043b_setglobal_from_upval_names_by_global_name() {
 #[test]
 fn b043b_setglobal_from_upval_does_not_fire_after_overwrite() {
     // If the upval register is OVERWRITTEN (by LOADN etc.) before the
-    // SETGLOBAL, pattern 1 must not fire — otherwise we'd mis-name the
+    // SETGLOBAL, pattern 1 must not fire - otherwise we'd mis-name the
     // upval with an unrelated global.
     //
     // Bytecode:
@@ -270,7 +270,7 @@ fn b043b_namecall_invokeserver_names_upval_as_remote() {
 #[test]
 fn b043b_require_upval_names_as_module_via_getimport() {
     // K[0] = "require" (string for import id0)
-    // K[1] = Import([0])  — packed import referring to K[0]
+    // K[1] = Import([0])  - packed import referring to K[0]
     //
     // Bytecode:
     //   0: GETIMPORT R0, K[1]   -- R0 = require
@@ -325,7 +325,7 @@ fn b043b_require_upval_names_as_module_via_getglobal() {
 
 #[test]
 fn b043b_non_require_call_does_not_trigger_module_naming() {
-    // A call like `print(upval_0)` must NOT name the upval "module" —
+    // A call like `print(upval_0)` must NOT name the upval "module" -
     // pattern 6 is restricted to `require`.
     //
     // Bytecode:
@@ -485,7 +485,7 @@ fn b043b_require_names_only_the_argument_upval() {
 #[test]
 fn b043b_newclosure_clears_reg_state() {
     // If a GETUPVAL is followed by NEWCLOSURE into the same reg, the
-    // register no longer holds the upval — a later SETGLOBAL must NOT
+    // register no longer holds the upval - a later SETGLOBAL must NOT
     // treat R0 as still holding upval_0.
     //
     // K[0] = "WouldBeWrongName"

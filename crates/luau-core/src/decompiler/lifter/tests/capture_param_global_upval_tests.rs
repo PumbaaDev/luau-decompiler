@@ -4,18 +4,18 @@
 //! Two CAPTURE-resolution cases that used to surface as a bare `upval_N`
 //! (declared-but-never-assigned, read → nil) even though the parent's CAPTURE
 //! instructions name the source exactly. Both were long filed as an
-//! "unfixable floor: Roblox strips CAPTURE data" — the disassembly proves the
+//! "unfixable floor: Roblox strips CAPTURE data" - the disassembly proves the
 //! CAPTURE is present and the lifter simply did not use it.
 //!
 //! Real corpus origins (union1324):
-//!   * `lv_0579_..._Translation`  — child U2 read `upval_2`. Parent proto
+//!   * `lv_0579_..._Translation`  - child U2 read `upval_2`. Parent proto
 //!     "Translate" captures it with `CAPTURE ref 1`, i.e. the SECOND parameter
 //!     (`arg2`), conditionally defaulted with `arg2 = arg2 or game`. The value
 //!     tracker moved `regs[1]` to the global `game`, so the upvalue was named
 //!     after a global and the `is_stdlib_shadow_name` guard dropped it to
 //!     `upval_2`. A REF capture of a PARAMETER shares that parameter's cell, so
 //!     the correct, stable name is the parameter name.
-//!   * `rc_0010_..._topbarplus` — child U5 read `upval_5`. Parent (main)
+//!   * `rc_0010_..._topbarplus` - child U5 read `upval_5`. Parent (main)
 //!     captures it with `CAPTURE val 5`, and register 5 genuinely held the
 //!     `script` global. Naming the upvalue `script` is EXACT (its value IS the
 //!     global), yet the same shadow guard dropped it to `upval_5`.
@@ -104,12 +104,12 @@ fn ref_capture_of_param_names_the_parameter_not_the_global() {
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
     // Core regression: the ref-captured parameter must resolve to a real
-    // parameter binding — never a bare `upval_N` (the declared-never-assigned
+    // parameter binding - never a bare `upval_N` (the declared-never-assigned
     // defect) and never the global `game` its register transiently held. The
     // exact synthesised parameter name is a naming-hint detail; the invariants
     // that matter are these two negatives. Without the fix, the upvalue is
     // either dropped to `upval_0` (guard reject) or surfaced as `game`
-    // (trusted-global path) — both of which these assertions catch.
+    // (trusted-global path) - both of which these assertions catch.
     assert!(
         !out.contains("upval_"),
         "a ref-captured parameter must resolve to a real binding, not a bare \

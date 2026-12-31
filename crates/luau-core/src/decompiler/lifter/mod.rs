@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use crate::analysis::cfg::ControlFlowGraph;
 use crate::analysis::structuring::{structure_control_flow, Region};
 use crate::ast::*;
+use crate::limits;
 use crate::decompiler::{
     analyze_register_usage, constant_to_expr, is_stdlib_shadow_name, DecompileContext,
 };
@@ -177,16 +178,25 @@ pub(crate) fn stmt_budget_tripped() -> bool {
 /// substitutes a `Stat::Comment("-- statement budget exceeded")` sentinel
 /// so downstream passes can see that truncation occurred. All subsequent
 /// calls after tripping are silently dropped, so callers can keep invoking
-/// this helper without extra guards — the block simply stops growing.
+/// this helper without extra guards - the block simply stops growing.
 #[allow(dead_code)]
 pub(crate) fn push_stat(block: &mut Vec<Stat>, stat: Stat) {
     if STMT_BUDGET_TRIPPED.with(|c| c.get()) {
-        // Already tripped — drop further statements to cap memory.
+        // Already tripped - drop further statements to cap memory.
+        return;
+    }
+    if limits::budget_tick().is_err() {
+        // The work budget (or the cancel flag) tripped mid-lift: reuse the
+        // statement-budget trip so every further push drops and the proto
+        // degrades to the statements it already lifted.
+        STMT_BUDGET_TRIPPED.with(|c| c.set(true));
+        crate::toggles::note_degraded();
         return;
     }
     let current = STMTS_EMITTED.with(|c| c.get());
     if current >= MAX_STMTS_PER_PROTO {
         STMT_BUDGET_TRIPPED.with(|c| c.set(true));
+        crate::toggles::note_degraded();
         block.push(Stat::Comment("-- statement budget exceeded".to_string()));
         return;
     }
@@ -208,6 +218,7 @@ pub(crate) fn note_stmts_pushed(block: &mut Vec<Stat>, count: usize) {
     let new_total = current.saturating_add(count);
     if new_total > MAX_STMTS_PER_PROTO {
         STMT_BUDGET_TRIPPED.with(|c| c.set(true));
+        crate::toggles::note_degraded();
         // Truncate block back down to whatever fits, then append sentinel.
         let overshoot = new_total - MAX_STMTS_PER_PROTO;
         let keep = block.len().saturating_sub(overshoot);
@@ -442,7 +453,7 @@ fn infer_main_proto_upval_names(proto: &Proto, strings: &[String]) -> Vec<String
             }
 
             // Instructions that overwrite R(A) without giving it a meaningful
-            // upval/require identity — clear the tracker.
+            // upval/require identity - clear the tracker.
             LuauOpcode::Move
             | LuauOpcode::LoadK
             | LuauOpcode::LoadN
@@ -619,7 +630,7 @@ fn infer_main_proto_upval_names(proto: &Proto, strings: &[String]) -> Vec<String
             }
         }
 
-        // Phase B0.43B — pattern 1: SETGLOBAL from upval.
+        // Phase B0.43B - pattern 1: SETGLOBAL from upval.
         // The first meaningful global name assigned from this upval wins.
         // Example: `_G.Config = upval_0` or `MyThing = upval_0`.
         if let Some(ns) = upval_setglobal_names.get(&idx) {
@@ -629,7 +640,7 @@ fn infer_main_proto_upval_names(proto: &Proto, strings: &[String]) -> Vec<String
             }
         }
 
-        // Phase B0.43B — pattern 6: require(upval) means upval is likely a
+        // Phase B0.43B - pattern 6: require(upval) means upval is likely a
         // ModuleScript instance.  Name it "module" unless something stronger
         // was inferred above.
         if upval_is_require_arg.contains(&idx) && names[idx].is_empty() {
@@ -802,7 +813,7 @@ fn infer_upval_names_from_setupval(
             LuauOpcode::GetImport => {
                 // GETIMPORT A D [AUX]: imports a global like `game`, `workspace`
                 // For multi-segment imports like `game.X.Module`, the register
-                // holds the *final* value — the module, not "game". Use the
+                // holds the *final* value - the module, not "game". Use the
                 // LAST id for name inference so SETUPVAL / require() arg pick
                 // up the module identity. Single-segment imports still use
                 // that one id.  (C6 follow-up.)
@@ -895,7 +906,7 @@ fn infer_upval_names_from_setupval(
             }
 
             // B0.61: GetTableKS loads R(A) = R(B)[AUX_string]. The FIELD name
-            // is a much better hint for R(A) than nothing — e.g. `local Keypress = M.Keypress`
+            // is a much better hint for R(A) than nothing - e.g. `local Keypress = M.Keypress`
             // turns into the field being tracked, so a subsequent `upval_N = Keypress`
             // setupval can inherit the name.
             LuauOpcode::GetTableKS => {
@@ -909,7 +920,7 @@ fn infer_upval_names_from_setupval(
                 }
             }
 
-            // B0.61: NameCall prepares a method call — R(A) = method function,
+            // B0.61: NameCall prepares a method call - R(A) = method function,
             // R(A+1) = object. The method name (from AUX) is the right hint for A.
             LuauOpcode::NameCall => {
                 if a < reg_count {
@@ -1121,7 +1132,7 @@ pub fn lift_proto(ctx: &mut DecompileContext, proto: &Proto, proto_index: usize)
     // Phase C1: reset the proto-wide statement budget at the top-level entry
     // so every fresh proto gets the full allowance. Recursive closure lifts
     // (via `lift_proto_inner` from `NewClosure`) intentionally share this
-    // same counter with the main proto — the budget is a whole-decompilation
+    // same counter with the main proto - the budget is a whole-decompilation
     // cap, not a per-closure cap.
     reset_stmt_budget();
     naming::clear_retired_fresh();
@@ -1206,6 +1217,7 @@ fn count_calls_stat(s: &Stat) -> usize {
 
 fn count_calls_expr(e: &Expr) -> usize {
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).map(count_calls_expr).sum(),
         Expr::Nil
         | Expr::Bool(_)
         | Expr::Number(_)
@@ -2146,6 +2158,7 @@ fn lift_proto_inner_impl(
     // sibling / ancestor proto on this decompilation, short-circuit here so
     // we don't do more lifting work than we can possibly emit.
     if stmt_budget_tripped() {
+        crate::toggles::note_degraded();
         return vec![Stat::Comment("-- statement budget exceeded".to_string())];
     }
 
@@ -2256,7 +2269,7 @@ fn lift_proto_inner_impl(
 
     let cfg = ControlFlowGraph::build(proto);
     let regions = structure_control_flow(&cfg, proto);
-    // Use a generous register count — max_stack_size can be too small for some operands
+    // Use a generous register count - max_stack_size can be too small for some operands
     let reg_count = (proto.max_stack_size as usize).max(256);
     let mut regs = vec![RegVal::Unknown; reg_count];
     // Register indices are per-proto, so provenance from the previous proto
@@ -2516,7 +2529,7 @@ fn lift_proto_inner_impl(
         if !changed {
             break;
         }
-        // Re-walk this proto's AST — new parent→child names may have been
+        // Re-walk this proto's AST - new parent→child names may have been
         // propagated that affect `upval_N` references emitted during the
         // lifting phase. `rename_upvals` uses AST-usage heuristics and
         // descends into nested closure bodies (via apply_renames_to_stmts),
@@ -2559,7 +2572,7 @@ fn lift_proto_inner_impl(
     if std::env::var("LUAU_ASTDUMP").is_ok() && proto.debug_name.as_deref() == Some("copyAccessory") { eprintln!("ASTDUMP after-coalesce_setlist_sequential top_if_false={}", stmts.iter().any(|s| matches!(s, Stat::If { condition, .. } if matches!(condition, Expr::Bool(false))))); }
 
     // Phase C10O: unwrap `local R = {K = inner}; require(R)` → `require(inner)`.
-    // Must run BEFORE inline_single_use_temps — that pass has a B0.114 guard
+    // Must run BEFORE inline_single_use_temps - that pass has a B0.114 guard
     // that refuses to inline tables into require() args, so the wrapper local
     // would otherwise persist. C10O handles the pre-materialized case
     // directly; C8 (CALL-time) already covers the inline form.
@@ -2633,7 +2646,7 @@ fn lift_proto_inner_impl(
     if std::env::var("LUAU_ASTDUMP").is_ok() && proto.debug_name.as_deref() == Some("copyAccessory") { eprintln!("ASTDUMP after-drop_unreferenced_bare_locals top_if_false={}", stmts.iter().any(|s| matches!(s, Stat::If { condition, .. } if matches!(condition, Expr::Bool(false))))); }
     if std::env::var("LUAU_TAIL_TRACE").is_ok() { eprintln!("TAIL2 drop_unreferenced calls={}", count_calls_stats(&stmts)); }
 
-    // Run chain collapse again — inlining may create new consecutive chain opportunities
+    // Run chain collapse again - inlining may create new consecutive chain opportunities
     collapse_method_chains(&mut stmts);
     // p5_w11 (d): `X = A; X = X.f; X = X(a)` -> `X = A.f(a)`.
     post_passes::fold_pure_read_chains(&mut stmts, ctx.stored_upvalue_names.get(&proto_index));
@@ -2643,7 +2656,7 @@ fn lift_proto_inner_impl(
     // two-step `local F = function(...) end; Base.X = F` pattern that
     // the lifter produces for every Roblox module field-closure write.
     // Converts to `Stat::MethodFunction` with `is_method=true` when the
-    // first param is used as an object receiver in the body — emit.rs
+    // first param is used as an object receiver in the body - emit.rs
     // then renders as `function Base:X(...) end` (proper Luau method
     // syntax). Runs AFTER inline_single_use_temps so any folded temps
     // are cleaned up first.
@@ -2722,7 +2735,7 @@ fn lift_proto_inner_impl(
 /// `lift_instruction_range` and is gated on `target > pc && target <= end`, but
 /// `ControlFlowGraph::build` makes a block ending in a conditional branch end at
 /// `branch_pc + 1`. With a single block as the range, a forward jump target is
-/// always past `end`, so the guard can never hold — and the trailing fallback
+/// always past `end`, so the guard can never hold - and the trailing fallback
 /// only emits anything when `in_loop` is true, which it is not here. The nested
 /// branch vanished without a trace (an `elseif` arm disappearing entirely, after
 /// which the dead-code and ternary passes correctly folded the wrong input).
@@ -2746,7 +2759,7 @@ fn collect_value_joins_in_span(
     // No loop-header set is needed here, and computing one would run a full
     // dominator analysis for every branch arm and loop body in the proto. It is
     // also unnecessary: a loop can only be re-entered through a back edge, and
-    // every back edge is rejected outright — either structurally (a successor at
+    // every back edge is rejected outright - either structurally (a successor at
     // or before the entry) or because its latch carries `JUMPBACK` / `FOR*LOOP`,
     // none of which are in the purity allowlist.
     let headers = std::collections::BTreeSet::new();
@@ -3088,7 +3101,7 @@ fn lift_branch_region(
     // A nested for-loop whose FORGPREP and FORGLOOP land in DIFFERENT contiguous
     // runs is invisible to the per-run `range_contains_nested_for` check below:
     // each run holds only half the prep→loop pair, so both halves are lifted
-    // flat and the loop is lost — the iterator CALL flattens to a bare 3-value
+    // flat and the loop is lost - the iterator CALL flattens to a bare 3-value
     // local and the loop variables are never bound (`declared_never_assigned`).
     //
     // The runs fragment ONLY because early-exit blocks were dropped from this
@@ -3097,7 +3110,7 @@ fn lift_branch_region(
     // are not in the natural loop body, so the block list has PC gaps at them.
     // Each gap sits strictly inside the region's own PC extent and is a benign
     // early exit, so re-structuring the whole `[lo, hi]` span claims nothing a
-    // sibling region owns — the same collapse the `early_ret` path above makes,
+    // sibling region owns - the same collapse the `early_ret` path above makes,
     // just triggered by a straddling loop instead of an in-range RETURN.
     if runs.len() > 1 {
         let span_lo = ranges.iter().map(|r| r.0).min().unwrap_or(0);
@@ -3195,7 +3208,7 @@ fn lift_branch_region(
 
         // A branch arm is normally lifted as a raw linear span, and the linear
         // dispatcher's match arm for FORNPREP/FORGPREP/FOR*LOOP is EMPTY
-        // ("handled at the region level" — which for arm-interior loops never
+        // ("handled at the region level" - which for arm-interior loops never
         // happens: `structure_control_flow` marked these blocks `handled` when
         // it matched the enclosing if/else, so `try_match_for_loop` never saw
         // them). The loop was emitted as nothing: iterator call flattened to a
@@ -4214,8 +4227,8 @@ fn split_contiguous_runs(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 /// lifting the resulting regions in PC order.
 ///
 /// Every region the scan produces lies inside `[start, end)` by construction
-/// (the scan walks only that range), so nothing outside the run — hence
-/// nothing owned by another region — can be lifted here. The debug assertion
+/// (the scan walks only that range), so nothing outside the run - hence
+/// nothing owned by another region - can be lifted here. The debug assertion
 /// pins that invariant: its violation is the double-lift failure mode that
 /// sank the previous attempt at this fix.
 #[allow(clippy::too_many_arguments)]
@@ -5096,7 +5109,7 @@ fn nested_else_split_at(
 /// Mirrors the nested-body iteration in `Region::GenericFor` /
 /// `Region::InlineIfThenInLoop`, with one load-bearing difference: those sites
 /// sit inside a real loop and hardcode `in_loop: true` for Linear children,
-/// while this helper also runs inside non-loop branch arms — where a hardcoded
+/// while this helper also runs inside non-loop branch arms - where a hardcoded
 /// `true` would translate arm-exit jumps into `break`/`continue` statements
 /// outside any loop, a guaranteed compile failure. The caller's `in_loop` is
 /// threaded through Linear, ValueJoin, and InlineIfThenInLoop children
@@ -5257,7 +5270,7 @@ fn lift_structured_regions(
 /// Is every PC this region names inside `[start, end)`?
 ///
 /// Backs the `debug_assert!` in `lift_structured_run`: structuring a
-/// contiguous arm run must not claim instructions owned by another region —
+/// contiguous arm run must not claim instructions owned by another region -
 /// the double-lift that broke the previous attempt at recovering
 /// arm-interior for-loops.
 fn region_pc_extent_within(region: &Region, start: usize, end: usize) -> bool {
@@ -5348,7 +5361,7 @@ struct ValuePath {
 ///
 /// `find_branch_pc` assumes the block ends in a branch and always excludes its
 /// last word. That is wrong for a block reached by falling through and left the
-/// same way — its final instruction is ordinary value code, and excluding it
+/// same way - its final instruction is ordinary value code, and excluding it
 /// silently drops the value the block exists to compute.
 fn block_body_and_terminator(proto: &Proto, start: usize, end: usize) -> (usize, Option<usize>) {
     if end <= start || end > proto.code.len() {
@@ -5411,8 +5424,8 @@ fn and_conditions(acc: &Expr, next: Expr) -> Expr {
 /// the caller lowers the whole join to an explicit if/elseif/else chain.
 ///
 /// The three rules mirror what the Luau compiler actually emitted:
-///  * `cond` IS the value — that is `cond or rest`, i.e. an `or` chain;
-///  * `cond` is `X and Y` and the value is `Y` — Lua's `and` yields its right
+///  * `cond` IS the value - that is `cond or rest`, i.e. an `or` chain;
+///  * `cond` is `X and Y` and the value is `Y` - Lua's `and` yields its right
 ///    operand, so `cond or rest` reproduces it exactly (an identity, not an
 ///    approximation);
 ///  * otherwise a ternary, which `emit.rs` renders as `cond and v or rest` and
@@ -5906,7 +5919,7 @@ fn lift_value_join(
         }
     };
 
-    // Registers every path agrees on keep their value — strictly better than
+    // Registers every path agrees on keep their value - strictly better than
     // the two-way merge, which can only agree or forget.
     let width = paths.iter().map(|p| p.regs.len()).min().unwrap_or(0);
     let mut divergent: Vec<usize> = Vec::new();
@@ -6068,8 +6081,8 @@ fn lift_value_join(
 /// an out-of-line tail. Emits `if <g0 and g1 and ...> then <tail> end`.
 ///
 /// The register file is left at the POST-GUARD state (not the post-tail state):
-/// the continuation — the `merge` block, lifted as its own region immediately
-/// after — is reached exactly when the guard chain fails, i.e. without executing
+/// the continuation - the `merge` block, lifted as its own region immediately
+/// after - is reached exactly when the guard chain fails, i.e. without executing
 /// the tail, so it must see the registers as they were before the tail ran.
 fn lift_guarded_tail_if(
     ctx: &mut DecompileContext,
@@ -6191,7 +6204,7 @@ fn lift_guarded_tail_if(
     }
 
     if matches!(&condition, Expr::Bool(true)) {
-        // No reconstructable guard survived — emit the body unguarded rather
+        // No reconstructable guard survived - emit the body unguarded rather
         // than drop it. Detection requires conditional branches, so this is a
         // defensive fallback, not the normal path.
         stmts.extend(then_stmts);
@@ -6749,7 +6762,7 @@ fn lift_region(
             // statement-free) arms, and every post-merge read of the register
             // becomes a permanently-nil hoisted `vN`. The measured shape
             // (95_TaskTypes GetStat): `LOADNIL R2`, a three-way ORK diamond
-            // writing R2, `SUB R2 ...` after the merge — the whole diamond
+            // writing R2, `SUB R2 ...` after the merge - the whole diamond
             // vanished and the read arrived as `v2`. Pinning routes each arm
             // write through `store_complex`'s pinned path, so the arms emit
             // `v2 = ...` reassignments against ONE pre-declared identity and
@@ -6757,7 +6770,7 @@ fn lift_region(
             //
             // Only when a merge exists: arms that return/diverge have no join
             // to feed, and the write scan walks the arm's ACTUAL block ranges
-            // (never `min..max` of a disjoint arm — the double-lift lesson).
+            // (never `min..max` of a disjoint arm - the double-lift lesson).
             let premat_from = stmts.len();
             if let (Some(mpc), None) = (merge_pc, nil_tail_fresh) {
                 let then_ranges: Vec<(usize, usize)> = then_region
@@ -7058,7 +7071,7 @@ fn lift_region(
 
             // Merge register state: keep values both branches agree on,
             // reset to Unknown where they diverge. This is conservative
-            // but correct — after an if/else, only values that are the
+            // but correct - after an if/else, only values that are the
             // same on both paths are guaranteed to hold.
             set_merge_site(*cond_pc, *merge_pc);
             // A parked and/or ternary both arms left alone survives the join
@@ -7191,7 +7204,7 @@ fn lift_region(
             // B0.116: Import-guard MethodCall propagation.
             // Roblox bytecode uses GETIMPORT + guard + NAMECALL + CALL for
             // service imports. The NAMECALL lives in one branch (then or
-            // else, depending on guard type — JUMPIFNOT vs DEPRECATED_61)
+            // else, depending on guard type - JUMPIFNOT vs DEPRECATED_61)
             // while CALL sits at the merge point. merge_regs (B0.56 Name
             // rule) discards the MethodCall and keeps the Name from the
             // other path's GETIMPORT, producing `game(game, ...)` instead
@@ -7231,7 +7244,7 @@ fn lift_region(
 
                                 // B0.118 (future): service name recovery for
                                 // GetService arguments needs batch import guard
-                                // analysis — the LOADK for the service name is
+                                // analysis - the LOADK for the service name is
                                 // inside a PREVIOUS IfThenElse's branch, and its
                                 // value gets lost through cascading merge_regs.
                             }
@@ -7245,7 +7258,7 @@ fn lift_region(
             // `merge_regs` is a two-outcome lattice meet: identical values
             // survive, everything else collapses to `Unknown`. That is correct
             // for statement-shaped branches, but it destroys the *value* of a
-            // pure-value diamond — `local x; if c then x = a else x = b end`
+            // pure-value diamond - `local x; if c then x = a else x = b end`
             // compiles to two register parks and no statements at all, so after
             // the merge the register is Unknown, `reg_expr` renders it as an
             // undeclared global, and `is_empty_if` then deletes the (now
@@ -7978,7 +7991,7 @@ fn lift_region(
             header: _,
             body_blocks,
         } => {
-            // Force-materialize loop-carried registers before the body lift —
+            // Force-materialize loop-carried registers before the body lift -
             // same defect as `Region::WhileDo` above, minus the condition
             // consequence (this loop's condition is a literal `true`).
             {
@@ -8014,7 +8027,7 @@ fn lift_region(
             sorted_body.sort_unstable();
             let mut body_stmts = Vec::new();
             // A forward jump to the loop's LATCH block skips the rest of the
-            // iteration and re-tests — that is `continue`, not `break`. The
+            // iteration and re-tests - that is `continue`, not `break`. The
             // latch is the last block of the loop, so it has the highest start
             // pc. Without this, `repeat ... if c then continue end ... until d`
             // (which structures as a while-true) emitted `break` and exited the
@@ -8029,7 +8042,7 @@ fn lift_region(
             // FORNPREP/FOR*LOOP arm is empty ("handled at the region level",
             // which never happens for blocks this loop already claimed), so the
             // loop flattened into its own body statements and its jumps to the
-            // FORNLOOP latch were minted as bare `continue` mid-block — for
+            // FORNLOOP latch were minted as bare `continue` mid-block - for
             // 511_TriangleMaker that `continue` was not last in its block, and
             // the emitted chunk failed the Luau parser outright. Structure any
             // contiguous run that provably contains a complete prep→loop pair
@@ -8039,7 +8052,7 @@ fn lift_region(
                 .iter()
                 .filter_map(|id| cfg.blocks.get(id).map(|b| (b.start, b.end)))
                 .collect();
-            // The loop's own latch (highest start pc — same assumption as the
+            // The loop's own latch (highest start pc - same assumption as the
             // `continue` minting above) must stay OUT of any structured span:
             // its JUMPBACK targets the span's first pc, which the scan reads as
             // an inner loop of the span, double-lifting the tail and swallowing
@@ -8408,7 +8421,7 @@ fn lift_region(
             sorted_body.sort_unstable();
             let mut body_stmts = Vec::new();
             // A `continue` inside `repeat ... until c` targets the UNTIL TEST,
-            // which is not part of the body span — without this the jump reads
+            // which is not part of the body span - without this the jump reads
             // as "leaves the range" and is emitted as `break`.
             let prev_loop_end = ctx.current_loop_end;
             let prev_loop_body = ctx.current_loop_body.take();
@@ -8522,7 +8535,7 @@ fn lift_region(
             // Phase B0.3 fix: pre-materialize any register that (a) currently
             // holds a live inlinable value and (b) is written somewhere in the
             // loop body. Without this, a pattern like `local sum = 0; for i =
-            // 1, n do sum = sum + i end` never materializes `sum` as a local —
+            // 1, n do sum = sum + i end` never materializes `sum` as a local -
             // LOADN R1, 0 inlines `Number(0)` into regs[1], and the body's
             // `ADD R1, R1, R4` then reads `Number(0) + Name(i)`, folds it into
             // `regs[1]` silently, and emits an empty body. Force-materializing
@@ -8582,7 +8595,7 @@ fn lift_region(
             // The nested body is a Vec<Region> where each entry is either a
             // Region::Linear (straight-line body code) or a nested
             // Region::NumericFor. When the vector is empty we fall back to
-            // the pre-B0.4 linear lift — covers degenerate bodies.
+            // the pre-B0.4 linear lift - covers degenerate bodies.
             //
             // CRITICAL: Linear sub-regions MUST be lifted with `in_loop:
             // true` so that forward-jumps-beyond-body-end emit `break`
@@ -8590,7 +8603,7 @@ fn lift_region(
             // `lift_region` on a `Region::Linear` uses `in_loop: false` and
             // silently drops those breaks. For Linear children of a
             // Region::NumericFor we therefore bypass `lift_region` and call
-            // `lift_instruction_range` directly with in_loop=true — which
+            // `lift_instruction_range` directly with in_loop=true - which
             // exactly mirrors the pre-B0.4 body-lift semantics. For nested
             // Region::NumericFor children we delegate to `lift_region`,
             // which re-enters this same arm and establishes its own body
@@ -8665,14 +8678,14 @@ fn lift_region(
             };
 
             // C10c: same stdlib-shadow leak guard as materialized assignments.
-            // `for i = "os", v1, v2 do` is always a decompiler artifact — the
+            // `for i = "os", v1, v2 do` is always a decompiler artifact - the
             // start value came from an unresolved LOADK of a stdlib name.
             let start_expr = sanitize_leaked_global_string(start_expr);
             let stop_expr = sanitize_leaked_global_string(stop_expr);
             let step = step.map(sanitize_leaked_global_string);
 
             // C10L: FORNPREP bound that resolves to a stdlib Name (e.g. `os`,
-            // `math`, `game`) is always a corruption artifact — you cannot
+            // `math`, `game`) is always a corruption artifact - you cannot
             // iterate from a library table. Replace the corrupt bound with 0
             // so the output parses. (C10W: previously emitted a diagnostic
             // comment here; dropped because the 0-replacement is evidence
@@ -8728,7 +8741,7 @@ fn lift_region(
             // When the absorption succeeds, the vec contains exactly one call
             // expression (the common shape). When it fails, the vec contains
             // between 1 and 3 expressions drawn directly from
-            // `regs[a..=a+2]` — this recovers `for k, v in next, t do` style
+            // `regs[a..=a+2]` - this recovers `for k, v in next, t do` style
             // iterators where the compiler never emits a CALL because the
             // three-value iterator triple is already in the right registers.
             // Folding the iterator call into the `for` header deletes its
@@ -8829,7 +8842,7 @@ fn lift_region(
             // Phase B0.10: seed loop variable registers so body read-ops see
             // the correct names.  Without this, `reg_expr(regs, a+3)` returns
             // `v{a+3}` (the Unknown fallback) while `Stat::GenericFor.vars`
-            // already contains the correct names — creating a disconnect between
+            // already contains the correct names - creating a disconnect between
             // the for-loop header and its body.  This mirrors the NumericFor
             // treatment of its loop variable at line ~862:
             //   `regs[a + 2] = RegVal::Expr(Expr::Name(var_name.clone()))`.
@@ -8845,9 +8858,9 @@ fn lift_region(
             // when read by `reg_expr`.  The difference is that the CALL vararg
             // boundary scanner (B=0 path) uses `_ => break` for non-`Expr`
             // variants, so `LoopVar` registers are NOT absorbed as trailing call
-            // arguments — fixing the regression where B0.10 caused inner vararg
+            // arguments - fixing the regression where B0.10 caused inner vararg
             // CALLs to pick up loop variable registers as extra args.
-            // Force-materialize loop-carried registers before the body lift —
+            // Force-materialize loop-carried registers before the body lift -
             // same defect as `Region::WhileDo` above. This must run AFTER
             // `var_names` is built (so the loop-variable count is known) and
             // BEFORE the LoopVar seeding below, so a stale literal in a
@@ -9011,7 +9024,7 @@ fn lift_region(
             ctx.current_loop_body = prev_loop_body;
             remove_trailing_jump(&mut body_stmts);
 
-            // Phase C4: lifter corruption guard — reject GenericFor whose
+            // Phase C4: lifter corruption guard - reject GenericFor whose
             // iterator is provably non-iterable.  Two checks:
             //  (1) the absorbed/built iterator expression (post-filter) is
             //      a known non-callable path like `math.huge` / `math.pi`;
@@ -9045,7 +9058,7 @@ fn lift_region(
                 }
                 _ => None,
             };
-            // Pre-absorption register inspection — catches literals the
+            // Pre-absorption register inspection - catches literals the
             // absorb-fallback filter would have papered over.
             if non_iter_reason.is_none() {
                 if let Some(RegVal::Expr(e)) = regs.get(a) {
@@ -9107,7 +9120,7 @@ fn lift_region(
         // `break`s inside the then-body still translate into Stat::Break.
         //
         // If `extract_branch_condition` cannot decode the condition it
-        // returns `Expr::Bool(true)` (the always-true fallback) — in that
+        // returns `Expr::Bool(true)` (the always-true fallback) - in that
         // case we inline the body directly without an `if` wrapper, matching
         // the IfThenElse handler's behavior.
         Region::InlineIfThenInLoop { cond_pc, body } => {
@@ -9396,7 +9409,7 @@ fn bind_call_arm_nil_tail(
     true
 }
 
-/// B0.57 — hoist `Stat::Local { names: [n], values: [init] }` statements out
+/// B0.57 - hoist `Stat::Local { names: [n], values: [init] }` statements out
 /// of a branch body when register `n` survives the post-branch merge (its
 /// `Expr::Name(n)` appears in `regs_after_merge`). Replaces the Local inside
 /// the branch with a plain `Stat::Assign` so the inside-body semantics stay.
@@ -9454,7 +9467,7 @@ fn hoist_escaping_locals(
             continue;
         }
         if hoisted_names.contains(&name) {
-            // Already hoisted by the other branch — convert to Assign here
+            // Already hoisted by the other branch - convert to Assign here
             // so we don't shadow-redeclare.
             *stmt = Stat::Assign {
                 targets: vec![Expr::Name(name.clone())],
@@ -9512,7 +9525,7 @@ fn hoist_escaping_locals(
     }
 }
 
-/// B0.57 helper — is `init` safe to hoist out of a branch? Safe means the
+/// B0.57 helper - is `init` safe to hoist out of a branch? Safe means the
 /// expression uses only literals or identifiers that existed pre-branch.
 /// Branch-local temps or compound expressions with register-reads are NOT
 /// safe (hoisting would reference something not yet computed).
@@ -9558,7 +9571,7 @@ fn is_safe_hoist_init(init: &Expr, pre_names: &std::collections::HashSet<String>
 /// registers holding call results, arithmetic, unary ops, etc. that
 /// were NOT modified in either branch are correctly preserved.
 ///
-/// This is purely a structural AST comparison — it does NOT imply that
+/// This is purely a structural AST comparison - it does NOT imply that
 /// two structurally equal call expressions return the same value. The
 /// correctness guarantee comes from the fact that merge_regs compares
 /// CLONES of the same pre-branch register state: if neither branch
@@ -9583,7 +9596,7 @@ fn exprs_structurally_equal(a: &Expr, b: &Expr) -> bool {
             },
         ) => f1 == f2 && exprs_structurally_equal(o1, o2),
         // Phase B0.85: extend to compound expressions. These are safe
-        // because merge_regs compares cloned pre-branch state — if
+        // because merge_regs compares cloned pre-branch state - if
         // neither branch modified the register, both sides are
         // structurally identical clones of the same expression.
         (
@@ -9674,7 +9687,7 @@ fn exprs_structurally_equal(a: &Expr, b: &Expr) -> bool {
                 && exprs_structurally_equal(t1, t2)
                 && exprs_structurally_equal(e1, e2)
         }
-        // Function expressions: skip — full body comparison is expensive
+        // Function expressions: skip - full body comparison is expensive
         // and function literals are rarely in registers across branches.
         // Vector: compare all three components by bits.
         (Expr::Vector(x1, y1, z1), Expr::Vector(x2, y2, z2)) => {
@@ -9771,13 +9784,13 @@ fn arm_blocks_may_write_reg(
 fn merge_regs(regs: &mut Vec<RegVal>, other: &[RegVal], regs_before: &[RegVal]) {
     for (i, slot) in regs.iter_mut().enumerate() {
         if i >= other.len() {
-            // Stay with current slot — caller's side may have a valid Name
+            // Stay with current slot - caller's side may have a valid Name
             // that we shouldn't drop just because the other side is short.
             continue;
         }
         // Phase B0.80: compare register values using structural equality
         // for expressions.  Before this fix, only Name/LoopVar/Unknown
-        // matched — identical constant values (Number, String, Bool, Nil,
+        // matched - identical constant values (Number, String, Bool, Nil,
         // Field chains) from untouched registers were reset to Unknown
         // after any if/else merge, losing the value for all subsequent reads.
         // Rotation 120: what does the join ACTUALLY see?
@@ -9850,7 +9863,7 @@ fn merge_regs(regs: &mut Vec<RegVal>, other: &[RegVal], regs_before: &[RegVal]) 
         // B0.57's hoist only rescues inits that `is_safe_hoist_init` accepts
         // (literals, pre-branch names, safe tables). A closure or call init
         // stays branch-local, so a post-merge read of the kept name referenced
-        // a declaration that is lexically out of scope — it compiles clean
+        // a declaration that is lexically out of scope - it compiles clean
         // (bare global read), `free_var_decls` is scope-blind to it, and at
         // runtime it resolves to nil. CONFIRMED by construction in
         // `merge_regs_scope_probe_tests` (see docs/MERGE_REGS_SCOPE_RISK.md).
@@ -9859,7 +9872,7 @@ fn merge_regs(regs: &mut Vec<RegVal>, other: &[RegVal], regs_before: &[RegVal]) 
         // PRE-BRANCH binding of this register. That binding's `local` was
         // emitted before the `if` statement, so it is still lexically live
         // after the merge. A name minted inside a branch on BOTH sides has no
-        // in-scope declaration at the join — reset to Unknown so the read
+        // in-scope declaration at the join - reset to Unknown so the read
         // falls back to a VISIBLE `v{idx}` instead of a plausible wrong name.
         if self_name && other_name {
             let pre_name: Option<&str> = regs_before.get(i).and_then(|v| match v {
@@ -9877,11 +9890,11 @@ fn merge_regs(regs: &mut Vec<RegVal>, other: &[RegVal], regs_before: &[RegVal]) 
             };
             match pre_name {
                 Some(p) if self_n == p => {
-                    // Self side still holds the pre-branch binding — keep it.
+                    // Self side still holds the pre-branch binding - keep it.
                     continue;
                 }
                 Some(p) if other_n == p => {
-                    // Other side holds the pre-branch binding — adopt it.
+                    // Other side holds the pre-branch binding - adopt it.
                     *slot = other[i].clone();
                     continue;
                 }
@@ -9895,7 +9908,7 @@ fn merge_regs(regs: &mut Vec<RegVal>, other: &[RegVal], regs_before: &[RegVal]) 
                 }
             }
         }
-        // Genuinely neither side is a simple Name — both compound, or one is
+        // Genuinely neither side is a simple Name - both compound, or one is
         // Unknown with no Name counterpart. Now the reset really is safe.
         record_last_value(i, slot);
         *slot = RegVal::Unknown;
@@ -10336,7 +10349,7 @@ fn remove_trailing_jump(stmts: &mut Vec<Stat>) {
     while matches!(stmts.last(), Some(Stat::Comment(_))) {
         stmts.pop();
     }
-    // Remove exactly ONE trailing break or continue — the synthetic one from
+    // Remove exactly ONE trailing break or continue - the synthetic one from
     // JUMPBACK/FORNLOOP handling. Don't strip more, as additional break/continue
     // statements before it may be legitimate user code.
     if matches!(stmts.last(), Some(Stat::Break) | Some(Stat::Continue)) {
@@ -10344,7 +10357,7 @@ fn remove_trailing_jump(stmts: &mut Vec<Stat>) {
     }
 }
 
-/// Phase B0.51 — materialize an implicit `local vN = {}` seed for a register
+/// Phase B0.51 - materialize an implicit `local vN = {}` seed for a register
 /// that is about to be used as a SET*/GET* table target but was never written.
 ///
 /// Root cause this fixes:  when the Roblox compiler emits a module-style
@@ -10387,7 +10400,7 @@ pub(super) fn ensure_table_reg_declared(
     }
     // Seeding predicate: we materialize a `local vN = {}` when the register
     // contains either
-    //   (a) `Unknown` — never written in this proto's control-flow path, OR
+    //   (a) `Unknown` - never written in this proto's control-flow path, OR
     //   (b) a non-table primitive (Bool / Number / String / Nil) that would
     //       be safely ignored by `table_expr` (it falls back to
     //       `Name(v{reg})`) but leaves the register state stale for
@@ -10439,7 +10452,7 @@ pub(super) fn ensure_table_reg_declared(
 /// B0.117: Materialize a register's complex expression as a local when it would
 /// produce an invalid lvalue root for a table-write (SETTABLEKS / SETTABLE).
 /// Expressions like MethodCall, Call, Table, Function, Vector are valid *values*
-/// but not valid *lvalue bases* in Luau — `obj:Method().field = x` is a syntax
+/// but not valid *lvalue bases* in Luau - `obj:Method().field = x` is a syntax
 /// error. This function checks whether `regs[reg]` would be invalid as a table
 /// base for assignment, and if so, emits `local vN = <expr>` and replaces
 /// `regs[reg]` with `Name(vN)`.
@@ -10462,12 +10475,12 @@ pub(super) fn ensure_lvalue_base_materialized(
         return;
     }
     // If the expression is Unknown or a primitive that table_expr would replace
-    // with a fallback Name anyway, skip — ensure_table_reg_declared handles those.
+    // with a fallback Name anyway, skip - ensure_table_reg_declared handles those.
     if matches!(&regs[reg], RegVal::Unknown) || is_impossible_as_table(&expr) {
         return;
     }
     // The expression is complex (MethodCall, Call, Table, Function, Vector,
-    // BinOp, etc.) — materialize it as a local.
+    // BinOp, etc.) - materialize it as a local.
     emit_local_or_assign(ctx, proto, regs, locals, stmts, reg, pc, expr);
 }
 
@@ -10477,7 +10490,7 @@ pub(super) fn ensure_lvalue_base_materialized(
 ///
 /// Phase B0.49: uses `classify_write` so that a reassignment to a
 /// register with a NEW semantic name shadows the old local with a fresh
-/// `local` declaration — preventing emission of a global write to an
+/// `local` declaration - preventing emission of a global write to an
 /// undeclared name (e.g., `reverse_k_arith = function()...end`).
 pub(super) fn emit_local_or_assign(
     ctx: &mut DecompileContext,
@@ -10619,7 +10632,7 @@ fn last_linear_write_is_getupval(code: &[u32], pc: usize, reg: usize) -> bool {
 }
 
 /// True when the next instruction that writes `reg` after `pc` is a CALL /
-/// CALLFB / NAMECALL on `reg` — the callee-load-then-call scratch pattern:
+/// CALLFB / NAMECALL on `reg` - the callee-load-then-call scratch pattern:
 /// `GETIMPORT R5 Instance.new; LOADK R6 "Attachment"; CALL R5`. Argument
 /// loads in between write other registers and do not break the pattern.
 /// Steps over AUX words (GETIMPORT, NAMECALL, FASTCALL are two words).
@@ -10744,9 +10757,9 @@ pub(super) fn store_complex(
     // after the body's call cleared it to `Unknown`; parking that write left the
     // condition local never recomputed (an infinite loop), and let the temps it
     // read be inlined back into `os.clock() - os.clock()`.
-    // p12_w30: a pinned register used as CALL scratch — a side-effect-free
+    // p12_w30: a pinned register used as CALL scratch - a side-effect-free
     // callee load (`Instance.new`, `Vector3.new`) whose very next real
-    // instruction calls the same register — must park, not assign to the
+    // instruction calls the same register - must park, not assign to the
     // pinned name. Assigning parked the callee as a bare function value and
     // the CALL then read the name back, so the constructor result was
     // dropped as a statement (sakura Incubator arm: `Instance.new` /
@@ -10889,7 +10902,7 @@ pub(super) fn store_complex(
         // FRESH `Named` hint for this register at the current PC.  Pattern:
         // GETGLOBAL R0 installs `Named("script")` and seeds R0 with
         // `Expr::Name("script")`; the subsequent GETTABLEKS R0, R0 writes
-        // `Field(Name("script"), "Parent")` to the same register — old code
+        // `Field(Name("script"), "Parent")` to the same register - old code
         // reused "script" and emitted `local script = script.Parent` even
         // though GETTABLEKS just installed a newer `Named("Parent")` hint at
         // its own PC.  Blind-test corpus had 559 such "local X = X.Y" bugs.
@@ -10897,16 +10910,16 @@ pub(super) fn store_complex(
         // When the hint at `pc` yields a DIFFERENT semantic name than the
         // carried one, route through `classify_write` so the newer name
         // wins via Shadow or FirstDecl.  When the hint matches the carried
-        // name (the benign `count = count + 1` case — B0.43C's arithmetic
+        // name (the benign `count = count + 1` case - B0.43C's arithmetic
         // name-propagation keeps `Named("count")` current), skip the
         // classifier and reuse the existing name so arithmetic loops never
         // re-declare `count`.
         //
         // Skip the fresh-hint peek when:
         //   * the carried source is `RegVal::LoopVar` (loop-var names are
-        //     stable by construction — never shadow them),
+        //     stable by construction - never shadow them),
         //   * the carried name is a generic `v\d+` fallback (mirrors
-        //     `classify_write`'s shadow gate — avoids churn from
+        //     `classify_write`'s shadow gate - avoids churn from
         //     counter-bumped generic names).
         //
         // We DO peek on both declared and undeclared registers: the
@@ -10967,7 +10980,7 @@ pub(super) fn store_complex(
             _ => None,
         };
         let carried_is_loopvar = matches!(&regs[reg], RegVal::LoopVar(_));
-        // B0.130b: "self" is a NAMECALL artifact — never preserve it as a
+        // B0.130b: "self" is a NAMECALL artifact - never preserve it as a
         // reassignment target for non-self values.  Without this,
         // LoadKX/DupClosure closures stored via store_complex emit
         // `self = function()...end` (59 remaining instances after B0.130).
@@ -10991,7 +11004,7 @@ pub(super) fn store_complex(
         // compiles to `JUMPIF R1; GETIMPORT R1 game` (R1 is the arg2 param).
         // The false arm inlines `Name("game")` into `regs[1]`, then the
         // OR-merge fold reuses that carried "game" and emits
-        // `game = arg2 or game` — mutating the read-only global AND dropping
+        // `game = arg2 or game` - mutating the read-only global AND dropping
         // the parameter's reassignment. Dropping the carried global name
         // routes through the `reg_name`+`classify_write` path below, which at
         // the merge PC resolves R1 to its real binding (the `arg2` param, the
@@ -11001,7 +11014,7 @@ pub(super) fn store_complex(
         // cells (search "A global/stdlib name can NEVER be the correct name").
         // `reg_name` itself never mints a stdlib-shadow name (name_from_import
         // / synthesize_name sanitise them to `import`/`value`), so this only
-        // ever discards a name that leaked in from an inlined global — never a
+        // ever discards a name that leaked in from an inlined global - never a
         // legitimately-synthesised binding.
         let existing_name = match existing_name {
             Some(ref n) if !carried_is_loopvar && is_stdlib_shadow_name(n) => None,
@@ -11027,7 +11040,7 @@ pub(super) fn store_complex(
             // one stable identity across its span (a loop body, a branch
             // arm, a capture span); a semantic hint inside the span is a
             // hint about the VALUE passing through the slot, not about the
-            // binding — honoring it shadow-demotes the arm write into a
+            // binding - honoring it shadow-demotes the arm write into a
             // fresh local and the join annihilates it. That is the
             // "pre-branch NAME-seeded registers still shadow-demote inside
             // arms" residual 26f939b documented, and the reason the round-4
@@ -11137,7 +11150,7 @@ pub(super) fn store_complex(
                 regs[reg] = RegVal::Expr(Expr::Name(final_name));
             } else if locals.needs_local(reg) {
                 // Pre-declare path (reg wasn't yet declared but has a carried
-                // name — happens for loop-var pre-declare).  Emit Local.
+                // name - happens for loop-var pre-declare).  Emit Local.
                 if std::env::var_os("LUAU_V55_TRACE").is_some() && (name == "v54" || name == "v55") {
                     eprintln!("NEEDSLOCAL pc={pc} reg={reg} name={name} value={value:?} alias={:?}", locals.alias_upval_of(reg));
                 }
@@ -11151,7 +11164,7 @@ pub(super) fn store_complex(
                 // Already declared, hint matches (or peek was skipped).
                 // Keep current name to avoid clobbering the self-mutation
                 // pattern (see Phase B0.3 comment above).  Do not overwrite
-                // current_names here — the existing binding stands.
+                // current_names here - the existing binding stands.
                 if std::env::var_os("LUAU_V55_TRACE").is_some() && (name == "v54" || name == "v55") {
                     eprintln!("CARRIED pc={pc} reg={reg} name={name} value={value:?} alias={:?} cur={:?}", locals.alias_upval_of(reg), locals.current_name(reg));
                 }
@@ -11162,7 +11175,7 @@ pub(super) fn store_complex(
                 regs[reg] = RegVal::Expr(Expr::Name(name));
             }
         } else {
-            // No carried name — freshly compute and go through classifier.
+            // No carried name - freshly compute and go through classifier.
             let mut new_name = ctx.reg_name(proto, reg as u8, pc);
             // p4_w6: `a and a:FindFirstChild("Prize")` is named after the child.
             // The join is named at the chain's first test, before any hint for
@@ -11171,7 +11184,7 @@ pub(super) fn store_complex(
             if let Some(child) = chain_literal_name(&value) {
                 new_name = ctx.gen_scoped_name(&child);
             }
-            // B0.130b: "self" escape — same logic as NewClosure handler.
+            // B0.130b: "self" escape - same logic as NewClosure handler.
             if new_name == "self" && matches!(&value, Expr::Function { .. }) {
                 new_name = format!("fn{}", reg);
             }
@@ -11264,6 +11277,7 @@ pub(super) fn expr_uses_name_as_operand(expr: &Expr, name: &str) -> bool {
 
 pub(super) fn expr_references_name(expr: &Expr, name: &str) -> bool {
     match expr {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).any(|v| expr_references_name(v, name)),
         Expr::Name(n) => n == name,
         Expr::Field { object, .. } => expr_references_name(object, name),
         Expr::Index { object, key } => {
@@ -11517,7 +11531,7 @@ fn expr_is_inlinable(expr: &Expr) -> bool {
 
         // Tier 5: tables -- keep pending so SETTABLEKS/SETLIST can fill them
         // in-place. DUPTABLE creates tables with nil-initialized fields (template
-        // keys) that are meant to be overwritten — those must stay pending too.
+        // keys) that are meant to be overwritten - those must stay pending too.
         Expr::Table { fields } => {
             fields.is_empty()
                 || fields
@@ -11631,7 +11645,7 @@ fn is_literal(expr: &Expr) -> bool {
 }
 
 /// Recursively simplify a single expression.
-/// Returns a fully simplified clone — does not mutate in place.
+/// Returns a fully simplified clone - does not mutate in place.
 fn simplify_expr(expr: &Expr) -> Expr {
     match expr {
         // ── UnOp simplifications ────────────────────────────────────────────
@@ -11713,7 +11727,7 @@ fn simplify_expr(expr: &Expr) -> Expr {
                             return Expr::Number(0.0);
                         }
                     }
-                    // #nil, #true, #false, #number are runtime errors — replace
+                    // #nil, #true, #false, #number are runtime errors - replace
                     // with a placeholder since these are decompiler artifacts
                     match &inner {
                         Expr::Nil | Expr::Bool(_) | Expr::Number(_) => {
@@ -11730,7 +11744,7 @@ fn simplify_expr(expr: &Expr) -> Expr {
                         operand: Box::new(inner),
                     }
                 }
-                // ~x — no simplification rules for bitwise NOT
+                // ~x - no simplification rules for bitwise NOT
                 UnOp::BNot => Expr::UnOp {
                     op: UnOp::BNot,
                     operand: Box::new(inner),
@@ -11845,7 +11859,7 @@ fn simplify_expr(expr: &Expr) -> Expr {
                         return Expr::Number(1.0);
                     }
                 }
-                // x .. ""  →  x  — ONLY when the surviving operand is already
+                // x .. ""  →  x  - ONLY when the surviving operand is already
                 // string-typed. `"" .. 42` is the string "42", not the number
                 // 42, and dropping the concat turned `#("" .. n)` into `#42`,
                 // which the `#<Number> → 0` artifact guard below then folded to
@@ -11996,7 +12010,7 @@ fn simplify_expr(expr: &Expr) -> Expr {
                     TableField::Sequential(e) => Some(TableField::Sequential(simplify_expr(e))),
                     TableField::Named(k, e) => {
                         let simplified = simplify_expr(e);
-                        // Strip named fields with nil values — {x = nil} ≡ {} in Lua
+                        // Strip named fields with nil values - {x = nil} ≡ {} in Lua
                         if matches!(simplified, Expr::Nil) {
                             None
                         } else {
@@ -12060,7 +12074,7 @@ fn simplify_expr(expr: &Expr) -> Expr {
                 else_expr: Box::new(e),
             }
         }
-        // Leaves — return as-is
+        // Leaves - return as-is
         other => other.clone(),
     }
 }
@@ -12223,7 +12237,7 @@ fn simplify_stmts(stmts: &mut Vec<Stat>) {
                 ..
             } => Some(vec![]),
             // if true then body [elseif/else] end  →  body
-            // (drop the elseif/else branches — `true` short-circuits)
+            // (drop the elseif/else branches - `true` short-circuits)
             Stat::If {
                 condition: Expr::Bool(true),
                 then_body,
@@ -12232,7 +12246,7 @@ fn simplify_stmts(stmts: &mut Vec<Stat>) {
             // if false then _ [elseif/else] end  →  else_body (or nothing)
             // Stale-sentinel exception (BloxFruits copyAccessory): when the
             // If is the last statement of the block and has no elseif/else,
-            // it wraps the whole remainder — the guard register was a
+            // it wraps the whole remainder - the guard register was a
             // reused sentinel, so the then_body is real tail code, not a
             // dead branch. Keep it. A false guard with statements after
             // it still drops.
@@ -12291,7 +12305,7 @@ fn simplify_stmts(stmts: &mut Vec<Stat>) {
                 }];
             }
             stmts.splice(i..=i, replacement_stmts);
-            // Don't advance i — the spliced statements need to be checked too.
+            // Don't advance i - the spliced statements need to be checked too.
         } else {
             i += 1;
         }
@@ -12365,7 +12379,7 @@ fn eliminate_dead_stores_with(stmts: &mut Vec<Stat>, protected: &HashSet<String>
                                 {
                                     // Only a dead store if the overwriting RHS
                                     // does NOT read the variable being assigned.
-                                    // e.g. `x = 5; x = x + 3` — first store is NOT dead.
+                                    // e.g. `x = 5; x = x + 3` - first store is NOT dead.
                                     let rhs_uses_var =
                                         v2.iter().any(|v| expr_uses_name(v, var_name));
                                     if !rhs_uses_var {
@@ -12387,7 +12401,7 @@ fn eliminate_dead_stores_with(stmts: &mut Vec<Stat>, protected: &HashSet<String>
                                     {
                                         break;
                                     }
-                                    // Statement doesn't read the variable — safe to continue.
+                                    // Statement doesn't read the variable - safe to continue.
                                 }
                             }
                         }
@@ -12595,7 +12609,7 @@ fn stmt_reads_name_deep(stmt: &Stat, name: &str) -> bool {
         // A closure body reads outer locals as UPVALUES. `convert_local_
         // function_sugar` rewrites `local f = function() ... end` into these
         // variants, and without an arm here the sugar hides every upvalue read
-        // from the deep scan — so a local captured only by a closure looks
+        // from the deep scan - so a local captured only by a closure looks
         // dead and gets dropped, leaving the closure referencing a nil global.
         Stat::LocalFunction { func, .. } | Stat::MethodFunction { func, .. } => {
             expr_uses_name_deep(func, name)
@@ -12608,7 +12622,7 @@ fn stmt_reads_name_deep(stmt: &Stat, name: &str) -> bool {
 /// Named(k, String(v)) fields with every k == v, and whose name is never
 /// read afterwards in the current scope (including inside nested closures).
 ///
-/// This is a decompiler artifact pattern — real source never writes tables
+/// This is a decompiler artifact pattern - real source never writes tables
 /// whose field keys literally equal their string values. ~1,650 instances
 /// observed across 63 files in the the reference corpus.
 fn eliminate_dead_key_eq_value_locals(stmts: &mut Vec<Stat>) {
@@ -12666,7 +12680,7 @@ fn eliminate_dead_key_eq_value_locals(stmts: &mut Vec<Stat>) {
             // C10Q: drop `local X = { K = "K", ... }` regardless of the
             // local name as long as it is never read OR reassigned in the
             // remainder of this scope. Every field must be Named(k, "k")
-            // — this is a distinctive decompiler artifact shape (most
+            // - this is a distinctive decompiler artifact shape (most
             // common: `local X = { Get = "Get" }` inside deeply-nested
             // closure stubs, ~1611 occurrences in HUD alone). Also covers
             // the original C10b v_N case. The write-check guards against
@@ -12677,7 +12691,7 @@ fn eliminate_dead_key_eq_value_locals(stmts: &mut Vec<Stat>) {
                 && is_key_eq_value_table(&values[0])
                 && no_downstream_write;
             // C10b original: pure-literal / field-chain RHS at v_N names
-            // only (arbitrary names too risky — `local MAX = 100` in user
+            // only (arbitrary names too risky - `local MAX = 100` in user
             // code would incorrectly vanish).
             let qualifies_pure_rhs = names.len() == 1
                 && values.len() == 1
@@ -12695,7 +12709,7 @@ fn eliminate_dead_key_eq_value_locals(stmts: &mut Vec<Stat>) {
                 && values.len() == 1
                 && is_dead_method_reference_rhs(&values[0])
                 && no_downstream_write;
-            // C10R: drop dead empty function stubs — `local X = function() end`
+            // C10R: drop dead empty function stubs - `local X = function() end`
             // with zero params and empty body. These are C10f placeholders for
             // child protos that failed to lift; when the name is never read
             // or reassigned afterwards they carry zero diagnostic value
@@ -12773,7 +12787,7 @@ fn is_generic_vn_drop_candidate(expr: &Expr) -> bool {
     match expr {
         Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) => true,
         Expr::Table { fields } if fields.is_empty() => true,
-        // `self.X`, `self.X.Y`, `v3.Row` — pure-looking field chains. Evaluating
+        // `self.X`, `self.X.Y`, `v3.Row` - pure-looking field chains. Evaluating
         // a field access never runs user code in Luau (no metatables on tables
         // without __index), but could error if object is nil. Accept the risk
         // for decompiler artifacts.
@@ -13347,7 +13361,7 @@ fn is_empty_if(stmt: &Stat) -> bool {
 /// Used to turn `if not obj:method() then end` into just `obj:method()`.
 /// Only extracts direct Call / MethodCall nodes (and recurses through
 /// short-circuit-safe wrappers). For OR (lazy) we only take the LEFT side,
-/// since RIGHT may not execute. For AND both run if LEFT is truthy — we take
+/// since RIGHT may not execute. For AND both run if LEFT is truthy - we take
 /// both and accept a slight semantic drift in rare artifact conditions.
 fn extract_side_effect_stmts(expr: &Expr) -> Vec<Stat> {
     let mut out = Vec::new();
@@ -13368,7 +13382,7 @@ fn extract_into(expr: &Expr, out: &mut Vec<Stat>) {
         }
         Expr::BinOp { op, left, right } => {
             extract_into(left, out);
-            // `or` is lazy — skip right when left has a definite call (we just
+            // `or` is lazy - skip right when left has a definite call (we just
             // extracted it). For `and`, right runs when left is truthy; we
             // conservatively extract both. For relational/arith ops both run.
             if !matches!(op, BinOp::Or) || out.is_empty() {
@@ -13649,7 +13663,7 @@ fn eliminate_dead_code(stmts: &mut Vec<Stat>) {
     // --- Phase 3: Remove empty if-blocks and empty do-blocks ---
     let mut i = 0;
     while i < stmts.len() {
-        // C10i: `if X:method() then end` — keep the call, drop the if-wrap.
+        // C10i: `if X:method() then end` - keep the call, drop the if-wrap.
         // Only applies when all branches are empty (so the if is pure wrapping).
         if let Stat::If {
             condition,
@@ -13786,7 +13800,7 @@ fn negate_condition(cond: &Expr) -> Expr {
 ///         <body...>
 ///       until <cond>
 ///
-/// The condition is preserved verbatim — `if not cond then break` becomes
+/// The condition is preserved verbatim - `if not cond then break` becomes
 /// `until not cond`, since `repeat ... until X` exits when X is true,
 /// which matches the `if X then break` semantics exactly.
 ///
@@ -13795,7 +13809,7 @@ fn negate_condition(cond: &Expr) -> Expr {
 ///   - The if-then has an else-clause or elseif-clauses.
 ///   - The if-then's body is anything other than exactly one bare `break`.
 ///   - Statements after the if-then (the if isn't the LAST stmt of the body).
-///   - Empty body (no stmts before the if-cond-break) — converting yields
+///   - Empty body (no stmts before the if-cond-break) - converting yields
 ///     `repeat until cond` which is structurally legal but more confusing
 ///     than the original `while true do if X then break end end`.
 fn convert_while_true_break_to_repeat(stmts: &mut Vec<Stat>) {
@@ -13851,7 +13865,7 @@ fn convert_while_true_break_to_repeat(stmts: &mut Vec<Stat>) {
                     condition: cond,
                 };
             } else {
-                // Should never happen — `convert` implied While. Restore the
+                // Should never happen - `convert` implied While. Restore the
                 // sentinel so the slot has something coherent.
                 stmts[i] = owned;
             }
@@ -13862,7 +13876,7 @@ fn convert_while_true_break_to_repeat(stmts: &mut Vec<Stat>) {
 /// Returns true if `body` ends with `if <cond> then break end` (no elseif,
 /// no else, then-body is exactly `[Stat::Break]`) AND there is at least one
 /// statement before the trailing if-cond-break (so the converted Repeat has
-/// a non-empty body — see `convert_while_true_break_to_repeat` rationale).
+/// a non-empty body - see `convert_while_true_break_to_repeat` rationale).
 fn matches_repeat_until_shape(body: &[Stat]) -> bool {
     if body.len() < 2 {
         return false;
@@ -13953,7 +13967,7 @@ fn convert_single_pass_loops(stmts: &mut Vec<Stat>) {
                 for (j, s) in converted.into_iter().enumerate() {
                     stmts.insert(i + j, s);
                 }
-                // Don't advance i past all inserted stmts — they might need
+                // Don't advance i past all inserted stmts - they might need
                 // further processing, but since we recursed first they should
                 // be clean. Skip past them.
                 i += count;
@@ -13965,7 +13979,7 @@ fn convert_single_pass_loops(stmts: &mut Vec<Stat>) {
 }
 
 /// Check if a loop body always exits (every execution path ends with
-/// `break`, `return`, or `continue` — i.e., no path falls through the
+/// `break`, `return`, or `continue` - i.e., no path falls through the
 /// bottom without an exit statement). This means the "loop" executes at
 /// most once.
 fn is_single_pass_body(body: &[Stat]) -> bool {
@@ -13977,7 +13991,7 @@ fn is_single_pass_body(body: &[Stat]) -> bool {
         // "empty body trivially exits" reading.
         return std::env::var_os("LUAU_EMPTY_WHILE_TRUE_DROPS").is_some();
     }
-    // Check if the body has any `continue` — if so, it really loops
+    // Check if the body has any `continue` - if so, it really loops
     if body_contains_continue(body) {
         return false;
     }
@@ -14024,8 +14038,8 @@ fn exits_on_all_paths(stmts: &[Stat]) -> bool {
                 // `if cond then return end` walls (the shape v12 ability scripts
                 // are built from) made `exits_on_all_paths` run 100M+ times on a
                 // single 741-node proto and hang the decompiler. Returning here
-                // is exactly equivalent — a fall-through guard-if can only make
-                // the list exit-on-all-paths through its suffix — and O(n).
+                // is exactly equivalent - a fall-through guard-if can only make
+                // the list exit-on-all-paths through its suffix - and O(n).
                 if then_exits && else_body.is_none() && elseif_clauses.is_empty() {
                     return exits_on_all_paths(&stmts[idx + 1..]);
                 }
@@ -14062,7 +14076,7 @@ fn body_contains_continue(stmts: &[Stat]) -> bool {
                     }
                 }
             }
-            // Don't recurse into nested loops — `continue` there refers to the inner loop
+            // Don't recurse into nested loops - `continue` there refers to the inner loop
             Stat::While { .. }
             | Stat::Repeat { .. }
             | Stat::NumericFor { .. }
@@ -14080,7 +14094,7 @@ fn body_contains_continue(stmts: &[Stat]) -> bool {
 
 /// Structural equality for `Expr` values.
 ///
-/// `Expr` does not derive `PartialEq` (and shouldn't — floats and deep
+/// `Expr` does not derive `PartialEq` (and shouldn't - floats and deep
 /// trees make a blanket Eq semantically tricky), but we need a shallow
 /// comparison to detect self-referential assignments like
 /// `pairs.GetService = pairs` produced by misidentified SETTABLEKS
@@ -14203,7 +14217,7 @@ pub(super) fn is_roblox_method_lvalue_artifact(target: &Expr) -> bool {
         || is_stdlib_constructor_lvalue_artifact(target)
 }
 
-/// C10k: drop LHS of the form `<RobloxType>.<constructor>.<field>` — e.g.
+/// C10k: drop LHS of the form `<RobloxType>.<constructor>.<field>` - e.g.
 /// `UDim2.new.X = v13`, `Instance.new.Parent = x`. These are always
 /// decompiler artifacts (can't meaningfully assign to a field of a
 /// constructor function) and have been observed in ~200 instances.
@@ -14342,7 +14356,7 @@ fn convert_break_chain_to_if_else(body: Vec<Stat>) -> Vec<Stat> {
                     let inner_body = strip_trailing_breaks(rest);
 
                     if inner_body.is_empty() {
-                        // Nothing after the guard — just skip
+                        // Nothing after the guard - just skip
                         break;
                     }
 
@@ -14370,11 +14384,11 @@ fn convert_break_chain_to_if_else(body: Vec<Stat>) -> Vec<Stat> {
                     remaining.pop(); // remove the break
                     result.append(&mut remaining);
                 } else if bare_break {
-                    // Just a `break` — skip it
+                    // Just a `break` - skip it
                     remaining.pop();
                     result.append(&mut remaining);
                 } else {
-                    // No break pattern — emit as-is (shouldn't normally happen
+                    // No break pattern - emit as-is (shouldn't normally happen
                     // since is_single_pass_body verified all paths exit)
                     result.append(&mut remaining);
                 }
@@ -14408,7 +14422,7 @@ fn strip_trailing_breaks(mut stmts: Vec<Stat>) -> Vec<Stat> {
 /// registers (field A) of every instruction whose opcode writes to R(A).
 ///
 /// Used by `Region::NumericFor` to pre-materialize registers that carry live
-/// inlinable values across the loop body — without this, LOADN-inlined
+/// inlinable values across the loop body - without this, LOADN-inlined
 /// literals get silently re-folded into self-referential BinOps that never
 /// emit a body statement. See the Phase B0.3 comment at the NumericFor call
 /// site for the full rationale.
@@ -14421,14 +14435,14 @@ fn strip_trailing_breaks(mut stmts: Vec<Stat>) -> Vec<Stat> {
 /// Is `reg` dead on entry to the instruction range `[start, end)`?
 ///
 /// True when the first instruction in the range that touches `reg` is a pure
-/// definition — a load or constructor that writes R(A) and reads no register.
+/// definition - a load or constructor that writes R(A) and reads no register.
 /// Such a register is a scratch temp the loop re-initialises every iteration
 /// (`while k < 2` compiles the bound `2` into a register inside the header
 /// block), not a value carried in from before the loop.
 ///
 /// Premateralizing one is actively harmful: it invents `local bound = 2`, pins
-/// that name over the whole loop, and a body write to the same slot — Luau
-/// reuses it for the per-iteration local — then lands on the pinned name as a
+/// that name over the whole loop, and a body write to the same slot - Luau
+/// reuses it for the per-iteration local - then lands on the pinned name as a
 /// reassignment. The loop's bound and the body's local collapse into one
 /// variable.
 ///
@@ -14488,10 +14502,10 @@ fn reg_dead_on_entry(code: &[u32], start: usize, end: usize, reg: usize) -> bool
 /// only when EVERY path from `pc` redefines `reg` with a precisely-modelled
 /// definition before anything could read it, or leaves the function. Every
 /// doubt answers `true`:
-///   * reads are over-approximated — outside the few opcodes whose operand
+///   * reads are over-approximated - outside the few opcodes whose operand
 ///     roles are modelled exactly, any A/B/C field equal to `reg` is a read,
 ///     as are the AUX register operands of the compare jumps and FASTCALL2/3;
-///   * kills are under-approximated — only a pure definition of exactly `reg`
+///   * kills are under-approximated - only a pure definition of exactly `reg`
 ///     (load, constructor, MOVE/GETTABLE* destination, NAMECALL pair, a CALL
 ///     with a fixed result count, a fixed-count GETVARARGS) ends a path;
 ///   * any opcode whose control flow is not modelled (Roblox extensions,
@@ -14500,7 +14514,7 @@ fn reg_dead_on_entry(code: &[u32], start: usize, end: usize, reg: usize) -> bool
 /// FORGLOOP/FORNLOOP are the one exception to "every mention is a read": the
 /// registers they read (A..A+2) are the loop's hidden iteration state, which
 /// no source expression can name. The FORGPREP/FORNPREP that set that state up
-/// DO count as reads — that is where the `in`/range expressions are evaluated.
+/// DO count as reads - that is where the `in`/range expressions are evaluated.
 fn reg_live_at(code: &[u32], pc: usize, reg: usize) -> bool {
     use LuauOpcode as Op;
     let mut visited: HashSet<usize> = HashSet::new();
@@ -14841,7 +14855,7 @@ fn pending_table_is_pure_duplicate_at(
 
 /// Does any instruction in the given ranges read OR write `reg`? An
 /// over-approximation for gating: every register operand counts, including the
-/// register windows no field names — CALL's argument/result window, NAMECALL's
+/// register windows no field names - CALL's argument/result window, NAMECALL's
 /// self slot, GETVARARGS and the for-loop register blocks (everything from A
 /// up), SETLIST's value window, CONCAT's operand span and the AUX registers of
 /// the compare jumps and FASTCALL2/3. Fields that hold counts, constants, jump
@@ -14956,7 +14970,7 @@ fn reg_touched_in_ranges(code: &[u32], ranges: &[(usize, usize)], reg: usize) ->
 ///
 /// Deliberately an over-approximation (a `c` field that is really a jump offset
 /// still counts), because the only caller uses it to decide whether to give a
-/// register a name — a false positive costs one extra `local`, a false negative
+/// register a name - a false positive costs one extra `local`, a false negative
 /// loses a value.
 /// Over-approximate "is `reg` read or written in `[start, end)`": the A/B/C
 /// operand fields plus every multi-register window (CONCAT B..C, CALL/RETURN,
@@ -15201,7 +15215,7 @@ fn reg_used_in_range(code: &[u32], start: usize, end: usize, reg: usize) -> bool
 /// `store_complex`'s pinned-register path so it is emitted rather than folded.
 ///
 /// Narrow by construction: only registers that (a) the branch writes and (c)
-/// later code reads, AND (b) currently hold a parked pure expression — a
+/// later code reads, AND (b) currently hold a parked pure expression - a
 /// literal or a larger side-effect-free expr such as `self.Amount` or
 /// `self.Amount .. " Pair"`. Registers already bound to a declared local are
 /// left alone (see `premateralize_branch_escapes_spans` for why pinning them
@@ -15239,12 +15253,12 @@ pub(super) fn premateralize_branch_escapes(
 
 /// Split-arm variant for the INLINE if/else diamonds (`detect_else_skip`
 /// shapes in `lift_instruction_range`). Passes the then/else spans separately
-/// so the round-4 unknown-seed case can require a write in BOTH arms — the
+/// so the round-4 unknown-seed case can require a write in BOTH arms - the
 /// gate that makes a bare seeded declaration bit-exact against the bytecode.
 ///
 /// The parked-pure scan is unchanged: its write-scan domain is the union of
 /// the two spans, and the only gap between them is the else-skip JUMP, which
-/// writes nothing — so this is span-for-span the behavior the single-range
+/// writes nothing - so this is span-for-span the behavior the single-range
 /// wrapper had for these callers.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn premateralize_branch_escapes_split(
@@ -15304,20 +15318,20 @@ pub(super) fn premateralize_branch_escapes_split(
 ///
 /// Per register the logic is unchanged from the single-span version: a
 /// register that (a) some arm writes, (b) currently holds a parked PURE
-/// expression (a literal, or a larger side-effect-free expr — the widening
+/// expression (a literal, or a larger side-effect-free expr - the widening
 /// over 26f939b's literal-only gate), and (c) later code reads, is
 /// materialized from its pre-branch value BEFORE the caller snapshots the
 /// register file, and pinned across every arm range so `store_complex` emits
 /// the arm writes as reassignments to that one name instead of parking them
 /// (region merges collapse disagreeing parks to `Unknown`; the inline paths
-/// hard-restore the snapshot — either way an unpinned arm write is
+/// hard-restore the snapshot - either way an unpinned arm write is
 /// annihilated at the join and every later read of the register becomes a
 /// permanently-nil hoisted `vN`, or a silent read of the stale pre-branch
 /// value).
 ///
 /// A register already bound to a DECLARED local is deliberately excluded. It
 /// needs no declaration, so pinning would only route its arm writes through
-/// the reassignment path — but a declared local's register is routinely reused
+/// the reassignment path - but a declared local's register is routinely reused
 /// as a compare/scratch operand, and pinning one name across the arms orphaned
 /// a later reader on the corpus (476_BadgeMenu, clean bytecode). The
 /// name-seeded arm-rebind is a genuine residual; pin-only threading is not its
@@ -15447,7 +15461,7 @@ fn premateralize_branch_escapes_spans(
             }
             continue;
         }
-        // Round 4 — the UNKNOWN-seed case, the residual this file's parked-pure
+        // Round 4 - the UNKNOWN-seed case, the residual this file's parked-pure
         // gate left open (16_StickerPlacer proto 15, 162_Badges proto 10, both
         // traced to raw operand fields): a register with NO pre-branch binding
         // at all, written by BOTH arms of a real two-arm diamond, and read at
@@ -15455,25 +15469,25 @@ fn premateralize_branch_escapes_spans(
         // is nothing to materialize), so the fallthrough arm's write parked
         // and was annihilated by `merge_regs`, the other arm's write
         // shadow-demoted into an arm-local, and the merge read minted an
-        // unbound `vN` — `declared_never_assigned`, the largest class of the
+        // unbound `vN` - `declared_never_assigned`, the largest class of the
         // round-4 census (35 of 69 bc defects).
         //
         // Seed a BARE `local <name>` before the branch and pin both arm spans
         // so every arm write is emitted against that one identity.
         //
         // Soundness gates, each necessary:
-        //   * `RegVal::Unknown` + `is_undeclared_non_param` — never touch a
+        //   * `RegVal::Unknown` + `is_undeclared_non_param` - never touch a
         //     declared local or parameter slot (the 476_BadgeMenu lesson:
         //     threading one name over a reused slot orphans later readers);
-        //   * BOTH split arms must write the register — then the merge read
+        //   * BOTH split arms must write the register - then the merge read
         //     provably never observes the unknown pre-branch value, so the
         //     bare declaration is bit-exact against the bytecode. A one-arm
         //     write would make the seed assert `nil` for a path whose true
-        //     value we lost — that shape stays unfixed and FLAGGED;
+        //     value we lost - that shape stays unfixed and FLAGGED;
         //   * the merge must READ the register before any redefinition
-        //     (`reg_dead_on_entry` false) — otherwise the arm writes are dead
+        //     (`reg_dead_on_entry` false) - otherwise the arm writes are dead
         //     and the seed is pure noise;
-        //   * the minted name must be NON-generic — `pinned_write_consumed`
+        //   * the minted name must be NON-generic - `pinned_write_consumed`
         //     refuses `vN` bindings because chunk-wide `vN` folding conflates
         //     unrelated variables (the 551_Shop compile failure).
         // Flat one-arm `if` (no split arms): the skip edge carries the live
@@ -15662,7 +15676,7 @@ fn premateralize_branch_escapes_spans(
                 }
                 let (kind, final_name) = locals.classify_write(reg, &name);
                 // `is_undeclared_non_param` guarantees FirstDecl; anything
-                // else means tracker state moved under us — bail rather than
+                // else means tracker state moved under us - bail rather than
                 // thread a name we do not own.
                 if kind == WriteKind::FirstDecl {
                     if std::env::var("LUAU_SEED_TRACE").is_ok() {
@@ -16049,7 +16063,7 @@ fn premateralize_branch_escapes_spans(
         // Widen the seed gate from LITERAL-only (the residual 26f939b left) to
         // ANY parked pure expression. `self.Amount` (a Field) and
         // `self.Amount .. " Pair"` (a BinOp) are parked exactly like a literal
-        // and were lost at the join exactly like one — census exhibits
+        // and were lost at the join exactly like one - census exhibits
         // 110_Collect_Tokens and 148_Match_Pairs, both bytecode-traced. Purity
         // is the park contract (`store_complex` parks only inlinable exprs), so
         // evaluating the seed early cannot duplicate or reorder a side effect.
@@ -16058,7 +16072,7 @@ fn premateralize_branch_escapes_spans(
         // the tracker) is deliberately NOT handled here: pinning that name
         // across the arms threads it over reused compare/scratch operands and
         // orphaned a later reader on the corpus (measured: it minted a fresh
-        // unbound `vN` in 476_BadgeMenu — CLEAN bytecode — and 111_Mechsquitos,
+        // unbound `vN` in 476_BadgeMenu - CLEAN bytecode - and 111_Mechsquitos,
         // for +4 clean but −2 previously-clean files per corpus). That
         // name-seeded rebind is a real residual, but pin-only threading is the
         // wrong cure; left for a pass that can distinguish a carried identity
@@ -16492,7 +16506,7 @@ fn jump_tests_reg_before_write(code: &[u32], start: usize, end: usize, reg: usiz
 }
 
 /// Does ANY span in `ranges` contain an instruction writing `reg`?
-/// Same opcode write-set as `collect_body_writes` — kept in terms of it so the
+/// Same opcode write-set as `collect_body_writes` - kept in terms of it so the
 /// two can never disagree about what counts as a write.
 /// Does `[start, end)` READ `reg` before any write to it?
 ///
@@ -16755,11 +16769,11 @@ fn ranges_write_reg(code: &[u32], ranges: &[(usize, usize)], reg: usize) -> bool
 /// REDEFINITION of a scratch register counts as "live" there. Seeding on that
 /// answer declared `local Parent` / `local fromRGB` / `local Score` for
 /// call-setup scratch that nothing ever assigns (137_TradableGrid,
-/// 191_BuffTile, 317_GroupQuestListenerOld — the three regressions the first
+/// 191_BuffTile, 317_GroupQuestListenerOld - the three regressions the first
 /// cut of round 4 introduced, all reverted by this classifier).
 ///
 /// Per-opcode operand roles, walked instruction-aligned. Anything not
-/// explicitly classified stops the scan with `false` — an unrecognised
+/// explicitly classified stops the scan with `false` - an unrecognised
 /// opcode suppresses the seed, never invents one, so the failure mode is
 /// "defect stays flagged", not "bare declaration nothing assigns".
 pub(crate) fn merge_first_touch_is_read(
@@ -16816,7 +16830,7 @@ fn merge_first_touch_is_read_ex(
         let mut early_read = false;
         let mut early_clobber = false;
         match op {
-            // Pure definitions — write A, read nothing.
+            // Pure definitions - write A, read nothing.
             Op::LoadNil
             | Op::LoadB
             | Op::LoadN
@@ -16906,7 +16920,7 @@ fn merge_first_touch_is_read_ex(
                 reads.push(a);
             }
             Op::SetList => {
-                // Table A, values B.. — everything involved is a read of state
+                // Table A, values B.. - everything involved is a read of state
                 // built earlier; A is mutated in place, not redefined.
                 // The values are R(B)..R(B+C-2); C == 0 takes everything up
                 // to the stack top. A joined value stored as a table element
@@ -16951,8 +16965,8 @@ fn merge_first_touch_is_read_ex(
                     // the call base may be overwritten by a result whose count
                     // we cannot know, so stop conservatively unless it was
                     // already read. A register strictly BELOW the base is
-                    // provably untouched — a call never writes below its own
-                    // base — so the scan CONTINUES past it instead of bailing.
+                    // provably untouched - a call never writes below its own
+                    // base - so the scan CONTINUES past it instead of bailing.
                     //
                     // Without this, an unrelated `f(...)` MULTRET call sitting
                     // between a branch merge and the real first read of a lower
@@ -17017,7 +17031,7 @@ fn merge_first_touch_is_read_ex(
                 reads.push(a);
                 reads.push(a + 1);
                 reads.push(a + 2);
-                // Loop vars A+3.. are writes; the exact arity lives in AUX —
+                // Loop vars A+3.. are writes; the exact arity lives in AUX -
                 // treat any higher touch as a write.
                 if reg > a + 2 {
                     writes.push(reg);
@@ -17047,7 +17061,7 @@ fn merge_first_touch_is_read_ex(
         }
 
         if !classified {
-            // Unknown opcode — cannot trust roles. Suppress the seed.
+            // Unknown opcode - cannot trust roles. Suppress the seed.
             if a == reg || b == reg || c == reg {
                 return false;
             }
@@ -17431,11 +17445,11 @@ fn absorb_numeric_for_setup(
 /// values in `regs` without emitting a statement. For a loop-carried
 /// accumulator like `local sum = 0; while ... do sum = sum + i end`, `LOADN R1,
 /// 0` parks `Number(0)` with no statement, and the body's `ADD R1, R1, R4`
-/// builds `BinOp{Number(0), Add, Name(i)}` — which is *also* inlinable, so it
+/// builds `BinOp{Number(0), Add, Name(i)}` - which is *also* inlinable, so it
 /// too emits nothing. The net result is an empty loop body plus a stale
 /// one-iteration expression leaking past the loop. For `while`/`repeat` the
 /// damage is worse: the branch condition is extracted from the still-literal
-/// register, producing constant-true conditions like `while 1 <= 5` — an
+/// register, producing constant-true conditions like `while 1 <= 5` - an
 /// infinite loop.
 ///
 /// Materializing the register up front turns it into `local v1 = 0`, after
@@ -17450,7 +17464,7 @@ fn absorb_numeric_for_setup(
 /// `pin_range` pins the chosen name over the loop's PC span. Without it,
 /// `ctx.reg_name` can answer `import` here and `import2` at the body PC, which
 /// the body then treats as a semantic rename and emits `local import2 = ...`
-/// inside the loop — re-declaring the accumulator every iteration instead of
+/// inside the loop - re-declaring the accumulator every iteration instead of
 /// updating it. Pass `None` to preserve a call site's historical naming.
 fn premateralize_loop_carried(
     ctx: &mut DecompileContext,
@@ -17614,7 +17628,7 @@ fn iterator_local_captured_after(code: &[u32], loop_pc: usize, regs: &[RegVal], 
 ///   - `[call_expr]` when a matching preceding `local v = pairs(t)` / `v = pairs(t)`
 ///     assignment is absorbed (the common `for k, v in pairs(t) do` shape).
 ///   - `[regs[a], regs[a+1], regs[a+2]]` fallback when no absorption is
-///     possible — trailing `Nil`/`Unknown` registers are trimmed, so the
+///     possible - trailing `Nil`/`Unknown` registers are trimmed, so the
 ///     result has between 1 and 3 elements.
 ///
 /// The 3-element fallback is essential for `for k, v in next, t do` and
@@ -17625,8 +17639,8 @@ fn iterator_local_captured_after(code: &[u32], loop_pc: usize, regs: &[RegVal], 
 ///   [LOADNIL  r_{a+2}]            -- optional, defaults to nil
 ///   FORGPREP_NEXT r_a -> D
 ///   ```
-/// There is *no* `CALL` in this shape — the compiler has already set up the
-/// three-value iterator triple in registers — so the absorb path fails and
+/// There is *no* `CALL` in this shape - the compiler has already set up the
+/// three-value iterator triple in registers - so the absorb path fails and
 /// pre-Phase-B0.7 would render it as `for k, v in next do`, losing the table.
 /// `allow_absorb` is false when a later closure captures the call-result local:
 /// the `local` must then survive, so the call is not folded into the header.
@@ -17675,18 +17689,18 @@ fn absorb_iterator_setup(
     // compiler emits without a preceding `CALL`.
     //
     // Only whitelisted Expr variants are accepted for the state/control
-    // slots — everything else is treated as noise and elided. The whitelist
+    // slots - everything else is treated as noise and elided. The whitelist
     // is narrow on purpose: real iterator state/control are almost always
     // a Name, Field, Index, or a Call/MethodCall result (when absorption
     // couldn't fold the preceding CALL). Literals (Nil/Bool/Number/String),
-    // arithmetic (BinOp/UnOp), tables, vectors, and — crucially — Function
+    // arithmetic (BinOp/UnOp), tables, vectors, and - crucially - Function
     // placeholders (including the lifter's "unresolved closure" comment
     // shape) are rejected because surfacing them inside the `for ... in`
     // header is strictly worse than omitting the slot. See Phase B0.7
     // sweep: file `06039b020c557365_33314b` had a FORGPREP where regs[a+2]
     // held an unresolved NEWCLOSURE, which we initially rendered as a
     // multi-line `function() -- unresolved closure end` inside the
-    // `for ... in` clause — completely unreadable.
+    // `for ... in` clause - completely unreadable.
     fn is_valid_iterator_slot(e: &Expr) -> bool {
         matches!(
             e,
@@ -17757,7 +17771,7 @@ fn absorb_iterator_setup(
         _ => None,
     });
     // Third iterator (initial control). Include only if it's a real non-nil
-    // expression — Luau's `for k, v in f, s do` is equivalent to `... f, s, nil do`,
+    // expression - Luau's `for k, v in f, s do` is equivalent to `... f, s, nil do`,
     // and LOADNIL on r_{a+2} produces the canonical nil default we should elide.
     let third = regs.get(a + 2).and_then(|r| match r {
         RegVal::Expr(e) if is_valid_iterator_slot(e) => Some(e.clone()),
@@ -17767,14 +17781,14 @@ fn absorb_iterator_setup(
     // Phase B0.8: deduplicate same-name iterators.
     //
     // Root cause: both GETIMPORT R[A] and GETGLOBAL R[A+1] can resolve to the
-    // same constant string — observed as `for k, v in pairs, pairs do` on
+    // same constant string - observed as `for k, v in pairs, pairs do` on
     // `06038f010d557365_10830b.luac` where GETIMPORT R0 and GETGLOBAL R1 both
     // yielded Name("pairs") from the same K0="pairs" constant slot. The B0.7
     // fallback faithfully surfaced both registers, producing the duplicate.
     //
     // Dedup rule (narrow): if the state candidate is `Expr::Name(s)` and the
     // generator is also `Expr::Name(g)` where s == g, drop the state. This is
-    // strictly limited to exact-same-Name pairs — it does NOT collapse
+    // strictly limited to exact-same-Name pairs - it does NOT collapse
     //   • `Name("next"), Name("t")`           (different names → preserved ✓)
     //   • `Field { .. }, Field { .. }`        (Fields not compared → preserved ✓)
     //   • `Name("x"), Name("y")`              (different names → preserved ✓)
@@ -17809,8 +17823,8 @@ fn absorb_iterator_setup(
     // This recovers the common `for k, v in pairs(t) do` source form.
     //
     // Background: Luau's FORGPREP_NEXT / FORGPREP_INEXT optimizations inline
-    // `pairs(t)` as a direct register triple — GETIMPORT generator + MOVE state
-    // + LOADNIL control — without a preceding CALL.  The B0.7 fallback
+    // `pairs(t)` as a direct register triple - GETIMPORT generator + MOVE state
+    // + LOADNIL control - without a preceding CALL.  The B0.7 fallback
     // faithfully surfaces those registers; B0.9 then refolds the known-iterator
     // names back into call syntax, recovering the original source.
     //
@@ -17822,7 +17836,7 @@ fn absorb_iterator_setup(
     //     and must not be silently rewritten as `next(t)`, which has different
     //     semantics: `next(t)` returns the first key/value pair, not an
     //     iterator triple.
-    //   • Arbitrary functions — NOT folded.  We never emit spurious `f(s)`.
+    //   • Arbitrary functions - NOT folded.  We never emit spurious `f(s)`.
     //
     // B0.8 dedup runs first, so by the time we reach this check the vec is
     // already free of duplicate-name artifacts.
@@ -17921,7 +17935,7 @@ pub(super) fn reg_expr(regs: &[RegVal], idx: usize) -> Expr {
 /// (arithmetic BinOp → number, comparison BinOp → bool, Concat → string,
 /// UnOp Length/Negate/BNot → number, UnOp Not → bool). Without this, the
 /// corpus had ~200 garbage emissions like `(#v32).lastUpdate = X`,
-/// `(-self).Visible = ...`, `(Instance + self).Magnitude = X` — all invalid
+/// `(-self).Visible = ...`, `(Instance + self).Magnitude = X` - all invalid
 /// Luau. And/Or ops are KEPT: `a or b` can legitimately yield a table
 /// in Lua's short-circuit semantics (common `t or default_t` pattern).
 pub(super) fn table_expr(regs: &[RegVal], idx: usize) -> Expr {
@@ -17941,7 +17955,7 @@ pub(super) fn table_expr(regs: &[RegVal], idx: usize) -> Expr {
 ///
 /// Deliberately more permissive than `table_expr`. Arithmetic, concat, length
 /// and negation results are rejected there because a *table base* built from
-/// them (`(#v32).lastUpdate = X`) is almost always a decode artifact — but as a
+/// them (`(#v32).lastUpdate = X`) is almost always a decode artifact - but as a
 /// *method receiver* they are legitimate: Luau's `__add`/`__sub`/`__mul`/
 /// `__div`/`__mod`/`__pow`/`__idiv`/`__concat`/`__unm`/`__len` metamethods may
 /// all return a table, so `(a + b):method()` is valid operator-overload code.
@@ -17980,7 +17994,7 @@ pub(super) fn method_receiver_expr(regs: &[RegVal], idx: usize) -> Expr {
     e
 }
 
-/// B0.59 — is this expression's runtime type known to be NOT a table?
+/// B0.59 - is this expression's runtime type known to be NOT a table?
 /// Used by `table_expr` to reject invalid table bases that would emit
 /// `(number).field = X` or similar. Conservative: expressions with
 /// ambiguous/polymorphic result types (And, Or, Call, MethodCall,
@@ -18008,13 +18022,13 @@ pub(super) fn is_impossible_as_table(e: &Expr) -> bool {
             // Add/Sub/Mul/Div are NOT rejected. B0.59 assumed "arith → number",
             // which is false in Roblox Luau: Vector3/Vector2/CFrame/UDim2 all
             // overload exactly these four operators and their results are
-            // indexed constantly — `(a - b).magnitude` is the idiomatic
+            // indexed constantly - `(a - b).magnitude` is the idiomatic
             // distance. The round-3 defect census measured every value this
             // guard discarded across the 111-defect corpus: Sub x92 / Add x12 /
             // Mul x11 / Div x3 and NOTHING else, each one the exact expression
             // the bytecode then indexes (473_DragManager pc31 SUB → pc39/47
             // GETTABLEKS .X/.Y; 511_TriangleMaker pc21 SUB → pc22 GETTABLEKS
-            // .magnitude — raw-field traces under the measured v9 map).
+            // .magnitude - raw-field traces under the measured v9 map).
             // Rejecting them converted correct values into unbound `vN` nils.
             BinOp::Mod
                 | BinOp::Pow
@@ -18030,7 +18044,7 @@ pub(super) fn is_impossible_as_table(e: &Expr) -> bool {
                 | BinOp::BOr
                 | BinOp::BXor
                 | BinOp::Shl
-                | BinOp::Shr // And / Or intentionally NOT rejected — short-circuit semantics
+                | BinOp::Shr // And / Or intentionally NOT rejected - short-circuit semantics
                              // mean `a or b` can legitimately yield a table operand.
         ),
         _ => false,
@@ -18099,17 +18113,17 @@ pub(super) fn mk_binop(regs: &[RegVal], left: usize, right: usize, op: BinOp) ->
         let left_leaked = is_ident_string(&left_expr);
         let right_leaked = is_ident_string(&right_expr);
         if left_leaked && right_leaked {
-            // Both are leaked strings — return left register name.
+            // Both are leaked strings - return left register name.
             let n = format!("v{}", left);
             crate::decompiler::mint_trace::note("BINOP_ANDOR_LEAK", &n);
             return Expr::Name(n);
         }
         if right_leaked {
-            // Right is leaked — return left (the meaningful operand).
+            // Right is leaked - return left (the meaningful operand).
             return left_expr;
         }
         if left_leaked {
-            // Left is leaked — return right (the meaningful operand).
+            // Left is leaked - return right (the meaningful operand).
             return right_expr;
         }
     }
@@ -18141,7 +18155,7 @@ pub(super) fn mk_binop_k(
             return right_expr;
         }
         // B0.73: If left operand is non-numeric (String, Table, Bool, Function),
-        // this is a Roblox passthrough K-variant — return just the left register.
+        // this is a Roblox passthrough K-variant - return just the left register.
         // Evidence: `"Pulse" + 100`, `table.create("Name" + 2)`.
         if matches!(
             left_expr,
@@ -18201,11 +18215,11 @@ pub(super) fn mk_binop_k(
     }
 }
 
-/// Phase B0.67 — construct a unary op while rejecting operand types that
+/// Phase B0.67 - construct a unary op while rejecting operand types that
 /// make the op trivially invalid. Mirrors the pattern from `mk_binop`
 /// (B0.58): when a misidentified opcode reads a register holding an
 /// Instance/Name/Field expression, the lifter would previously emit
-/// `-ReplicatedStorage`, `#game`, `~"string"`, etc. — syntactically valid
+/// `-ReplicatedStorage`, `#game`, `~"string"`, etc. - syntactically valid
 /// Luau but runtime errors and visibly garbage in the corpus.
 ///
 /// Per-op rejection rules:
@@ -18222,7 +18236,7 @@ pub(super) fn mk_binop_k(
 ///   * `BNot` (bitwise `~`): reject Bool, Nil, String, Table, Function,
 ///     Varargs, and `Name(n)` with `is_stdlib_shadow_name(n)`.
 ///
-/// Salvage: return `Expr::Name(format!("v{}", src))` — same shape as
+/// Salvage: return `Expr::Name(format!("v{}", src))` - same shape as
 /// `reg_expr`'s fallback, matching the spirit of B0.58's mk_binop
 /// salvage (which returns a non-literal operand).
 pub(crate) fn mk_unop(regs: &[RegVal], src: usize, op: UnOp) -> Expr {
@@ -18275,7 +18289,7 @@ pub(crate) fn mk_unop(regs: &[RegVal], src: usize, op: UnOp) -> Expr {
     }
 }
 
-/// B0.68 — is this expression an impossible operand for the Luau `..` concat
+/// B0.68 - is this expression an impossible operand for the Luau `..` concat
 /// operator? Luau's concat only accepts strings and numbers at runtime;
 /// anything else (bool, nil, table, function, vararg) is a type error.
 ///
@@ -18289,15 +18303,15 @@ pub(crate) fn mk_unop(regs: &[RegVal], src: usize, op: UnOp) -> Expr {
 /// The `is_stdlib_shadow_name` branch catches the common misfire where an
 /// opcode stream produces a concat whose operand resolved to `workspace`,
 /// `script`, `game`, `Players` etc. These globals are never legitimate
-/// concat operands — any such emission is always a bug.
+/// concat operands - any such emission is always a bug.
 ///
 /// Kept as-is:
-///   - `Expr::String`, `Expr::Number`       — valid primitives
-///   - `Expr::Name(non-stdlib)`              — could be any typed var
-///   - `Expr::Field`, `Expr::Index`          — table access, may be string
-///   - `Expr::Call`, `Expr::MethodCall`      — may return string/number
-///   - `Expr::BinOp`                          — allows chained `a..b..c`
-///   - `Expr::UnOp`                           — allows tostring-style ops
+///   - `Expr::String`, `Expr::Number`       - valid primitives
+///   - `Expr::Name(non-stdlib)`              - could be any typed var
+///   - `Expr::Field`, `Expr::Index`          - table access, may be string
+///   - `Expr::Call`, `Expr::MethodCall`      - may return string/number
+///   - `Expr::BinOp`                          - allows chained `a..b..c`
+///   - `Expr::UnOp`                           - allows tostring-style ops
 pub(super) fn is_invalid_concat_operand(e: &Expr) -> bool {
     match e {
         Expr::Bool(_) | Expr::Nil | Expr::Function { .. } | Expr::Table { .. } | Expr::Varargs => {
@@ -18308,11 +18322,11 @@ pub(super) fn is_invalid_concat_operand(e: &Expr) -> bool {
     }
 }
 
-/// B0.68 — build a CONCAT BinOp node, guarding against operand types that
+/// B0.68 - build a CONCAT BinOp node, guarding against operand types that
 /// Luau's `..` operator cannot consume at runtime. When either side fails
 /// `is_invalid_concat_operand`, salvage by returning the other (valid)
 /// operand directly rather than emitting a poisoned BinOp. If both are
-/// invalid, fall through to `left` — matches the B0.58 `mk_binop` salvage
+/// invalid, fall through to `left` - matches the B0.58 `mk_binop` salvage
 /// shape.
 ///
 /// This is the CONCAT analogue of the B0.58 arithmetic-guard patch on
@@ -18384,7 +18398,7 @@ pub(super) fn is_inferred_opmap_decode() -> bool {
 }
 
 /// Phase B0.127: convert `Expr::String(s)` to `Expr::Name(s)` when `s` is a
-/// known stdlib / Roblox global name (per `is_stdlib_shadow_name`) — but ONLY
+/// known stdlib / Roblox global name (per `is_stdlib_shadow_name`) - but ONLY
 /// on a detector-inferred decode.
 ///
 /// The rule's original premise was that "the Luau compiler never emits LOADK
@@ -18396,7 +18410,7 @@ pub(super) fn is_inferred_opmap_decode() -> bool {
 /// `return "error", msg, true` (a status tag) or `x = y or "error"`. On the
 /// measured v12 map (23 Sep 2026) the rule rewrote exactly those into the
 /// global function: `return error, "Red", true` where the bytecode is
-/// `LOADK R8 K34 ; "error"` + `RETURN R8..R10` (oracle 1b8591b7, reference oracle
+/// `LOADK R8 K34 ; "error"` + `RETURN R8..R10` (oracle 1b8591b7, reference decompiler
 /// agrees: `return "error", v35, v36`), and `Text6 = Text6 or error` for
 /// `... or "error"` (oracle 2b4fdb6e). A LOADK of a string is a string, so on
 /// an exact decode (measured DB entry, canonical Luau, unshuffled chunk) the
@@ -18420,7 +18434,7 @@ pub(super) fn sanitize_leaked_global_string(val: Expr) -> Expr {
 
 /// C10L: detect a NumericFor bound that resolved to a stdlib name reference.
 /// `for i = os, v1, v2 do` is always a decompiler artifact from a deep-proto
-/// register leak — you cannot iterate from a library table.
+/// register leak - you cannot iterate from a library table.
 pub(super) fn is_stdlib_name_corruption(val: &Expr) -> bool {
     matches!(val, Expr::Name(s) if is_stdlib_shadow_name(s))
 }
@@ -18550,7 +18564,7 @@ fn luau_hash(s: &[u8]) -> u32 {
 
 /// Try to find a string in `candidates` whose Luau hash equals `hash_val`.
 /// Returns the first match found. Used as a last-resort lookup when index-based
-/// strategies fail — the AUX is likely a hash, not an index.
+/// strategies fail - the AUX is likely a hash, not an index.
 fn reverse_hash_lookup(candidates: &[String], hash_val: u32) -> Option<String> {
     for s in candidates {
         if luau_hash(s.as_bytes()) == hash_val {
@@ -18565,22 +18579,22 @@ fn reverse_hash_lookup(candidates: &[String], hash_val: u32) -> Option<String> {
 ///
 /// Strategy tiers (each tier is tried with successively transformed index values):
 ///
-/// **Tier A — Direct index lookups (raw AUX):**
+/// **Tier A - Direct index lookups (raw AUX):**
 ///   1. proto.constants[aux] as String/Import (0-based, matches Luau VM: VM_KV(aux))
 ///   2. chunk.strings[aux] (0-based)
 ///   3. proto.constants[aux-1] (1-based)
 ///   4. chunk.strings[aux-1] (1-based, matches read_string_ref convention)
 ///
-/// **Tier B — Lower-16-bit masked index** (upper bits may contain hash/flags):
+/// **Tier B - Lower-16-bit masked index** (upper bits may contain hash/flags):
 ///   5-8. Same four lookups with `aux & 0xFFFF`
 ///
-/// **Tier C — Upper-16-bit index** (some encodings pack index in high half):
+/// **Tier C - Upper-16-bit index** (some encodings pack index in high half):
 ///   9-12. Same four lookups with `aux >> 16`
 ///
-/// **Tier D — Lower-10-bit index** (import-style 10-bit field packing):
+/// **Tier D - Lower-10-bit index** (import-style 10-bit field packing):
 ///   13-16. Same four lookups with `aux & 0x3FF`
 ///
-/// **Tier E — Hash reverse lookup** (AUX is a Luau string hash):
+/// **Tier E - Hash reverse lookup** (AUX is a Luau string hash):
 ///   17. Compute `luau_hash(s)` for every string in proto.constants and
 ///       chunk.strings; return the first match.
 ///   18. Same with `aux & 0xFFFF` as hash (masked variant).
@@ -18792,8 +18806,8 @@ pub(super) fn resolve_global_name(
 /// This tier is deliberately NOT filtered by [`is_plausible_field_name`]. That
 /// guard exists to reject garbage produced by the *speculative* tiers (masked
 /// indices, hash reverse-lookup), and applying it here rejected legitimate keys.
-/// `pprint`'s escape table is keyed by control characters — `"\7"`, `"\9"` and
-/// friends — and every one of them was thrown away and replaced by a fabricated
+/// `pprint`'s escape table is keyed by control characters - `"\7"`, `"\9"` and
+/// friends - and every one of them was thrown away and replaced by a fabricated
 /// `field_N`, so the table it built could never match the characters it was
 /// meant to escape.
 ///
@@ -18803,22 +18817,22 @@ pub(super) fn resolve_global_name(
 /// be a new way to emit a wrong name.
 ///
 /// dropped_table_key_constant (26 Sep, campaign3): an empty string is ALSO a
-/// legitimate `Constant::String` key — `t[""] = v` is valid Luau — and the VM
+/// legitimate `Constant::String` key - `t[""] = v` is valid Luau - and the VM
 /// reads it exactly the same way. Rejecting it here fell through to the
 /// `field_{aux}` placeholder even though the constant at that exact AUX index
 /// resolved cleanly to `Constant::String("")`; two proto-local occurrences of
 /// the SAME logical `[""]` key then printed as two DIFFERENT numbers
-/// (`field_28` on the write, `field_5` on the read — same key, different aux
+/// (`field_28` on the write, `field_5` on the read - same key, different aux
 /// indices into two different protos), which is what made them look like
 /// unbound locals rather than one dropped key. Confirmed against the raw
 /// bytecode with `examples/inspect_proto.rs`: RIVALS
-/// `PlayerScripts_Controllers_MusicController.luac` proto 32
+/// `Players__Player1_PlayerScripts_Controllers_MusicController.luac` proto 32
 /// K[28] and proto 0 K[5] are both `Constant::String("")`; DungeonQuestReborn
 /// `JoinRequestClient.luac` proto 25 K[18] likewise, sitting directly beside
 /// the sibling key K[19]="playersNotReady" that resolves fine. The emitter
 /// already renders a non-identifier `Named`/`Field` key as `[""] = ...` /
 /// `obj[""]` (`is_valid_identifier("")` is false in emit.rs), so no downstream
-/// change is needed — only this filter was discarding a real key.
+/// change is needed - only this filter was discarding a real key.
 fn resolve_aux_string_canonical(proto: &Proto, aux: u32) -> Option<String> {
     match proto.constants.get(aux as usize) {
         Some(Constant::String(s)) if s.len() <= 200 => Some(s.clone()),
@@ -18890,7 +18904,7 @@ pub(super) fn get_const_expr(proto: &Proto, strings: &[String], idx: u32) -> Exp
     if let Some(s) = strings.get(idx as usize) {
         return Expr::String(s.clone());
     }
-    // AUX is wrong — emit nil instead of a visible placeholder
+    // AUX is wrong - emit nil instead of a visible placeholder
     Expr::Nil
 }
 
@@ -19377,7 +19391,7 @@ fn infer_upval_names(stmts: &[Stat]) -> HashMap<String, String> {
         } else if is_os_library(&ev.all_fields) {
             "os"
         } else if !ev.all_methods.is_empty() && ev.all_methods.iter().all(|m| m == "__call__") {
-            // Only used as a direct call — it's a function
+            // Only used as a direct call - it's a function
             "func"
         } else if let Some(ref name) = ev.assigned_name {
             // Phase B0.83: direct assignment name as fallback when
@@ -19385,10 +19399,10 @@ fn infer_upval_names(stmts: &[Stat]) -> HashMap<String, String> {
             // e.g., `upval_N = game:GetService("Players")` → "Players"
             name.as_str()
         } else if !ev.all_fields.is_empty() || !ev.all_methods.is_empty() {
-            // Has some usage but no strong signal — generic module/lib
+            // Has some usage but no strong signal - generic module/lib
             "lib"
         } else {
-            // No usage evidence at all — leave as upval_N
+            // No usage evidence at all - leave as upval_N
             continue;
         };
 
@@ -19456,7 +19470,7 @@ fn is_math_library(fields: &[String]) -> bool {
         .iter()
         .filter(|f| MATH_FIELDS.contains(&f.as_str()))
         .count();
-    // Lower threshold to 1 — single math field access is sufficient signal
+    // Lower threshold to 1 - single math field access is sufficient signal
     matches >= 1
 }
 
@@ -19681,7 +19695,7 @@ fn propagate_upval_names_once(
             };
 
             // Propagate into child's slot. Grow the vec to the full upvalue
-            // count if necessary — early lifting may have left a shorter vec.
+            // count if necessary - early lifting may have left a shorter vec.
             let num_upvals_child = protos[child_idx].num_upvalues as usize;
             let entry = inferred
                 .entry(child_idx)
@@ -19794,7 +19808,7 @@ fn is_os_library(fields: &[String]) -> bool {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// METHOD CHAIN COLLAPSE — combines sequential method calls into chains
+// METHOD CHAIN COLLAPSE - combines sequential method calls into chains
 // ═══════════════════════════════════════════════════════════════════
 
 /// Post-processing pass: collapse patterns like:
@@ -19949,7 +19963,7 @@ fn collapse_method_chains(stmts: &mut Vec<Stat>) {
                 }
                 stmts.remove(i);
             }
-            // Don't advance i — check if we can chain more
+            // Don't advance i - check if we can chain more
         } else {
             i += 1;
         }
@@ -20064,7 +20078,7 @@ pub(super) fn stmt_reads_name(stmt: &Stat, name: &str) -> bool {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// INLINE SINGLE-USE TEMPS — fold intermediate variables into use sites
+// INLINE SINGLE-USE TEMPS - fold intermediate variables into use sites
 // ═══════════════════════════════════════════════════════════════════
 
 /// Post-processing pass: inline temporary variables that are defined by a
@@ -20117,7 +20131,7 @@ pub(super) fn is_side_effect_call(expr: &Expr) -> bool {
                         | "setfenv"
                         | "newproxy"
                 ),
-                // `game:GetService(...)` — don't inline, it's a Roblox API call
+                // `game:GetService(...)` - don't inline, it's a Roblox API call
                 _ => false,
             }
         }
@@ -20143,7 +20157,7 @@ pub(super) fn is_side_effect_call(expr: &Expr) -> bool {
     }
 }
 
-/// Phase B0.45A: Return true if an expression is "pure" — contains no
+/// Phase B0.45A: Return true if an expression is "pure" - contains no
 /// function/method calls and reads no external state that intervening
 /// statements could alter. Pure expressions are safe to inline across
 /// intervening side-effect statements.
@@ -20173,6 +20187,8 @@ pub(crate) fn is_one_vararg(e: &Expr) -> bool {
 
 pub(super) fn is_pure_expr(expr: &Expr) -> bool {
     match expr {
+        // Formatting a value can run `__tostring`.
+        Expr::Interp(_) => false,
         Expr::Nil
         | Expr::Bool(_)
         | Expr::Number(_)
@@ -20263,7 +20279,7 @@ pub(super) fn stmt_has_observable_side_effect(stmt: &Stat) -> bool {
         | Stat::GenericFor { .. }
         | Stat::DoBlock { .. } => true,
         // Phase B0.52P10: LocalFunction binds a fresh local whose RHS is a
-        // function literal — function literals do not execute at the decl
+        // function literal - function literals do not execute at the decl
         // site, so this is not an observable side effect by itself.
         Stat::LocalFunction { .. } => false,
         // `function obj:method() ... end` assigns to a field on `obj`,
@@ -20274,7 +20290,7 @@ pub(super) fn stmt_has_observable_side_effect(stmt: &Stat) -> bool {
 
 /// Phase B0.45A: return true if any Stat in the slice writes to a
 /// local/global named `name` (at the current block level, not
-/// recursing into nested blocks — those are already handled by the
+/// recursing into nested blocks - those are already handled by the
 /// recursive pre-pass and have their own inlining pass).
 pub(super) fn stmts_reassign_name(stmts: &[Stat], name: &str) -> bool {
     for s in stmts {
@@ -20292,7 +20308,7 @@ pub(super) fn stmts_reassign_name(stmts: &[Stat], name: &str) -> bool {
                     return true;
                 }
             }
-            // Deep control-flow blocks are treated conservatively elsewhere —
+            // Deep control-flow blocks are treated conservatively elsewhere -
             // this helper is only used on a pre-filtered segment (already
             // guaranteed no side effects by caller), so control-flow bodies
             // cannot occur in that segment.
@@ -20392,7 +20408,7 @@ pub(super) fn read_is_inside_loop(stmt: &Stat, name: &str) -> Option<bool> {
             }
         }
         Stat::While { condition, body } => {
-            // While condition evaluates each iteration — still a loop-execution position.
+            // While condition evaluates each iteration - still a loop-execution position.
             let in_cond = expr_uses_name(condition, name);
             let in_body = body_reads(body, name);
             if in_cond || in_body {
@@ -21164,7 +21180,7 @@ fn replace_multi_in_expr(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// CLEANUP PASS — eliminates common decompiler artifacts
+// CLEANUP PASS - eliminates common decompiler artifacts
 // ═══════════════════════════════════════════════════════════════════
 
 /// Post-processing pass: remove decompiler artifacts from the AST.
@@ -21225,7 +21241,7 @@ fn cleanup_stmts(stmts: &mut Vec<Stat>) {
                         stmts.insert(i + j, s);
                     }
                 }
-                // Don't increment i — we need to re-check what we just inserted
+                // Don't increment i - we need to re-check what we just inserted
             }
         } else {
             i += 1;
@@ -21507,7 +21523,7 @@ fn is_dead_stmt(stmt: &Stat) -> bool {
         // Empty do-end block
         Stat::DoBlock { body } => body.is_empty(),
         // Phase B0.95b: expression statement with a trivially pure value
-        // (name, literal) is dead code — a lifter artifact from unused register reads.
+        // (name, literal) is dead code - a lifter artifact from unused register reads.
         // Keep field/index accesses (may have __index metamethods in Roblox).
         Stat::ExprStat(e) => matches!(
             e,
@@ -21523,7 +21539,7 @@ fn is_dead_stmt(stmt: &Stat) -> bool {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// CONSTANT FOLDING — simplify constant expressions at compile time
+// CONSTANT FOLDING - simplify constant expressions at compile time
 // ═══════════════════════════════════════════════════════════════════
 
 /// Post-processing pass: fold constant expressions.
@@ -21626,7 +21642,7 @@ fn collapse_constant_ifs(stmts: &mut Vec<Stat>) {
                             if matches!(c, Expr::Bool(false)) {
                                 continue;
                             }
-                            // Unknown elseif condition — can't collapse whole if.
+                            // Unknown elseif condition - can't collapse whole if.
                             taken = None;
                             break;
                         }
@@ -21642,7 +21658,7 @@ fn collapse_constant_ifs(stmts: &mut Vec<Stat>) {
                         // register makes the structurer wrap the whole
                         // remainder of the block in `if false then <tail>
                         // end`. The tail is real post-loop code, not a dead
-                        // branch — when this If is the last statement of the
+                        // branch - when this If is the last statement of the
                         // block and has no else, keep the body. A false
                         // guard with statements after it stays a real dead
                         // branch and still drops.
@@ -21661,7 +21677,7 @@ fn collapse_constant_ifs(stmts: &mut Vec<Stat>) {
         };
         if let Some(body) = splice {
             stmts.splice(i..=i, body);
-            // Don't advance i — recheck the newly-spliced content.
+            // Don't advance i - recheck the newly-spliced content.
         } else {
             i += 1;
         }
@@ -21836,7 +21852,7 @@ fn fold_expr(expr: &mut Expr) {
                 (Expr::Bool(false), _) if *op == BinOp::And => Some(Expr::Bool(false)),
                 (Expr::Bool(true), _) if *op == BinOp::Or => Some(Expr::Bool(true)),
                 (Expr::Bool(false), _) if *op == BinOp::Or => Some(right.as_ref().clone()),
-                // Phase B0.92: nil short-circuits — nil is falsy.
+                // Phase B0.92: nil short-circuits - nil is falsy.
                 (Expr::Nil, _) if *op == BinOp::And => Some(Expr::Nil),
                 (Expr::Nil, _) if *op == BinOp::Or => Some(right.as_ref().clone()),
                 _ => None,

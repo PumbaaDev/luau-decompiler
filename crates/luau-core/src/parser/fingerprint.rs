@@ -7,7 +7,7 @@
 //!
 //! The obvious design is "hash the chunk, look the hash up". It cannot work. A
 //! `Chunk` carries a bytecode version, a types version, a string table and some
-//! prototypes — nothing that names the client that produced it. Anything
+//! prototypes - nothing that names the client that produced it. Anything
 //! derived from the bytes identifies the *script*, not the *build*.
 //!
 //! Nor can the fingerprint be the set of opcode bytes the chunk uses. That is
@@ -23,10 +23,10 @@
 //! What a fingerprint can do is *propose* candidates and then try hard to
 //! disprove each one against the chunk. That is cheap and it is decisive:
 //!
-//! * **Header** — bytecode and types version must match exactly. A free reject.
-//! * **Anchors** — a handful of opcodes that structural detection finds almost
+//! * **Header** - bytecode and types version must match exactly. A free reject.
+//! * **Anchors** - a handful of opcodes that structural detection finds almost
 //!   perfectly. Any disagreement rejects the candidate outright.
-//! * **Corroboration** — score the chunk's own structural reading against the
+//! * **Corroboration** - score the chunk's own structural reading against the
 //!   candidate's full permutation. This is what actually separates two similar
 //!   builds, because it looks at every byte the chunk uses, not just anchors.
 //!
@@ -36,7 +36,7 @@
 //! tolerates disagreements, which is right for a tally: a wrong admission costs
 //! one vote among dozens. Here a wrong match installs an entire foreign
 //! permutation as LOCKED ground truth, and the output that follows is clean,
-//! plausible and completely wrong — with no unresolved instructions to signal
+//! plausible and completely wrong - with no unresolved instructions to signal
 //! it. A miss just falls back to today's inference.
 //!
 //! That asymmetry sets every threshold in this module. Anchor conflicts are not
@@ -203,7 +203,7 @@ impl ChunkFingerprint {
     /// structural detection is only around 60% accurate, so the true build will
     /// still disagree with a good number of the chunk's own guesses. That is
     /// why this returns both halves and the caller weighs them, rather than
-    /// capping conflicts outright — an absolute cap would reject the right
+    /// capping conflicts outright - an absolute cap would reject the right
     /// answer.
     pub fn corroboration(&self, candidate: &[u8; 256]) -> (u32, u32) {
         corroboration_score(&self.solo_map, &self.solo_present, candidate)

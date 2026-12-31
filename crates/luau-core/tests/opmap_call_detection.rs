@@ -4,7 +4,7 @@
 //! CALL must be assigned, and must not be stolen by CAPTURE.
 //!
 //! ── THE BUG ─────────────────────────────────────────────────────────────
-//! `CameraModule` (32 protos) decompiled to ~10 lines ending `return {}` —
+//! `CameraModule` (32 protos) decompiled to ~10 lines ending `return {}` --
 //! the whole module body gone. The lifter was blameless; it faithfully lifted
 //! a corrupted instruction stream.
 //!
@@ -22,17 +22,17 @@
 //! qualifies, so the assignment is impossible rather than merely unlikely.
 //!
 //! ── WHY IT HAPPENED ─────────────────────────────────────────────────────
-//!   1. `detect_closure_capture` force-assigns CAPTURE on `count >= 1` —
+//!   1. `detect_closure_capture` force-assigns CAPTURE on `count >= 1` --
 //!      a single coincidental match wins the byte.
 //!   2. Its guard is only "A <= 2 and every capture shares one opcode byte".
 //!      CALL satisfies that routinely: the function register is usually a
 //!      low slot. The comment claims CAPTURE "always follows NEWCLOSURE" but
-//!      the code never checks that the preceding instruction IS a closure op —
+//!      the code never checks that the preceding instruction IS a closure op --
 //!      it infers closure and capture from the same weak pattern.
 //!   3. Ordering seals it: `detect_closure_capture` is at opmap.rs:1588,
 //!      `detect_call` at opmap.rs:2463. `detect_call` skips already-mapped
 //!      bytes (`if ctx.is_mapped(op) { continue; }`), so its proper
-//!      C-distribution discriminant — which would reject 0x9F — never runs.
+//!      C-distribution discriminant -- which would reject 0x9F -- never runs.
 //!
 //! A module body is overwhelmingly calls. Decode every call as a no-op and
 //! the body evaporates.
@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 /// database has no entry, which is the same order of precedence the CLI uses.
 fn decompile_like_product(bytes: &[u8]) -> Option<String> {
     let db_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opmap_db/roblox_v9_live.json");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../opmap_db/roblox_v9_live.json");
     if let Ok((db, _warnings)) = luau_core::parser::opmap_db::OpmapDb::load(&db_path) {
         if let Ok(chunk) = luau_core::parser::parse(bytes) {
             if let Some(entry_id) = match db.lookup(&chunk) {
@@ -241,7 +241,7 @@ fn large_modules_emit_calls_not_empty_tables() {
         "module bodies were lost in {} chunk(s): {}\n\
          A chunk with many protos must decompile to many functions and many \
          call sites. Near-zero output means the instruction stream was decoded \
-         wrongly — most often CALL mapped to another opcode.",
+         wrongly -- most often CALL mapped to another opcode.",
         broken.len(),
         broken.join("; ")
     );

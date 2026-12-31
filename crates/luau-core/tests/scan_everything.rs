@@ -197,7 +197,7 @@ fn scan_every_lua_file_on_this_machine() {
     }
     eprintln!();
     eprintln!(
-        "  HAND-WRITTEN FILES WITH DEFECTS ({}) — these are worth reading",
+        "  HAND-WRITTEN FILES WITH DEFECTS ({}) - these are worth reading",
         handwritten_defects.len()
     );
     for (n, path, summary) in handwritten_defects.iter().take(40) {

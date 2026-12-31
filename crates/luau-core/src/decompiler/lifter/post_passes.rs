@@ -7,18 +7,18 @@
 //! functions run AFTER instruction lifting and region structuring to clean
 //! up the raw output:
 //!
-//! * `collapse_elseif_chains`             — nested `else if` -> `elseif`.
-//! * `collapse_short_circuit_assignments` — `if X then a = X else a = B end`
+//! * `collapse_elseif_chains`             - nested `else if` -> `elseif`.
+//! * `collapse_short_circuit_assignments` - `if X then a = X else a = B end`
 //!                                          -> `a = X or B` and friends.
-//! * `try_collapse_if_to_short_circuit`   — one-shot collapse helper.
-//! * `single_name_assign`                 — detects `Name = expr` singletons.
-//! * `inline_single_use_temps`            — folds `local t = expr; f(t)` into
+//! * `try_collapse_if_to_short_circuit`   - one-shot collapse helper.
+//! * `single_name_assign`                 - detects `Name = expr` singletons.
+//! * `inline_single_use_temps`            - folds `local t = expr; f(t)` into
 //!                                           `f(expr)` when `t` has exactly
 //!                                           one reader.
-//! * `is_inlinable_literal`               — trivial-constant gate for inlining.
-//! * `stmt_writes_name_recursive`         — detects writes that disqualify a
+//! * `is_inlinable_literal`               - trivial-constant gate for inlining.
+//! * `stmt_writes_name_recursive`         - detects writes that disqualify a
 //!                                           multi-use inline candidate.
-//! * `inline_pure_literals`               — Phase B0.51B: fold pure literal
+//! * `inline_pure_literals`               - Phase B0.51B: fold pure literal
 //!                                           assignments into ALL their later
 //!                                           reads until the name is
 //!                                           reassigned.
@@ -38,11 +38,31 @@ use super::{
     stmts_reassign_name,
 };
 
+// `Instant::now` panics on wasm32-unknown-unknown. These timers only feed the
+// `LUAU_PASS_TIME` profile, so wasm gets a frozen clock.
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant as PassClock;
+
+#[cfg(target_arch = "wasm32")]
+struct PassClock;
+
+#[cfg(target_arch = "wasm32")]
+impl PassClock {
+    fn now() -> Self {
+        Self
+    }
+
+    fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
 /// p4_w5: does `e` evaluate a table constructor (outside any nested function
 /// body)? Each evaluation of such an expression yields a NEW table, so moving
 /// it to a position evaluated a different number of times changes identity.
 fn expr_builds_table(e: &Expr) -> bool {
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).any(expr_builds_table),
         Expr::Table { .. } => true,
         Expr::Function { .. } => false,
         Expr::Field { object, .. } => expr_builds_table(object),
@@ -168,13 +188,13 @@ pub(super) fn collapse_elseif_chains(stmts: &mut Vec<Stat>) {
 /// statements when the original Luau source was actually a short-circuit
 /// expression, and rewrites them to the original expression form.
 ///
-/// Patterns recognised (single-statement bodies only — multi-statement
+/// Patterns recognised (single-statement bodies only - multi-statement
 /// branches retain their if/else form):
 ///
-///   1. AND  — `if X then X = a end` → `X = X and a`
+///   1. AND  - `if X then X = a end` → `X = X and a`
 ///             (also handles `local X = ...; if X then X = a end`)
-///   2. OR   — `if not X then X = a end` → `X = X or a`
-///   3. TER  — `if cond then X = a else X = b end` → `X = cond and a or b`
+///   2. OR   - `if not X then X = a end` → `X = X or a`
+///   3. TER  - `if cond then X = a else X = b end` → `X = cond and a or b`
 ///             (no elseif; same target on both branches)
 ///
 /// Only collapse when:
@@ -239,7 +259,7 @@ pub(super) fn try_collapse_if_to_short_circuit(stmt: &Stat) -> Option<Stat> {
         _ => return None,
     };
 
-    // No elseif — these always retain their full form.
+    // No elseif - these always retain their full form.
     if !elseif_clauses.is_empty() {
         return None;
     }
@@ -251,7 +271,7 @@ pub(super) fn try_collapse_if_to_short_circuit(stmt: &Stat) -> Option<Stat> {
         // Pattern TER (ternary): both branches assign the same name.
         // Phase B0.86: use Expr::Ternary instead of `cond and a or b`.
         // The and/or form is semantically wrong when `a` is falsy
-        // (nil/false) — the or would short-circuit to `b` instead.
+        // (nil/false) - the or would short-circuit to `b` instead.
         // Ternary delegates the choice to the emitter, which uses
         // `cond and a or b` only when `a` is provably truthy, falling
         // back to Luau's native `if cond then a else b` otherwise.
@@ -270,7 +290,7 @@ pub(super) fn try_collapse_if_to_short_circuit(stmt: &Stat) -> Option<Stat> {
                 values: vec![ternary],
             })
         }
-        // No else — must match AND or OR shape.
+        // No else - must match AND or OR shape.
         None => {
             // Pattern AND: condition is exactly Name(then_name).
             if let Expr::Name(cond_name) = condition {
@@ -336,15 +356,15 @@ pub(super) fn single_name_assign(body: &[Stat]) -> Option<(String, Expr)> {
 ///
 /// Recognises three shapes:
 ///
-///   Pattern A (both branches assign — init is dead):
+///   Pattern A (both branches assign - init is dead):
 ///     `local x = <any>; if cond then x = a else x = b end`
 ///     → `local x = if cond then a else b`
 ///
-///   Pattern B (no else, nil init — B0.87 original):
+///   Pattern B (no else, nil init - B0.87 original):
 ///     `local x = nil; if cond then x = a end`
 ///     → `local x = if cond then a else nil`
 ///
-///   Pattern C (no else, literal init — B0.88):
+///   Pattern C (no else, literal init - B0.88):
 ///     `local x = <literal>; if cond then x = a end`
 ///     → `local x = if cond then a else <literal>`
 ///     where `<literal>` is Nil/Bool/Number/String (pure, re-evaluable).
@@ -355,7 +375,7 @@ pub(super) fn single_name_assign(body: &[Stat]) -> Option<(String, Expr)> {
 ///
 /// Constraints:
 ///   - No elseif clauses (those keep their full form).
-///   - The condition and branch values must NOT reference `x` — otherwise
+///   - The condition and branch values must NOT reference `x` - otherwise
 ///     the rewrite changes the observable value of `x` at evaluation time
 ///     (the `local` declaration is moved past the condition evaluation).
 ///   - Both branches must be single-statement `Assign` to `Name(x)`.
@@ -437,7 +457,7 @@ pub(super) fn collapse_nil_init_conditional(stmts: &mut Vec<Stat>) {
 
                 match else_body {
                     // Pattern A: `if cond then x = a else x = b end`
-                    // Init is dead — any init works.
+                    // Init is dead - any init works.
                     Some(eb) => {
                         let (else_name, else_value) = match single_name_assign(eb) {
                             Some(pair) => pair,
@@ -461,7 +481,7 @@ pub(super) fn collapse_nil_init_conditional(stmts: &mut Vec<Stat>) {
                         }
                     }
                     // Patterns B/C: `if cond then x = a end` (no else)
-                    // Init becomes the else-branch — must be pure literal.
+                    // Init becomes the else-branch - must be pure literal.
                     None => {
                         if !is_inlinable_literal(&init_expr) {
                             i += 1;
@@ -504,7 +524,7 @@ pub(super) fn collapse_nil_init_conditional(stmts: &mut Vec<Stat>) {
 /// Constraints:
 ///   - The `Assign` target must be `Name(x)` matching the `Local` name.
 ///   - The `Assign` RHS must NOT reference x (otherwise it reads the init).
-///   - Must be consecutive (i, i+1) — intervening statements break the merge.
+///   - Must be consecutive (i, i+1) - intervening statements break the merge.
 pub(super) fn merge_dead_init_with_assignment(stmts: &mut Vec<Stat>) {
     // Recurse into nested blocks first.
     for stmt in stmts.iter_mut() {
@@ -926,7 +946,7 @@ fn stmt_uses_name_as_target_root(stmt: &Stat, name: &str) -> bool {
     }
 }
 
-/// B0.120: Check if an expression uses `name` as an expression base — i.e.,
+/// B0.120: Check if an expression uses `name` as an expression base - i.e.,
 /// as the object of Field/Index/MethodCall or the function of Call.
 /// When a Table literal is inlined into such a position, it produces garbled
 /// output like `({}).field`, `({}):Method()`, `({})("arg")`.
@@ -941,7 +961,7 @@ fn expr_uses_name_as_base(expr: &Expr, name: &str) -> bool {
             // name is the object receiving the method call
             matches!(object.as_ref(), Expr::Name(n) if n == name)
             || expr_uses_name_as_base(object, name)
-            // B0.123: recurse into args — nested `name(x)` inside
+            // B0.123: recurse into args - nested `name(x)` inside
             // `f(name(x))` still produces `({})(x)` when inlined
             || args.iter().any(|a| expr_uses_name_as_base(a, name))
         }
@@ -956,7 +976,7 @@ fn expr_uses_name_as_base(expr: &Expr, name: &str) -> bool {
             expr_uses_name_as_base(left, name) || expr_uses_name_as_base(right, name)
         }
         Expr::UnOp { operand, .. } => expr_uses_name_as_base(operand, name),
-        // B0.123b: recurse into Table constructor values — catches
+        // B0.123b: recurse into Table constructor values - catches
         // `{ ["key"] = name.field }` patterns that produce `({}).field`
         Expr::Table { fields } => fields.iter().any(|f| match f {
             TableField::Sequential(e) => expr_uses_name_as_base(e, name),
@@ -1007,7 +1027,7 @@ fn stmt_uses_name_as_expr_base(stmt: &Stat, name: &str) -> bool {
             body.iter().any(|s| stmt_uses_name_as_expr_base(s, name))
                 || expr_uses_name_as_base(condition, name)
         }
-        // B0.123: check iterators/start/stop/step — not just body
+        // B0.123: check iterators/start/stop/step - not just body
         Stat::GenericFor {
             iterators, body, ..
         } => {
@@ -1045,7 +1065,7 @@ fn target_has_name_root(expr: &Expr, name: &str) -> bool {
 }
 
 /// Does `Name(name)` appear anywhere in `expr` in a slot that expands a
-/// multi-result call — the last argument of a call, or the last array element
+/// multi-result call - the last argument of a call, or the last array element
 /// of a table constructor?
 fn expr_uses_name_in_tail_position(expr: &Expr, name: &str) -> bool {
     let is_target = |e: &Expr| matches!(e, Expr::Name(n) if n == name);
@@ -1138,17 +1158,17 @@ fn stmt_uses_name_in_tail_position(stmt: &Stat, name: &str) -> bool {
 /// Does `name` appear as the SOLE argument of a `Call`/`MethodCall`,
 /// recursively? Unlike [`expr_uses_name_in_tail_position`] (which accepts
 /// `name` as merely the LAST of possibly several arguments), this requires
-/// `args.len() == 1` — there is no sibling expression before or after it in
+/// `args.len() == 1` - there is no sibling expression before or after it in
 /// that argument list to reorder relative to.
 ///
 /// This is the exact shape a genuinely correct nested call restores:
 /// `pack(pcall(f, ...))` compiles to one CALL with `results=multret`
 /// (`pcall`) immediately followed by another CALL that consumes ALL of
 /// those results as its sole argument list (`pack`). The lifter always
-/// materializes a CALL's result as its own `Stat::Local` first — nesting
+/// materializes a CALL's result as its own `Stat::Local` first - nesting
 /// only happens later, via [`inline_single_use_temps_pinned`] re-splicing a
-/// single-use temp back into its read site — so when that pass declines to
-/// inline (`is_side_effect_call` — `pcall`, `require`, …), the temp is left
+/// single-use temp back into its read site - so when that pass declines to
+/// inline (`is_side_effect_call` - `pcall`, `require`, …), the temp is left
 /// as a separate statement and Lua's `local x = pcall(...)` truncates the
 /// multret result down to ONE value: `pack(x)` then only ever receives that
 /// one value instead of every result `pcall` produced.
@@ -1194,7 +1214,7 @@ fn expr_uses_name_as_sole_call_arg(expr: &Expr, name: &str) -> bool {
 
 /// Statement-level wrapper for [`expr_uses_name_as_sole_call_arg`]. Also
 /// treats a `return name` / `local x = name` / `x = name` whose value list
-/// is exactly `[name]` as the same shape — nothing else is evaluated in
+/// is exactly `[name]` as the same shape - nothing else is evaluated in
 /// that slot either, so restoring the nested call there cannot reorder
 /// anything.
 fn stmt_uses_name_as_sole_call_arg(stmt: &Stat, name: &str) -> bool {
@@ -1444,6 +1464,7 @@ fn stmt_contains_function(stmt: &Stat) -> bool {
 
 fn expr_contains_function(expr: &Expr) -> bool {
     match expr {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).any(expr_contains_function),
         Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::Varargs
         | Expr::Name(_) | Expr::Vector(..) => false,
         Expr::Field { object, .. } => expr_contains_function(object),
@@ -1734,6 +1755,7 @@ fn stat_string_bloom(s: &Stat) -> u128 {
 /// `stat_string_bloom` for an expression.
 fn expr_string_bloom(e: &Expr) -> u128 {
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).fold(0, |acc, v| acc | expr_string_bloom(v)),
         Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::Varargs | Expr::Vector(..) => 0,
         Expr::String(v) | Expr::Name(v) => name_bloom(v),
         Expr::Field { object, field } => expr_string_bloom(object) | name_bloom(field),
@@ -1879,6 +1901,7 @@ fn run_fold_stat(s: &Stat, f: &mut dyn FnMut(&str, RunSlot)) {
 fn run_fold_expr(e: &Expr, ctx: RunSlot, f: &mut dyn FnMut(&str, RunSlot)) {
     let arg_ctx = |k: usize, len: usize| ctx.map(|_| (true, k + 1 == len));
     match e {
+        Expr::Interp(parts) => crate::ast::InterpPart::values(parts).for_each(|v| run_fold_expr(v, ctx.map(|_| (false, false)), f)),
         Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::Varargs | Expr::Vector(..) => {}
         Expr::String(v) => f(v, None),
         Expr::Name(v) => f(v, ctx),
@@ -2730,7 +2753,7 @@ fn inline_single_use_temps_scoped(
 
     // Runs of temps read once by the statement after them: linear fold
     // (p3e, 00316). Leaves exactly the general loop's remaining work.
-    let __fold_t0 = std::time::Instant::now();
+    let __fold_t0 = PassClock::now();
     fold_single_use_temp_runs(stmts, arity_pinned, tail_reads);
     if std::env::var_os("LUAU_PASS_TIME").is_some() {
         eprintln!(
@@ -2793,7 +2816,7 @@ fn inline_single_use_temps_scoped(
         let mut captured_rejected: Vec<usize> = Vec::new();
         let mut count_rejected: Vec<(usize, String)> = Vec::new();
         let mut inline_name_sets: Vec<Vec<String>> = Vec::new();
-        let __ri_t0 = std::time::Instant::now();
+        let __ri_t0 = PassClock::now();
         let mut read_index = ReadIndex::build(&stmts);
         __sweeps += 1;
         if std::env::var_os("LUAU_PASS_TIME").is_some() {
@@ -2815,7 +2838,7 @@ fn inline_single_use_temps_scoped(
             // Extract definition: single variable = inlinable expression.
             // Inlinable: Call, MethodCall, Field, Index, Name, BinOp, UnOp,
             //            Number, String, Bool, Nil, Table.
-            // Conditionally inlinable: Function — only when the name is a
+            // Conditionally inlinable: Function - only when the name is a
             //   generated `fn\d+` pattern and the body is short (≤20 stmts).
             //   Phase B0.79: this converts `local fn4 = function() ... end;
             //   Event:Connect(fn4)` → `Event:Connect(function() ... end)`.
@@ -2935,17 +2958,17 @@ fn inline_single_use_temps_scoped(
             //
             // Exception: the temp is read exactly once, in the VERY NEXT
             // statement, as the SOLE argument of that statement's call (or
-            // its sole return/assignment value) — `local x = pcall(...)`
+            // its sole return/assignment value) - `local x = pcall(...)`
             // immediately followed by `local y = pack(x)`. There is no
             // sibling statement between them and no sibling expression
             // beside `x` in that slot, so splicing the call back in cannot
-            // reorder it against anything — the two forms run in identical
+            // reorder it against anything - the two forms run in identical
             // order. This is also the ONE shape this bytecode pattern
             // actually needs restored: `pcall(...)` compiles with
             // `results=multret` feeding directly into the next CALL's
             // argument list, so leaving it split truncates Lua's
             // single-value `local x = pcall(...)` down to just the first
-            // result — `pack(x)` then silently drops pcall's error message /
+            // result - `pack(x)` then silently drops pcall's error message /
             // extra results instead of forwarding all of them. See
             // `expr_uses_name_as_sole_call_arg` for the exact shape.
             if is_side_effect_call(&def_expr) {
@@ -3055,7 +3078,7 @@ fn inline_single_use_temps_scoped(
             // upvalue into an undeclared global (`local counter = 0` +
             // `api.inc` → `counter += 1` against nil). This is the same guard
             // `inline_pure_literals` already applies; it was never ported here.
-            let __t0 = std::time::Instant::now();
+            let __t0 = PassClock::now();
             let captured_by_closure = closure_positions.iter().copied().filter(|&k| k > i).any(|k| {
                 if !bloom_may_mention(&mut blooms, stmts, k, q) {
                     return false;
@@ -3091,7 +3114,7 @@ fn inline_single_use_temps_scoped(
             }
 
             // Find the use site (first reader at this block level).
-            let __t6 = std::time::Instant::now();
+            let __t6 = PassClock::now();
             let reader_idx = read_index
                 .reader_after(&def_name, slots[i])
                 .and_then(|slot| slots.iter().position(|&s| s == slot));
@@ -3120,7 +3143,7 @@ fn inline_single_use_temps_scoped(
             // invisible to `read_count` and
             // `local t = false ; if c then t = e end ; x = t`
             // looked single-use and inlined the stale `false`.
-            let __t1 = std::time::Instant::now();
+            let __t1 = PassClock::now();
             let __wb = ((i + 1)..j).any(|k| {
                 bloom_may_mention(&mut blooms, stmts, k, q)
                     && stmt_writes_name_recursive(&stmts[k], &def_name)
@@ -3142,7 +3165,7 @@ fn inline_single_use_temps_scoped(
             // A plain `x = x(..)` evaluates the read before the write: safe.
             let is_fn_literal = matches!(&def_expr, Expr::Function { .. });
             if !is_fn_literal {
-                let __t3 = std::time::Instant::now();
+                let __t3 = PassClock::now();
                 // (B) Intervening-side-effect guard: if the RHS is NOT pure
                 // (e.g. Field/Index/Call/MethodCall/BinOp-of-impure), check
                 // that no intervening stmts (strictly between i and j)
@@ -3193,7 +3216,7 @@ fn inline_single_use_temps_scoped(
                 __t_bc += __t3.elapsed().as_secs_f64() * 1000.0;
             }
 
-            let __t2 = std::time::Instant::now();
+            let __t2 = PassClock::now();
             let read_ctx = find_read_ctx(&stmts[j], &def_name);
             __t_rc += __t2.elapsed().as_secs_f64() * 1000.0;
             if !matches!(&stmts[j], Stat::Assign { .. } | Stat::Local { .. })
@@ -3255,7 +3278,7 @@ fn inline_single_use_temps_scoped(
             // Phase B0.114: don't inline Table literals into require() arguments.
             // Table reconstruction absorbs field assignments into the constructor,
             // then this pass would inline the table into require(), producing
-            // `require({Framework = v5})` — nonsensical Luau. Keep the local.
+            // `require({Framework = v5})` - nonsensical Luau. Keep the local.
             if matches!(&def_expr, Expr::Table { .. })
                 && stmt_passes_name_to_require(&stmts[j], &def_name)
             {
@@ -3285,9 +3308,9 @@ fn inline_single_use_temps_scoped(
             }
 
             // The temp holds a call the bytecode pinned to exactly one result
-            // (`local x = (f())`). Splicing it into a tail-expanding slot — the
+            // (`local x = (f())`). Splicing it into a tail-expanding slot - the
             // last argument of a call, the last return value, the last array
-            // field of a table — would re-expand the call to all its results,
+            // field of a table - would re-expand the call to all its results,
             // turning `print((s:gsub(a, b)))` back into `print(s:gsub(a, b))`.
             // Keep the temp visible instead; it is semantically exact.
             if arity_pinned.contains(&def_name) && read_ctx.is_tail
@@ -3311,7 +3334,7 @@ fn inline_single_use_temps_scoped(
             }
             // Track this inline in current coordinates for the restart
             // computation, shifting earlier entries down past the removal.
-            let __t4 = std::time::Instant::now();
+            let __t4 = PassClock::now();
             for e in examined.iter_mut() {
                 if e.0 > i {
                     e.0 -= 1;
@@ -3338,7 +3361,7 @@ fn inline_single_use_temps_scoped(
                 }
             }
             __t_sh += __t4.elapsed().as_secs_f64() * 1000.0;
-            let __t4b = std::time::Instant::now();
+            let __t4b = PassClock::now();
             let mut touched: Vec<String> = Vec::new();
             collect_names_in_expr(&def_expr, &mut touched);
             if let Stat::Local { values, .. } = &stmts[i] {
@@ -3351,7 +3374,7 @@ fn inline_single_use_temps_scoped(
             read_index.apply_inline(&def_expr, slots[i], slots[j], &def_name, &touched);
             inline_name_sets.push(touched);
             __t_rp += __t4b.elapsed().as_secs_f64() * 1000.0;
-            let __t4c = std::time::Instant::now();
+            let __t4c = PassClock::now();
             stmts.remove(i);
             slots.remove(i);
             // Immediate replacement: the def removal shifted the reader to j-1.
@@ -3385,7 +3408,7 @@ fn inline_single_use_temps_scoped(
             __c_il += 1;
             __t_il += __t4.elapsed().as_secs_f64() * 1000.0;
             changed = true;
-            // Forward: don't advance i — re-check from same position.
+            // Forward: don't advance i - re-check from same position.
             // Backward: the next unexamined def is the one above.
             if sweep_backward {
                 advance_i(&mut i, true, stmts.len());
@@ -3394,7 +3417,7 @@ fn inline_single_use_temps_scoped(
         // Earliest def whose state an inline this pass could have changed:
         // window (def, reader] contains an inline, its captured scan covered
         // an inline, or it was read-count rejected and an inline happened.
-        let __t5 = std::time::Instant::now();
+        let __t5 = PassClock::now();
         let mut restart: Option<usize> = None;
         let mut note = |d: usize| {
             restart = Some(match restart {
@@ -3450,14 +3473,14 @@ fn inline_single_use_temps_scoped(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Phase C10O — unwrap pre-materialized require() wrapper locals
+// Phase C10O - unwrap pre-materialized require() wrapper locals
 // ═══════════════════════════════════════════════════════════════════
 //
 // C8 (opcode_handlers.rs) unwraps inline `require({K = inner})` at
 // CALL-handler time. But the lifter frequently materializes the wrapper
 // table into its own local before the CALL, so at CALL time the arg is
 // `Name(R)`, not `Table`. B0.114 then blocks `inline_single_use_temps`
-// from re-inlining the table into require() — correctly, because the
+// from re-inlining the table into require() - correctly, because the
 // untransformed shape `require({K = X})` is nonsense Luau that we never
 // want to emit.
 //
@@ -3472,7 +3495,7 @@ fn inline_single_use_temps_scoped(
 //
 // Safety: R must be read exactly once across the block (so dropping the
 // local is guaranteed safe), and `inner` must be a module-shaped
-// expression (Name / Field / Index / MethodCall / Call) — matching the
+// expression (Name / Field / Index / MethodCall / Call) - matching the
 // same gate C8 uses on the inline form.
 pub(super) fn unwrap_require_wrapper_locals(stmts: &mut Vec<Stat>) {
     for stmt in stmts.iter_mut() {
@@ -3554,18 +3577,18 @@ pub(super) fn unwrap_require_wrapper_locals(stmts: &mut Vec<Stat>) {
 
         replace_name_in_stmt(&mut stmts[i + 1], &name, &inner);
         stmts.remove(i);
-        // don't advance — the replacement may expose another wrapper
+        // don't advance - the replacement may expose another wrapper
     }
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Phase B0.51B — INLINE PURE LITERALS at all read sites
+// Phase B0.51B - INLINE PURE LITERALS at all read sites
 // ═══════════════════════════════════════════════════════════════════
 //
 // `inline_single_use_temps` (B0.45A) only inlines when the RHS has read
 // count == 1.  But for pure literal RHS values (Nil, Bool, Number,
 // String) there is no semantic difference between inlining once and
-// inlining N times — re-evaluating a literal cannot change its value
+// inlining N times - re-evaluating a literal cannot change its value
 // or have side effects.  Vector, Import (= Field/Name), Table, and
 // Function are intentionally excluded; see `is_inlinable_literal`.
 //
@@ -3585,10 +3608,10 @@ pub(super) fn unwrap_require_wrapper_locals(stmts: &mut Vec<Stat>) {
 // (between def and the next reassignment of `name`) is always safe.
 //
 // Constraints maintained:
-//   * Capitalized names (Konstant-style imports) are skipped — they
+//   * Capitalized names (Konstant-style imports) are skipped - they
 //     mirror the user's original style and should remain visible.
 //   * Multi-value Locals (e.g., `local a, b = pcall(f)`) are skipped.
-//   * Reassignments of the name truncate the inlining range — reads
+//   * Reassignments of the name truncate the inlining range - reads
 //     after the reassignment see the new value, not the literal.
 //   * Recurses into nested blocks (If/While/Repeat/For/DoBlock) so the
 //     pass operates at every scope.
@@ -3610,7 +3633,7 @@ pub(super) fn is_inlinable_literal(expr: &Expr) -> bool {
 }
 
 /// Returns true if any statement in `stmts` writes to a binding named
-/// `name` — either by re-declaring it (`local name = ...`) or by
+/// `name` - either by re-declaring it (`local name = ...`) or by
 /// assigning to it (`name = ...`).  Recurses into control-flow blocks
 /// (If/While/Repeat/For/DoBlock) so a deeply-nested reassignment is
 /// detected.
@@ -4145,7 +4168,7 @@ pub(super) fn inline_pure_literals(stmts: &mut Vec<Stat>) {
         let end = reassign_idx.unwrap_or(stmts.len());
 
         // Inline at every read site in (i, end).  Replace any Name(def_name)
-        // occurrence with the literal expression — `replace_name_in_stmt`
+        // occurrence with the literal expression - `replace_name_in_stmt`
         // recurses into nested blocks/expressions for us.
         let mut any_inlined = false;
         for j in (i + 1)..end {
@@ -4162,7 +4185,7 @@ pub(super) fn inline_pure_literals(stmts: &mut Vec<Stat>) {
 
         if any_inlined && reassign_idx.is_none() {
             // No reassignment ahead and we successfully inlined every
-            // read — the local declaration is now dead, remove it.
+            // read - the local declaration is now dead, remove it.
             stmts.remove(i);
             // Don't advance i; re-check the same position.
             continue;
@@ -4175,7 +4198,7 @@ pub(super) fn inline_pure_literals(stmts: &mut Vec<Stat>) {
     }
 }
 
-/// Phase B0.60 — reconstruct Luau method-function statements from the
+/// Phase B0.60 - reconstruct Luau method-function statements from the
 /// two-step `local F = function(...) end; Base.X = F` pattern.
 ///
 /// Most Roblox module code compiles to:
@@ -4186,7 +4209,7 @@ pub(super) fn inline_pure_literals(stmts: &mut Vec<Stat>) {
 /// Idiomatic Luau source would have been either
 ///   `function Base:X(...) ... end`     (when first param is self)
 ///   `function Base.X(...) ... end`     (when not a method)
-///   `Base.X = function(...) ... end`   (raw assign — rare in modules)
+///   `Base.X = function(...) ... end`   (raw assign - rare in modules)
 ///
 /// This pass walks statement lists and fuses matching Local+Assign pairs
 /// into `Stat::MethodFunction`, which emit.rs knows how to render
@@ -4195,7 +4218,7 @@ pub(super) fn inline_pure_literals(stmts: &mut Vec<Stat>) {
 /// `is_method = true` so the emitter produces `:` syntax and strips the
 /// leading self param from the rendered signature.
 ///
-/// Conservative — only fires when:
+/// Conservative - only fires when:
 ///   * F has exactly one reader (the following assign) in the scope
 ///   * The receiver is a simple Name or Field (no Call / Index)
 ///   * The assign targets a field, not a global
@@ -4313,7 +4336,7 @@ pub(super) fn reconstruct_method_assignments(stmts: &mut Vec<Stat>) {
                 unreachable!();
             }
         };
-        // Remove the Assign — it's now at index i after removing Local.
+        // Remove the Assign - it's now at index i after removing Local.
         let _ = stmts.remove(i);
 
         let is_method = match &func {
@@ -4335,14 +4358,14 @@ pub(super) fn reconstruct_method_assignments(stmts: &mut Vec<Stat>) {
     }
 }
 
-/// B0.60 — a receiver is safe for method-function shorthand if evaluating
+/// B0.60 - a receiver is safe for method-function shorthand if evaluating
 /// it has no side effects AND it's syntactically valid as the LHS of
 /// `function <receiver>:method(...)`. We allow Name, Field(Name), and
 /// Field chains; reject Index (dynamic keys can be effectful) and Call.
 ///
 /// Phase C10S: also reject `Name(n)` where `n` is a Luau stdlib *function*
 /// (e.g. `setmetatable`, `pcall`, `require`). Those are never tables in
-/// real code — surface-level output `function setmetatable.X()` is
+/// real code - surface-level output `function setmetatable.X()` is
 /// guaranteed decompiler garbage from an upstream register-tracking miss.
 fn is_safe_receiver(e: &Expr) -> bool {
     match e {
@@ -4352,13 +4375,13 @@ fn is_safe_receiver(e: &Expr) -> bool {
     }
 }
 
-/// Phase C10S — names that are Luau **stdlib functions** (not tables).
+/// Phase C10S - names that are Luau **stdlib functions** (not tables).
 /// Assigning to `setmetatable.X = ...` or reading `pcall:method(...)` is
 /// never valid source code; any such AST node is a decompiler artifact
 /// from a corrupted register hint.
 ///
 /// Distinct from `is_stdlib_shadow_name` (which also covers stdlib *tables*
-/// like `math`, `string`, `table` — those CAN legally appear as field
+/// like `math`, `string`, `table` - those CAN legally appear as field
 /// bases e.g. `math.floor`).
 pub(super) fn is_stdlib_function_only_shadow(s: &str) -> bool {
     matches!(
@@ -4396,7 +4419,7 @@ pub(super) fn is_stdlib_function_only_shadow(s: &str) -> bool {
     )
 }
 
-/// Phase C10S — drop `Stat::Assign { target: Field { object: Name(shadow), .. } }`
+/// Phase C10S - drop `Stat::Assign { target: Field { object: Name(shadow), .. } }`
 /// when `shadow` is a stdlib function. These are always corrupt lvalues:
 /// real source code never writes `setmetatable.field = v`, and rendering
 /// the artifact in output is pure noise. Also drops companion
@@ -4470,7 +4493,7 @@ pub(super) fn drop_stdlib_function_lvalue_artifacts(stmts: &mut Vec<Stat>) {
     });
 }
 
-/// B0.60 — heuristic: is `param` used at least twice as an object-position
+/// B0.60 - heuristic: is `param` used at least twice as an object-position
 /// receiver in the body? Looks for `param.field` and `param:method(...)`.
 /// Two or more uses is a strong signal that the caller intended this as a
 /// method and the first param is `self`.
@@ -4480,10 +4503,10 @@ fn is_self_used_as_receiver(body: &[Stat], param: &str) -> bool {
     count >= 2
 }
 
-/// B0.60 — decide whether to emit a function as Luau method syntax
+/// B0.60 - decide whether to emit a function as Luau method syntax
 /// (`function Base:X(...) end`). Two branches:
 ///
-/// 1. **First param literally named `self`** — clear signal that the source
+/// 1. **First param literally named `self`** - clear signal that the source
 ///    used method syntax; emit as method.
 /// 2. **First param is generic (e.g. `Players2`, `arg1`) but the body uses
 ///    `self.field` / `self:method(...)` 2+ times AND never references the
@@ -5467,7 +5490,7 @@ fn assign_bool_stmt(stmt: &Stat) -> Option<(String, bool)> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Phase B0.97 — COLLAPSE IF/ELSE RETURN TO TERNARY RETURN
+// Phase B0.97 - COLLAPSE IF/ELSE RETURN TO TERNARY RETURN
 // ═══════════════════════════════════════════════════════════════════
 //
 // Converts:
@@ -5553,7 +5576,7 @@ pub(super) fn collapse_if_return_ternary(stmts: &mut Vec<Stat>) {
                         stmts[i] = Stat::Return {
                             values: vec![ternary],
                         };
-                        // Don't advance — the new return might enable further opts
+                        // Don't advance - the new return might enable further opts
                         continue;
                     }
                 }
@@ -5595,10 +5618,10 @@ pub(super) fn collapse_if_return_ternary(stmts: &mut Vec<Stat>) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Phase C2 — convert `T.m = function(self, ...)` to `function T:m(...)`
+// Phase C2 - convert `T.m = function(self, ...)` to `function T:m(...)`
 // ═══════════════════════════════════════════════════════════════════
 
-/// Phase C2 pass #5 — method-notation conversion.
+/// Phase C2 pass #5 - method-notation conversion.
 ///
 /// When a function is emitted as `T.m = function(self, ...)` (the Assign-
 /// with-Field-target shape) AND its body uses `self.x` or `self:y()` at
@@ -5611,12 +5634,12 @@ pub(super) fn collapse_if_return_ternary(stmts: &mut Vec<Stat>) {
 ///     `Expr::Function` with `self` as the first parameter AND the body
 ///     references `self` as a receiver at least twice.
 ///
-/// The Local shape (`local f = function(self, ...)`) is not rewritten —
+/// The Local shape (`local f = function(self, ...)`) is not rewritten -
 /// there is no receiver to place before `:m`, so method-sugar doesn't
 /// apply. We still recurse into its body.
 ///
 /// Skipped:
-///   * Index targets (`T[m] = function` — dynamic key)
+///   * Index targets (`T[m] = function` - dynamic key)
 ///   * Anonymous functions (inside an `ExprStat`, argument, etc.)
 ///   * Functions where `self` is not the first param
 ///   * Bodies with fewer than 2 self-receiver uses
@@ -5699,7 +5722,7 @@ pub(super) fn convert_dot_to_method_function(stmts: &mut Vec<Stat>) {
         }
 
         // Consume the Function expression and rewrite as MethodFunction.
-        // Leave `self` in `params[0]` — emit.rs strips the leading param
+        // Leave `self` in `params[0]` - emit.rs strips the leading param
         // when `is_method=true` (see Stat::MethodFunction emission path).
         let func = match stmt {
             Stat::Assign { values, .. } => std::mem::replace(&mut values[0], Expr::Nil),
@@ -5716,7 +5739,7 @@ pub(super) fn convert_dot_to_method_function(stmts: &mut Vec<Stat>) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Phase B0.114 helper — detect name usage as require() argument
+// Phase B0.114 helper - detect name usage as require() argument
 // ═══════════════════════════════════════════════════════════════════
 
 /// Returns true if `name` appears as a direct argument to `require()` in `stmt`.
@@ -5774,7 +5797,7 @@ fn expr_passes_name_to_require(expr: &Expr, name: &str) -> bool {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Phase C2 — FOLD MULTI-RETURN UNPACK into single multi-target assign
+// Phase C2 - FOLD MULTI-RETURN UNPACK into single multi-target assign
 // ═══════════════════════════════════════════════════════════════════
 //
 // Lifts the common pattern produced when a multi-return call's results are
@@ -5798,8 +5821,8 @@ fn expr_passes_name_to_require(expr: &Expr, name: &str) -> bool {
 //   (2) The next N statements (strictly sequential, no intervening
 //       statements) are all single-target / single-value `Assign`s whose
 //       RHS is `Expr::Name(vK)` matching the K-th local name in order.
-//   (3) Each temp `vK` has exactly one read in the entire block — the
-//       corresponding Assign — verified via `count_name_reads_in_stmt`.
+//   (3) Each temp `vK` has exactly one read in the entire block - the
+//       corresponding Assign - verified via `count_name_reads_in_stmt`.
 //
 // Runs AFTER `inline_single_use_temps` so that pass has a chance to
 // operate on its preferred one-to-one patterns first; any surviving
@@ -6011,7 +6034,7 @@ pub(super) fn rename_service_locals(stmts: &mut Vec<Stat>) {
     }
 
     // Collect every local name declared anywhere in this scope (incl. nested
-    // for our collision check — a nested `local Players = ...` would shadow
+    // for our collision check - a nested `local Players = ...` would shadow
     // our rename, which is OK, but we still avoid picking a name that clashes
     // with a same-scope peer).
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -6621,13 +6644,13 @@ fn extract_getservice_classname(expr: &Expr) -> Option<String> {
     //   UserSettings()    / Call { callee: Name("UserSettings"), args: [] }
     //   game.Parent etc.  / Field chain rooted at game
     //
-    // The *class name* argument is what matters for the rename — the
+    // The *class name* argument is what matters for the rename - the
     // receiver is just "some object that exposes GetService". Rejecting
     // non-DataModel receivers was overly cautious: if the method name is
     // literally `GetService` and the argument is a string that's a valid
     // identifier, the local is almost certainly meant to hold the service.
     // False-positive risk: a user-defined :GetService method on an unrelated
-    // class — acceptable collateral given Roblox convention.
+    // class - acceptable collateral given Roblox convention.
     fn is_plausible_getservice_receiver(e: &Expr) -> bool {
         match e {
             Expr::Name(_) => true,
@@ -6846,7 +6869,7 @@ mod c10p_tests {
 
     #[test]
     fn renames_with_call_receiver() {
-        // Phase C10T: `UserSettings():GetService("UserGameSettings")` — the
+        // Phase C10T: `UserSettings():GetService("UserGameSettings")` - the
         // receiver is a Call expression, not a raw Name.
         let mut stmts = vec![Stat::Local {
             names: vec!["service3".to_string()],
@@ -6870,7 +6893,7 @@ mod c10p_tests {
 
     #[test]
     fn renames_with_field_receiver() {
-        // Phase C10T: `game.Parent:GetService("Players")` — Field chain root.
+        // Phase C10T: `game.Parent:GetService("Players")` - Field chain root.
         let mut stmts = vec![Stat::Local {
             names: vec!["service7".to_string()],
             values: vec![Expr::MethodCall {
@@ -6893,7 +6916,7 @@ mod c10p_tests {
 
     #[test]
     fn skips_non_plausible_receiver() {
-        // Number receiver isn't plausibly a DataModel — don't rename.
+        // Number receiver isn't plausibly a DataModel - don't rename.
         let mut stmts = vec![Stat::Local {
             names: vec!["service1".to_string()],
             values: vec![Expr::MethodCall {

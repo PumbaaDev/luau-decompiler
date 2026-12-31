@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
+[package]
+name = "luau-wasm"
+version = "0.4.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["PumbaaDev"]
+repository = "https://github.com/PumbaaDev/luau-decompiler"
+homepage = "https://github.com/PumbaaDev/luau-decompiler"
+publish = false
+description = "wasm32 host ABI behind the luau-decompiler web playground"
+
+# Standalone on purpose: the root workspace excludes this crate, and this empty
+# table stops cargo from searching upwards for one.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+luau-core = { path = "../luau-core" }
+serde_json = "1"
+
+# A standalone workspace does not inherit the root profiles, so both are
+# mirrored here. `panic = "abort"` belongs to the wasm profile only.
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -10,7 +10,7 @@
 //! nothing recorded which binary produced which file.
 //!
 //! So every run gets:
-//!   * its own timestamped folder — nothing is ever written alongside output
+//!   * its own timestamped folder - nothing is ever written alongside output
 //!     from a different build;
 //!   * a `MANIFEST.md` recording the decompiler version, the git commit, the
 //!     opcode-map source, the inputs, and the measured result.
@@ -110,7 +110,7 @@ fn git(args: &[&str]) -> Option<String> {
 /// Create a fresh timestamped run folder under `base`.
 ///
 /// `keep` previous run folders are retained; older ones are removed. Only
-/// folders this tool created (matching `run_<timestamp>`) are ever touched —
+/// folders this tool created (matching `run_<timestamp>`) are ever touched -
 /// an arbitrary directory handed in by the user is never deleted.
 pub fn prepare_run_dir(base: &Path, keep: usize) -> Result<PathBuf> {
     std::fs::create_dir_all(base)?;
@@ -228,7 +228,7 @@ pub fn write_manifest(info: &RunInfo) -> Result<PathBuf> {
         };
         m.push_str("## Semantic check\n\n");
         m.push_str(
-            "Output is checked for defects that are *provably wrong* — code that \
+            "Output is checked for defects that are *provably wrong* - code that \
              would error, or that runs as a different program than the bytecode \
              describes. This is deliberately not a count of marker strings: on \
              2026-08-03 marker counting scored four badly broken files as clean, \
@@ -250,11 +250,11 @@ pub fn write_manifest(info: &RunInfo) -> Result<PathBuf> {
 
         m.push_str("### What the checks mean\n\n");
         m.push_str("| check | meaning |\n|---|---|\n");
-        m.push_str("| `undefined_local` | a name is read or written but never declared — the output errors at runtime. Usually a captured upvalue whose declaration was lost. |\n");
-        m.push_str("| `bodies_dropped` | the chunk has far more protos than the output has functions — function bodies were discarded. |\n");
+        m.push_str("| `undefined_local` | a name is read or written but never declared - the output errors at runtime. Usually a captured upvalue whose declaration was lost. |\n");
+        m.push_str("| `bodies_dropped` | the chunk has far more protos than the output has functions - function bodies were discarded. |\n");
         m.push_str("| `name_body_mismatch` | a function carries a body that identifies itself as a different function, so calling one runs another. |\n");
-        m.push_str("| `discarded_table_write` | a table built in a loop and never read — a table assignment whose target was lost, so every write is thrown away. |\n");
-        m.push_str("| `property_called_as_method` | `script:Parent()` — a property read emitted as a method call, which errors. |\n");
+        m.push_str("| `discarded_table_write` | a table built in a loop and never read - a table assignment whose target was lost, so every write is thrown away. |\n");
+        m.push_str("| `property_called_as_method` | `script:Parent()` - a property read emitted as a method call, which errors. |\n");
         m.push('\n');
     } else {
         m.push_str("## Semantic check\n\nNot run for this batch.\n\n");

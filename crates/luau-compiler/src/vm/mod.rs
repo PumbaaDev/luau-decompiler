@@ -52,7 +52,7 @@ pub struct EncodedProto {
     /// upvalue of parent. Read by the parent when it emits CLOSURE.
     pub upvalue_specs: Vec<(u8, u16)>,
     /// Phase 7B per-proto operand scramble key. Zero means "operands not
-    /// scrambled" — the dispatcher only XORs operand bytes when this is
+    /// scrambled" - the dispatcher only XORs operand bytes when this is
     /// non-zero (saves a few cycles on plain builds).
     pub operand_key: u32,
 }

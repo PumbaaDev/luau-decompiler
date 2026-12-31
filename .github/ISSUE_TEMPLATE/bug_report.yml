@@ -1,0 +1,71 @@
+name: Bug report
+description: A crash, hang or wrong decompiler output
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problem** (crash, out-of-memory or hang from a crafted input)?
+        Do not file it here. Follow the
+        [security policy](https://github.com/PumbaaDev/luau-decompiler/blob/HEAD/SECURITY.md).
+
+        Only attach bytecode or source that you have the right to share.
+
+  - type: input
+    id: luac_size
+    attributes:
+      label: luac file size
+      placeholder: "for example 7.8 KB"
+    validations:
+      required: true
+
+  - type: input
+    id: bytecode_version
+    attributes:
+      label: Luau bytecode version (3 to 14)
+      description: Shown by `luau-decompiler info <file>`.
+      placeholder: "for example 6"
+    validations:
+      required: true
+
+  - type: input
+    id: cli_flags
+    attributes:
+      label: CLI flags used
+      placeholder: "for example decompile script.luac -o out.luau"
+    validations:
+      required: true
+
+  - type: input
+    id: rust_version
+    attributes:
+      label: Rust version
+      description: Output of `rustc --version`, or "prebuilt binary".
+    validations:
+      required: true
+
+  - type: dropdown
+    id: input_source
+    attributes:
+      label: Where does the input come from?
+      options:
+        - game corpus
+        - hand-crafted
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest source or bytecode that shows the problem, plus expected and actual output.
+    validations:
+      required: true
+
+  - type: textarea
+    id: stderr
+    attributes:
+      label: stderr output
+      description: Paste the full error text. Remove local paths and other private details.
+      render: text

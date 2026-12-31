@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Exact-map disassembly dump — census tooling, not a gate.
+//! Exact-map disassembly dump - census tooling, not a gate.
 //!
 //! `disassemble --opmap` consults only the pooled store, so with no store it
 //! infers a partial map and the listing lies. This dump applies the SAME
@@ -70,7 +70,7 @@ fn dump_exact_disasm() {
         }
         let body = luau_core::disasm::disassemble(&chunk, true);
         let text = format!(
-            "; census exact-map disasm — db entry \"{}\", applied verbatim\n{}",
+            "; census exact-map disasm - db entry \"{}\", applied verbatim\n{}",
             id, body
         );
         std::fs::write(Path::new(&outdir).join(format!("{}.dis", stem)), text).expect("write");

@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.45A — exercise the refined `inline_single_use_temps`
+//! Phase B0.45A - exercise the refined `inline_single_use_temps`
 //! with its helpers `is_pure_expr`, `expr_contains_call`,
 //! `stmt_has_observable_side_effect`, `read_is_inside_loop`, and
 //! `stmts_reassign_name`.
@@ -19,7 +19,7 @@
 //! Negative cases (must NOT inline):
 //!   5. Call RHS with intervening side-effect stmt between def and use.
 //!   6. Call RHS whose read is inside a loop body (re-evaluation).
-//!   7. Multi-read (count >= 2) — preserved B0.11 Shape-N guard.
+//!   7. Multi-read (count >= 2) - preserved B0.11 Shape-N guard.
 //!   8. Pure Name RHS whose source name is reassigned between def
 //!      and use (snapshot semantics would change).
 //!   9. Multi-value assignment (tuple `local a, b = pcall(f)`).
@@ -310,7 +310,7 @@ fn b045a_pure_rhs_still_inlines_into_loop_body() {
     //     use(v1)
     // end
     //
-    // Pure literal is safe to duplicate — inlining is OK.
+    // Pure literal is safe to duplicate - inlining is OK.
     let mut stmts = vec![
         local("v1", num(42.0)),
         Stat::NumericFor {
@@ -439,7 +439,7 @@ fn b045a_table_literal_still_not_inlined() {
     // t.x = 1       -- assigns to target derived from t
     // return t
     //
-    // Table identity matters — must not inline the fresh constructor.
+    // Table identity matters - must not inline the fresh constructor.
     let mut stmts = vec![
         local("t", Expr::Table { fields: vec![] }),
         Stat::Assign {
@@ -506,7 +506,7 @@ fn b045a_impure_field_blocked_by_intervening_call() {
     //
     // Although t.x is a pure Field expression, we are more
     // conservative when intervening code may call arbitrary
-    // code — actually, t.x is pure in the simple sense so our
+    // code - actually, t.x is pure in the simple sense so our
     // logic DOES inline it.  We document the decision.
     //
     // Tightened 1 Nov 2026: the old policy inlined the read across the

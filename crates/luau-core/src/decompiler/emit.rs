@@ -4,8 +4,46 @@
 //! Emit AST nodes as Luau source code with proper indentation.
 
 use crate::ast::*;
+use crate::limits;
 
 const INDENT: &str = "    ";
+
+/// Printed for an expression past the nesting cap. It is valid Luau, and it
+/// carries the `-- [DEPTH CAP]` text that hosts look for.
+const EXPR_DEPTH_CAPPED: &str = "(nil --[==[ -- [DEPTH CAP] nesting limit reached ]==])";
+
+thread_local! {
+    /// Expression levels being rendered on this thread. `depth` is the indent
+    /// and only grows at a block, so alone it does not bound the recursion of
+    /// [`emit_expr`]; the two together do.
+    static EXPR_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`emit_expr`] recursion, released on drop.
+struct ExprLevel;
+
+impl ExprLevel {
+    /// Enter one level and return the number of levels already open.
+    fn enter() -> (Self, usize) {
+        let open = EXPR_NESTING.with(|n| n.replace(n.get() + 1));
+        (ExprLevel, open)
+    }
+}
+
+impl Drop for ExprLevel {
+    fn drop(&mut self) {
+        let _ = EXPR_NESTING.try_with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// The start of `text`, at most `max` bytes, cut on a char boundary.
+fn cut(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 /// Emit a block of statements
 pub fn emit_block(out: &mut String, stmts: &[Stat], depth: usize) {
@@ -160,6 +198,12 @@ fn indent(out: &mut String, depth: usize) {
 }
 
 fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
+    // Nesting cap: a deeply nested input must degrade, not stack-overflow.
+    // Statements inside function expressions count the expression levels too.
+    if depth + EXPR_NESTING.with(std::cell::Cell::get) >= limits::current_limits().max_emit_depth {
+        out.push_str("-- [DEPTH CAP] nesting limit reached\n");
+        return;
+    }
     match stmt {
         Stat::Local { names, values } => {
             // Phase B0.108: single-name local with non-truthy ternary →
@@ -242,7 +286,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
         }
 
         Stat::Assign { targets, values } => {
-            // B0.111: final safety net — reject assignments whose emitted
+            // B0.111: final safety net - reject assignments whose emitted
             // target is not a valid Luau lvalue.  Post-passes like table
             // reconstruction can inline definitions into targets, creating
             // forms like `(expr + {table})[k] = v` that aren't syntactically
@@ -274,18 +318,9 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                             || probe.starts_with('\'')))
                 {
                     indent(out, depth);
-                    let trunc = if probe.len() > 80 {
-                        &probe[..80]
-                    } else {
-                        &probe
-                    };
+                    let trunc = cut(&probe, 80);
                     let val_str = if values.len() == 1 {
-                        let v = emit_expr(&values[0], 0);
-                        if v.len() > 80 {
-                            v[..80].to_string()
-                        } else {
-                            v
-                        }
+                        cut(&emit_expr(&values[0], 0), 80).to_string()
                     } else {
                         "...".to_string()
                     };
@@ -326,7 +361,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                 }
             }
             indent(out, depth);
-            // Phase B0.98: compound assignment — x = x + 1 → x += 1
+            // Phase B0.98: compound assignment - x = x + 1 → x += 1
             let emitted_compound = if targets.len() == 1 && values.len() == 1 {
                 if let Expr::BinOp { left, op, right } = &values[0] {
                     // Phase B0.103: only emit compound ops that Luau supports.
@@ -342,7 +377,14 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                         BinOp::Concat => Some("..="),
                         _ => None,
                     };
-                    if let Some(cop) = compound_op {
+                    // Only a name, field or index can print like the target;
+                    // rendering anything else just to compare would render a
+                    // nested closure twice per level.
+                    let comparable = matches!(
+                        left.as_ref(),
+                        Expr::Name(_) | Expr::Field { .. } | Expr::Index { .. }
+                    );
+                    if let Some(cop) = compound_op.filter(|_| comparable) {
                         let target_str = emit_expr(&targets[0], depth);
                         let left_str = emit_expr(left, depth);
                         if target_str == left_str {
@@ -545,7 +587,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
         }
 
         // Phase B0.52P10: `local function NAME(params) ... end`.
-        // We only accept `func` being an `Expr::Function` — any other shape
+        // We only accept `func` being an `Expr::Function` - any other shape
         // is a lifter bug; defensively fall back to the assign-form rather
         // than crashing.
         Stat::LocalFunction { name, func } => {
@@ -574,7 +616,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
 
         // Phase B0.52P10: `function obj:method(params) ... end` shorthand.
         // When `is_method` is true we expect `self` to be the FIRST formal
-        // parameter of the underlying `Expr::Function` — we strip it so the
+        // parameter of the underlying `Expr::Function` - we strip it so the
         // rendered source matches the idiomatic `:method` sugar.  When
         // false we render as `function obj.method(params) ... end`.
         Stat::MethodFunction {
@@ -600,7 +642,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                 // For `:method` sugar, skip a leading implicit `self` param
                 // if present.  If the lifter produced method-function shape
                 // but didn't include self as first param, we still render
-                // the remaining params verbatim — this is defensive.
+                // the remaining params verbatim - this is defensive.
                 let params_slice: &[String] = if *is_method && !params.is_empty() {
                     &params[1..]
                 } else {
@@ -642,12 +684,20 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
 }
 
 pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
+    // Nesting cap: same ladder as emit_stat, for the expression tree. The
+    // recursive calls below hand `depth` on unchanged because it is also the
+    // indent; the levels they add are counted here.
+    let (_level, open) = ExprLevel::enter();
+    if depth + open >= limits::current_limits().max_emit_depth {
+        return EXPR_DEPTH_CAPPED.to_string();
+    }
     match expr {
         Expr::Nil => "nil".to_string(),
         Expr::Bool(b) => b.to_string(),
         Expr::Number(n) => emit_number(*n),
         Expr::String(s) => emit_string(s),
         Expr::Varargs => "...".to_string(),
+        Expr::Interp(parts) => emit_interp(parts, depth),
         Expr::Name(n) => {
             // Defence-in-depth: if the name is not a valid identifier, it's a
             // data string that leaked through the lifter as Expr::Name. Emit it
@@ -700,7 +750,7 @@ pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
         Expr::BinOp { left, op, right } => {
             // Phase B0.103: bitwise operators must emit as bit32.* function calls
             // for Luau compatibility. Roblox Luau doesn't support C-style `&`,
-            // `|`, `~`, `<<`, `>>` operator syntax — these parse as invalid tokens.
+            // `|`, `~`, `<<`, `>>` operator syntax - these parse as invalid tokens.
             // The VM has native BAND/BOR/etc opcodes but the source must use the
             // bit32 library.
             match op {
@@ -742,7 +792,7 @@ pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
             // known identifier, this is a lifter quirk where an upvalue-inferred
             // name (B0.43B) got materialized as an Expr::String and then a Bnot
             // opcode was applied.  Bitwise-NOT on a string literal is a hard
-            // runtime error in Luau — it cannot possibly be what the source
+            // runtime error in Luau - it cannot possibly be what the source
             // said.  Strip the BNot and emit the string as a bare identifier.
             if let (UnOp::BNot, Expr::String(s)) = (op, operand.as_ref()) {
                 if crate::decompiler::is_valid_luau_identifier(s) {
@@ -758,7 +808,7 @@ pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
                 UnOp::Not => matches!(operand.as_ref(), Expr::BinOp { .. }),
                 // `#<binop>` needs parens: `#a .. b` != `#(a .. b)`.
                 UnOp::Length => matches!(operand.as_ref(), Expr::BinOp { .. }),
-                // `~<binop>` is unambiguous in Luau bitwise context — no parens needed.
+                // `~<binop>` is unambiguous in Luau bitwise context - no parens needed.
                 UnOp::BNot => false,
             };
             let operand_str = if needs_parens {
@@ -771,7 +821,9 @@ pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
                 UnOp::Negate => format!("-{}", operand_str),
                 UnOp::Length => format!("#{}", operand_str),
                 // Phase B0.103: BNot emits as bit32.bnot() for Luau compatibility.
-                UnOp::BNot => format!("bit32.bnot({})", emit_expr(operand, depth)),
+                // Reuses `operand_str` (never parenthesised for BNot):
+                // rendering the operand again doubled the work per level.
+                UnOp::BNot => format!("bit32.bnot({})", operand_str),
             }
         }
 
@@ -943,7 +995,7 @@ pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
             }
         }
 
-        // Phase B0.52P10: ternary expression — pick the cleanest safe form.
+        // Phase B0.52P10: ternary expression - pick the cleanest safe form.
         //
         // `cond and a or b` is the classical Lua ternary pattern.  It only
         // produces `a` when BOTH `cond` is truthy AND `a` is truthy; if `a`
@@ -955,7 +1007,7 @@ pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
         //
         // The emitted expression is wrapped in parentheses when embedded in
         // a larger expression where the precedence/associativity would
-        // otherwise parse ambiguously — but at the top level we prefer the
+        // otherwise parse ambiguously - but at the top level we prefer the
         // minimal flat form.  We delegate the parenthesisation decision to
         // `emit_prefix_expr` via the existing needs_parens rules (Ternary
         // is added to that list below).
@@ -970,7 +1022,7 @@ pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
             // Always use `cond and a or b` form.  When then_expr is provably
             // truthy this is semantically correct.  When not (e.g., Name,
             // Call results), `cond and a or b` can differ from the true
-            // ternary when `a` evaluates to nil/false at runtime — but this
+            // ternary when `a` evaluates to nil/false at runtime - but this
             // is the best we can do without if-expression support in the
             // validator.  Return-statement ternaries get special expansion
             // in the Stat::Return handler instead.
@@ -1047,11 +1099,11 @@ fn exact_bool_arm_ternary(cond: &Expr, then_expr: &Expr, else_expr: &Expr) -> Op
 /// `if cond then a else b` form.
 ///
 /// In Lua/Luau semantics, ONLY `false` and `nil` are falsy.  Everything
-/// else — including 0, "", NaN — is truthy.  We return `true` for shapes
+/// else - including 0, "", NaN - is truthy.  We return `true` for shapes
 /// that CANNOT be `false` or `nil`:
 ///  - `true` literal
-///  - numeric literals (incl. 0, NaN — all truthy in Lua)
-///  - string literals (incl. "" — truthy in Lua)
+///  - numeric literals (incl. 0, NaN - all truthy in Lua)
+///  - string literals (incl. "" - truthy in Lua)
 ///  - table literals (always truthy)
 ///  - function literals (always truthy)
 ///  - vector literals (always truthy)
@@ -1134,7 +1186,7 @@ fn emit_number_with(n: f64, decimal_small: bool) -> String {
     let as_i64 = n as i64;
     if n == as_i64 as f64 && n.abs() <= 9_007_199_254_740_992.0 {
         // Heuristic: positive integers that look like bitmasks render as hex
-        // for readability — power-of-two flags, low/high anchored masks, and
+        // for readability - power-of-two flags, low/high anchored masks, and
         // sparse bit patterns.  Conservative: ordinary numbers stay decimal.
         let hex_floor = if decimal_small { DECIMAL_SMALL_MAX } else { 8 };
         if as_i64 > hex_floor && as_i64 <= u32::MAX as i64 {
@@ -1149,7 +1201,7 @@ fn emit_number_with(n: f64, decimal_small: bool) -> String {
     // enough decimal digits so that parsing the string back yields the exact
     // same f64 value).  This avoids silent precision loss from Display.
     let s = format!("{:?}", n);
-    // Rust Debug may emit e.g. "1.5e-10" which Luau accepts, or "0.3" —
+    // Rust Debug may emit e.g. "1.5e-10" which Luau accepts, or "0.3" -
     // both are fine.  However it always includes a decimal point or 'e',
     // so there is no risk of confusion with an integer literal.
     s
@@ -1164,34 +1216,34 @@ fn emit_number_with(n: f64, decimal_small: bool) -> String {
 ///   - powers of two >= 16
 ///   - low-anchored full masks (0xFF, 0xFFFF, 0xFFFFFFFF)
 ///   - high-anchored masks (0xFF00, 0xFF000000, etc.)
-///   - sparse bit patterns (<= 4 bits set) for VALUES >= 256 only —
+///   - sparse bit patterns (<= 4 bits set) for VALUES >= 256 only -
 ///     small sparse values like 10 = 0b1010 are usually counts, not flags.
 ///
 /// Defense-in-depth: every branch below requires `u >= 16`.  Even if a
 /// future caller forgets the outer guard, small values are pinned to
 /// decimal output.  The `>= 16` floor also rules out 12 (= 0xC, would
 /// otherwise hit the high-anchored-mask branch), 14 (= 0xE, high-anchor),
-/// and 15 (= 0xF, low-anchor) — all should be decimal per spec.
+/// and 15 (= 0xF, low-anchor) - all should be decimal per spec.
 fn looks_like_bitmask(u: u32) -> bool {
-    // Small values are NEVER hex — counts/indices/sizes dominate this range.
+    // Small values are NEVER hex - counts/indices/sizes dominate this range.
     // This is a hard floor applied to every branch below.  16 = 0x10 is the
     // smallest value worth rendering as hex (first two-hex-digit literal).
     if u < 16 {
         return false;
     }
-    // Power of two — classic single-flag mask.  Smallest power-of-two we
+    // Power of two - classic single-flag mask.  Smallest power-of-two we
     // accept is 16 (u >= 16 above rules out 1, 2, 4, 8).
     if u.is_power_of_two() {
         return true;
     }
-    // Low-anchored full mask: 0x...FF style — checked_add prevents overflow.
+    // Low-anchored full mask: 0x...FF style - checked_add prevents overflow.
     // u >= 16 above rules out 3, 7, 15 (which are also `(2^k) - 1` shapes).
     if let Some(plus_one) = u.checked_add(1) {
         if plus_one.is_power_of_two() {
             return true;
         }
     } else {
-        // u == u32::MAX (== 0xFFFFFFFF) — definitely a mask.
+        // u == u32::MAX (== 0xFFFFFFFF) - definitely a mask.
         return true;
     }
     // High-anchored mask: 0xFF00, 0xFFFF0000, 0xFF000000 etc.  The trailing
@@ -1206,9 +1258,9 @@ fn looks_like_bitmask(u: u32) -> bool {
             }
         }
     }
-    // Sparse bit pattern — at most 4 bits set, likely a flag combination.
+    // Sparse bit pattern - at most 4 bits set, likely a flag combination.
     // Restricted to values >= 256 so that small "ordinary" numbers
-    // (10, 12, 100, 1000) stay decimal — they happen to have few bits set
+    // (10, 12, 100, 1000) stay decimal - they happen to have few bits set
     // but are clearly not bitmasks in practice.
     if u >= 256 && u.count_ones() <= 4 {
         return true;
@@ -1276,6 +1328,41 @@ fn emit_string(s: &str) -> String {
 
 /// True when `e` is a `Name` or `Name.Name...` path, the only receiver shapes
 /// the `function a.b.c()` statement accepts.
+/// Emit a backtick string. A hole starting with `{` needs a space, because
+/// `{{` is a syntax error in Luau.
+fn emit_interp(parts: &[InterpPart], depth: usize) -> String {
+    let mut out = String::from("`");
+    for part in parts {
+        match part {
+            InterpPart::Lit(text) => {
+                for b in text.bytes() {
+                    match b {
+                        b'\\' => out.push_str("\\\\"),
+                        b'`' => out.push_str("\\`"),
+                        b'{' => out.push_str("\\{"),
+                        b'\n' => out.push_str("\\n"),
+                        b'\r' => out.push_str("\\r"),
+                        b'\t' => out.push_str("\\t"),
+                        b if b < 0x20 || b >= 0x7f => out.push_str(&format!("\\{:03}", b)),
+                        b => out.push(b as char),
+                    }
+                }
+            }
+            InterpPart::Value(value) => {
+                let code = emit_expr(value, depth);
+                out.push('{');
+                if code.starts_with('{') {
+                    out.push(' ');
+                }
+                out.push_str(&code);
+                out.push('}');
+            }
+        }
+    }
+    out.push('`');
+    out
+}
+
 fn is_function_name_path(e: &Expr) -> bool {
     match e {
         Expr::Name(n) => is_valid_identifier(n),
@@ -1290,7 +1377,7 @@ fn is_function_name_path(e: &Expr) -> bool {
 /// etc., picking the shortest level that doesn't appear inside).  Returns
 /// `None` if long-string form is unsuitable for this content.
 fn try_emit_long_string(s: &str) -> Option<String> {
-    // Skip if leading newline — Luau long-string syntax eats a leading `\n`.
+    // Skip if leading newline - Luau long-string syntax eats a leading `\n`.
     if s.starts_with('\n') {
         return None;
     }
@@ -1327,14 +1414,14 @@ fn try_emit_long_string(s: &str) -> Option<String> {
             return Some(format!("[{}[{}]{}]", eq, s, eq));
         }
     }
-    // Couldn't find a free delimiter level — fall back to quoted form.
+    // Couldn't find a free delimiter level - fall back to quoted form.
     None
 }
 
 /// Returns true if `name` is a valid Luau identifier that can be used bare
 /// in dot-access or as a plain table key (starts with letter/underscore,
 /// contains only alphanumeric/underscore, and is not a reserved word).
-fn is_valid_identifier(name: &str) -> bool {
+pub(crate) fn is_valid_identifier(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -1370,7 +1457,7 @@ fn is_valid_identifier(name: &str) -> bool {
             | "true"
             | "until"
             | "while" // NOTE: `type` and `export` are CONTEXTUAL keywords in Luau, not
-                      // reserved words — `local type = 5` and `t.export` are both legal.
+                      // reserved words - `local type = 5` and `t.export` are both legal.
                       // Listing them here turned the stdlib global `type` into the string
                       // literal `("type")`, which is not callable.
     )
@@ -1393,6 +1480,7 @@ fn emit_prefix_expr(expr: &Expr, depth: usize) -> String {
         | Expr::UnOp { .. }
         | Expr::Varargs
         | Expr::Vector(..)
+        | Expr::Interp(_)
         | Expr::Ternary { .. } => true,
         // Non-identifier names are emitted as quoted strings by emit_expr,
         // so they need parens in prefix position (e.g., ("string"):Method()).
@@ -1419,23 +1507,23 @@ fn emit_expr_with_parens(
             let parent_prec = parent.precedence();
             let parent_right_assoc = matches!(parent, BinOp::Pow | BinOp::Concat);
             let needs_parens = if child_prec < parent_prec {
-                // Strictly lower precedence — always parenthesize.
+                // Strictly lower precedence - always parenthesize.
                 true
             } else if child_prec == parent_prec {
-                // Equal precedence — depends on associativity of the parent.
+                // Equal precedence - depends on associativity of the parent.
                 // RIGHT-associative parent (^, ..): wrap LEFT operand only.
                 //   `a^b^c` = `a^(b^c)`, so `(a^b)^c` needs parens on left;
-                //   `a^(b^c)` does NOT — emit as `a^b^c` flat.
+                //   `a^(b^c)` does NOT - emit as `a^b^c` flat.
                 // LEFT-associative parent (everything else): wrap RIGHT only.
                 //   `a-b-c` = `(a-b)-c`, so `a-(b-c)` needs parens on right;
-                //   `(a-b)-c` does NOT — emit as `a-b-c` flat.
+                //   `(a-b)-c` does NOT - emit as `a-b-c` flat.
                 if parent_right_assoc {
                     is_left
                 } else {
                     !is_left
                 }
             } else {
-                // Strictly higher precedence — never need parens.
+                // Strictly higher precedence - never need parens.
                 false
             };
             if needs_parens {
@@ -1535,7 +1623,7 @@ mod tests {
     #[test]
     fn hex_emits_for_low_anchored_full_mask() {
         // p11_w28: the legacy heuristic (LUAU_HEX_SMALL), now off by default.
-        // 0xFF, 0xFFFF, 0xFFFFFFFF — classic masks
+        // 0xFF, 0xFFFF, 0xFFFFFFFF - classic masks
         assert_eq!(emit_number_with(255.0, false), "0xFF");
         assert_eq!(emit_number_with(65535.0, false), "0xFFFF");
         assert_eq!(emit_number_with(4294967295.0, false), "0xFFFFFFFF");
@@ -1559,7 +1647,7 @@ mod tests {
         // Below the >= 256 threshold, sparse small values stay decimal:
         // 0x88 = 136 has 2 bits set BUT < 256 → decimal (could be a count)
         assert_eq!(emit_number_with(136.0, false), "136");
-        // 10 (existing lifter test value) — sparse but small, stays decimal
+        // 10 (existing lifter test value) - sparse but small, stays decimal
         assert_eq!(emit_number_with(10.0, false), "10");
     }
 
@@ -1577,7 +1665,7 @@ mod tests {
         assert_eq!(emit_number(0.0), "0");
     }
 
-    // B0.44C — pin down small-value-stays-decimal for every value 0..=8.
+    // B0.44C - pin down small-value-stays-decimal for every value 0..=8.
     // Previously corpus showed values 0-8 slipping through as 0x00-0x08 via
     // sparse/power-of-two/low-mask branches.  The `u <= 8 => false` floor
     // inside looks_like_bitmask plus the outer caller guard guarantee that
@@ -1591,7 +1679,7 @@ mod tests {
 
     #[test]
     fn hex_never_fires_for_small_powers_of_two() {
-        // 1, 2, 4, 8 are powers of two — must stay decimal despite shape.
+        // 1, 2, 4, 8 are powers of two - must stay decimal despite shape.
         assert_eq!(emit_number(1.0), "1");
         assert_eq!(emit_number(2.0), "2");
         assert_eq!(emit_number(4.0), "4");
@@ -1638,13 +1726,13 @@ mod tests {
 
     #[test]
     fn looks_like_bitmask_rejects_small_values_directly() {
-        // Direct unit-test of the heuristic — every value 0..=8 must
+        // Direct unit-test of the heuristic - every value 0..=8 must
         // return false from every branch.  Defense-in-depth check so
         // future refactors don't silently reintroduce the over-fire.
         for u in 0_u32..=8 {
             assert!(
                 !looks_like_bitmask(u),
-                "looks_like_bitmask({u}) returned true — must be false for small values"
+                "looks_like_bitmask({u}) returned true - must be false for small values"
             );
         }
         // But 16 (first legal power-of-two) should still fire:
@@ -1653,7 +1741,7 @@ mod tests {
         for u in 9_u32..=15 {
             assert!(
                 !looks_like_bitmask(u),
-                "looks_like_bitmask({u}) fires — values 9..=15 should stay decimal"
+                "looks_like_bitmask({u}) fires - values 9..=15 should stay decimal"
             );
         }
     }
@@ -1667,7 +1755,7 @@ mod tests {
         assert_eq!(emit_number(-1.0), "-1");
         assert_eq!(emit_number(-100.0), "-100");
         assert_eq!(emit_number(-1000.0), "-1000");
-        // Negative bitmask-shaped values — must still stay decimal
+        // Negative bitmask-shaped values - must still stay decimal
         assert_eq!(emit_number(-255.0), "-255");
         assert_eq!(emit_number(-4096.0), "-4096");
         for v in [-1.0_f64, -100.0, -1000.0, -255.0, -4096.0] {
@@ -1677,7 +1765,7 @@ mod tests {
                 emit_number(v)
             );
         }
-        // Floats stay decimal — must contain '.' or 'e'
+        // Floats stay decimal - must contain '.' or 'e'
         let s = emit_number(1.5);
         assert!(s.contains('.') || s.contains('e'));
         let s2 = emit_number(0.5);
@@ -1688,7 +1776,7 @@ mod tests {
     fn hex_handles_u32_max_without_overflow() {
         // u32::MAX must not panic on (u + 1) overflow
         assert_eq!(emit_number(u32::MAX as f64), "0xFFFFFFFF");
-        // Above u32 — fall back to decimal (not a u32 mask)
+        // Above u32 - fall back to decimal (not a u32 mask)
         let big = (u32::MAX as f64) + 1.0;
         assert_eq!(emit_number(big), "4294967296");
     }
@@ -1761,7 +1849,7 @@ x]",
     fn long_string_skipped_for_short_clean_strings() {
         // Plain short string stays quoted
         assert_eq!(emit_string("hello"), "\"hello\"");
-        // One backslash, no newline — stays quoted
+        // One backslash, no newline - stays quoted
         let out = emit_string("a\\b");
         assert!(out.starts_with('"'));
     }
@@ -1803,7 +1891,7 @@ x]",
 
     #[test]
     fn paren_sub_left_assoc_keeps_right_parens() {
-        // a-(b-c) MUST keep parens — left-assoc, equal-prec on right
+        // a-(b-c) MUST keep parens - left-assoc, equal-prec on right
         let e = binop(
             name("a"),
             BinOp::Sub,
@@ -1825,7 +1913,7 @@ x]",
 
     #[test]
     fn paren_lower_prec_child_keeps_parens() {
-        // (a + b) * c — `+` has lower prec than `*`
+        // (a + b) * c - `+` has lower prec than `*`
         let e = binop(
             binop(name("a"), BinOp::Add, name("b")),
             BinOp::Mul,
@@ -1843,7 +1931,7 @@ x]",
 
     #[test]
     fn paren_higher_prec_child_no_parens() {
-        // a + b * c — `*` has higher prec
+        // a + b * c - `*` has higher prec
         let e = binop(
             name("a"),
             BinOp::Add,
@@ -1872,7 +1960,7 @@ x]",
 
     #[test]
     fn paren_add_left_assoc_right_grouping_keeps_parens() {
-        // a + (b + c) — left-assoc, equal-prec on right needs parens
+        // a + (b + c) - left-assoc, equal-prec on right needs parens
         let e = binop(
             name("a"),
             BinOp::Add,
@@ -1883,7 +1971,7 @@ x]",
 
     #[test]
     fn paren_concat_left_grouping_keeps_parens() {
-        // (a..b)..c — right-assoc parent, equal-prec on left needs parens
+        // (a..b)..c - right-assoc parent, equal-prec on left needs parens
         let e = binop(
             binop(name("a"), BinOp::Concat, name("b")),
             BinOp::Concat,
@@ -1968,7 +2056,7 @@ x]",
 
     #[test]
     fn method_function_emits_colon_shorthand() {
-        // function Obj:method(a) end  — `self` is implicit first param
+        // function Obj:method(a) end  - `self` is implicit first param
         let s = Stat::MethodFunction {
             receiver: name("Obj"),
             method: "method".to_string(),
@@ -2204,7 +2292,7 @@ until ready
 
     #[test]
     fn method_function_emits_dot_shorthand() {
-        // function Obj.method(a) end  — no `self` param
+        // function Obj.method(a) end  - no `self` param
         let s = Stat::MethodFunction {
             receiver: name("Obj"),
             method: "method".to_string(),
@@ -2217,7 +2305,7 @@ until ready
 
     #[test]
     fn method_function_with_field_receiver() {
-        // function M.Class:init() end — receiver is a field expr
+        // function M.Class:init() end - receiver is a field expr
         let s = Stat::MethodFunction {
             receiver: Expr::Field {
                 object: Box::new(name("M")),
@@ -2278,7 +2366,7 @@ until ready
 
     #[test]
     fn ternary_uses_and_or_form_when_then_is_provably_truthy() {
-        // cond and "yes" or "no"  — "yes" is a string literal (truthy)
+        // cond and "yes" or "no"  - "yes" is a string literal (truthy)
         let e = Expr::Ternary {
             cond: Box::new(name("cond")),
             then_expr: Box::new(Expr::String("yes".to_string())),
@@ -2289,7 +2377,7 @@ until ready
 
     #[test]
     fn ternary_uses_and_or_form_for_table_then() {
-        // cond and {1,2} or {} — table literal is always truthy
+        // cond and {1,2} or {} - table literal is always truthy
         let e = Expr::Ternary {
             cond: Box::new(name("cond")),
             then_expr: Box::new(Expr::Table {
@@ -2310,7 +2398,7 @@ until ready
     fn ternary_uses_and_or_for_non_truthy_then() {
         // Phase B0.107: always use and/or form since full_moon doesn't
         // support if-expressions.  x is Name (not provably truthy) but
-        // we use and/or anyway — return-statement ternaries get expanded
+        // we use and/or anyway - return-statement ternaries get expanded
         // to if-statement form in the Stat::Return handler.
         let e = Expr::Ternary {
             cond: Box::new(name("cond")),
@@ -2348,7 +2436,7 @@ until ready
 
     #[test]
     fn ternary_uses_and_or_for_number_then() {
-        // In Lua 0 is truthy — numeric literal is always safe
+        // In Lua 0 is truthy - numeric literal is always safe
         let e = Expr::Ternary {
             cond: Box::new(name("cond")),
             then_expr: Box::new(Expr::Number(0.0)),
@@ -2359,7 +2447,7 @@ until ready
 
     #[test]
     fn ternary_parenthesised_when_used_as_prefix() {
-        // (cond and "a" or "b").field  — ternary in prefix position
+        // (cond and "a" or "b").field  - ternary in prefix position
         let t = Expr::Ternary {
             cond: Box::new(name("cond")),
             then_expr: Box::new(Expr::String("a".to_string())),
@@ -2389,7 +2477,7 @@ until ready
 
     #[test]
     fn backcompat_assign_to_method_slot_still_works() {
-        // Obj.method = function(self) end — old shape without MethodFunction
+        // Obj.method = function(self) end - old shape without MethodFunction
         let s = Stat::Assign {
             targets: vec![Expr::Field {
                 object: Box::new(name("Obj")),
@@ -2403,7 +2491,7 @@ until ready
 
     #[test]
     fn backcompat_short_circuit_stays_binop() {
-        // Explicit a and b written via BinOp must still work — Ternary is
+        // Explicit a and b written via BinOp must still work - Ternary is
         // opt-in only.
         let e = binop(name("cond"), BinOp::And, name("a"));
         assert_eq!(emit_expr(&e, 0), "cond and a");
@@ -2525,7 +2613,7 @@ until ready
 
     #[test]
     fn return_ternary_truthy_stays_inline() {
-        // return cond and "yes" or "no" — string is provably truthy
+        // return cond and "yes" or "no" - string is provably truthy
         let stmts = vec![Stat::Return {
             values: vec![Expr::Ternary {
                 cond: Box::new(name("cond")),
@@ -2560,7 +2648,7 @@ until ready
 
     #[test]
     fn local_ternary_truthy_stays_inline() {
-        // Phase B0.108: local x = cond and "yes" or "no" — provably truthy
+        // Phase B0.108: local x = cond and "yes" or "no" - provably truthy
         let stmts = vec![Stat::Local {
             names: vec!["x".to_string()],
             values: vec![Expr::Ternary {
@@ -2593,7 +2681,7 @@ until ready
 
     #[test]
     fn assign_ternary_truthy_stays_inline() {
-        // Phase B0.108: x = cond and 42 or 0 — number is provably truthy
+        // Phase B0.108: x = cond and 42 or 0 - number is provably truthy
         let stmts = vec![Stat::Assign {
             targets: vec![name("x")],
             values: vec![Expr::Ternary {
@@ -2936,7 +3024,7 @@ until ready
 
     #[test]
     fn b098_no_compound_when_lhs_differs() {
-        // x = y + 1  (target x ≠ left y) — normal assignment
+        // x = y + 1  (target x ≠ left y) - normal assignment
         let s = Stat::Assign {
             targets: vec![name("x")],
             values: vec![binop(name("y"), BinOp::Add, Expr::Number(1.0))],
@@ -2946,7 +3034,7 @@ until ready
 
     #[test]
     fn b098_no_compound_for_comparison_ops() {
-        // x = x == y — comparison, no compound form
+        // x = x == y - comparison, no compound form
         let s = Stat::Assign {
             targets: vec![name("x")],
             values: vec![binop(name("x"), BinOp::Eq, name("y"))],
@@ -2956,7 +3044,7 @@ until ready
 
     #[test]
     fn b098_no_compound_for_logical_ops() {
-        // x = x and y — logical, no compound form
+        // x = x and y - logical, no compound form
         let s = Stat::Assign {
             targets: vec![name("x")],
             values: vec![binop(name("x"), BinOp::And, name("y"))],
@@ -2966,7 +3054,7 @@ until ready
 
     #[test]
     fn b098_no_compound_for_multi_assign() {
-        // x, y = x + 1, y + 1 — multi-assignment stays normal
+        // x, y = x + 1, y + 1 - multi-assignment stays normal
         let s = Stat::Assign {
             targets: vec![name("x"), name("y")],
             values: vec![
@@ -2979,7 +3067,7 @@ until ready
 
     #[test]
     fn b098_no_compound_for_non_binop_value() {
-        // x = f() — value is a call, not a binop
+        // x = f() - value is a call, not a binop
         let s = Stat::Assign {
             targets: vec![name("x")],
             values: vec![Expr::Call {
@@ -2990,3 +3078,75 @@ until ready
         assert_eq!(emit_stmt_str(&s), "x = f()\n");
     }
 }
+
+#[cfg(test)]
+mod depth_cap_tests {
+    use super::*;
+
+    fn tower(levels: usize, wrap: impl Fn(Expr) -> Expr) -> Expr {
+        (0..levels).fold(Expr::Name("x".to_string()), |e, _| wrap(e))
+    }
+
+    fn with_cap<T>(cap: usize, f: impl FnOnce() -> T) -> T {
+        let caps = limits::DecodeLimits {
+            max_emit_depth: cap,
+            ..limits::DecodeLimits::default()
+        };
+        limits::with_limits(caps, f)
+    }
+
+    #[test]
+    fn every_recursive_shape_stops_at_the_cap() {
+        let paren = |e: Expr| Expr::Paren(Box::new(e));
+        let field = |e: Expr| Expr::Field {
+            object: Box::new(e),
+            field: "f".to_string(),
+        };
+        let call = |e: Expr| Expr::Call {
+            func: Box::new(Expr::Name("f".to_string())),
+            args: vec![e],
+        };
+        let method = |e: Expr| Expr::MethodCall {
+            object: Box::new(e),
+            method: "m".to_string(),
+            args: Vec::new(),
+        };
+        let binop = |e: Expr| Expr::BinOp {
+            left: Box::new(e),
+            op: BinOp::Add,
+            right: Box::new(Expr::Number(1.0)),
+        };
+        for wrap in [&paren as &dyn Fn(Expr) -> Expr, &field, &call, &method, &binop] {
+            let e = tower(64, wrap);
+            let capped = with_cap(16, || emit_expr(&e, 0));
+            assert!(capped.contains("[DEPTH CAP]"), "{capped}");
+            let whole = with_cap(4096, || emit_expr(&e, 0));
+            assert!(!whole.contains("[DEPTH CAP]"), "{whole}");
+        }
+        // The counter is released: a later render starts from zero.
+        assert_eq!(EXPR_NESTING.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn nesting_does_not_change_the_indent_of_a_function_argument() {
+        let e = Expr::Call {
+            func: Box::new(Expr::Name("f".to_string())),
+            args: vec![Expr::Function {
+                params: Vec::new(),
+                is_vararg: false,
+                body: vec![Stat::Break],
+            }],
+        };
+        assert_eq!(emit_expr(&e, 0), "f(function()\n    break\nend)");
+    }
+
+    #[test]
+    fn a_bnot_tower_is_linear() {
+        let e = tower(64, |e| Expr::UnOp {
+            op: UnOp::BNot,
+            operand: Box::new(e),
+        });
+        assert_eq!(emit_expr(&e, 0).matches("bit32.bnot(").count(), 64);
+    }
+}
+

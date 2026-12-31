@@ -4,7 +4,7 @@
 //! Small typed IR sitting between `full_moon`'s AST and the stack VM.
 //!
 //! Each `Proto` is a function body (the script itself is the top-level proto).
-//! Statements and expressions stay tree-shaped — flattening happens in
+//! Statements and expressions stay tree-shaped - flattening happens in
 //! `vm::encoder` because that's where stack effects matter.
 
 pub mod lower;
@@ -25,7 +25,7 @@ pub struct Proto {
     pub param_names: Vec<String>,
     /// Whether the function accepts varargs.
     pub is_vararg: bool,
-    /// Statements forming the body (excluding parameter materialization —
+    /// Statements forming the body (excluding parameter materialization -
     /// the encoder allocates parameter slots before the body runs).
     pub body: Vec<Stmt>,
     /// Names captured from the enclosing scope (lexical order, for debug).
@@ -80,7 +80,7 @@ pub enum Stmt {
     Break,
     Continue,
     Do(Vec<Stmt>),
-    /// `local function name(...)` — the local is declared *before* the body
+    /// `local function name(...)` - the local is declared *before* the body
     /// is evaluated, so recursive self-reference works.
     LocalFunction { name: String, proto_idx: usize },
 }

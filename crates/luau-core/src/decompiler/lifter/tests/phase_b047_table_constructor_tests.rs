@@ -4,7 +4,7 @@
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
-//! Phase B0.47 — exercise `reconstruct_table_constructors` directly
+//! Phase B0.47 - exercise `reconstruct_table_constructors` directly
 //! (the AST-only, lifter-independent pass).
 //!
 //! Positive cases (must fold):
@@ -17,11 +17,11 @@
 //!   7. Assign-form seed (`M = {}` not `local M = {}`)
 //!
 //! Negative / edge cases (must NOT fold or fold partially):
-//!   8. Reassignment between seed and field-assigns — only fold prefix
-//!   9. Non-matching statement interrupts the run — only fold prefix
-//!  10. Circular RHS (`M.a = M.b + 1`) — break the run there
-//!  11. Empty body (`local v0 = {}; return v0`) — leaves seed untouched
-//!  12. Nested `M.a = {}; M.a.b = 1` — folds outer, leaves nested intact
+//!   8. Reassignment between seed and field-assigns - only fold prefix
+//!   9. Non-matching statement interrupts the run - only fold prefix
+//!  10. Circular RHS (`M.a = M.b + 1`) - break the run there
+//!  11. Empty body (`local v0 = {}; return v0`) - leaves seed untouched
+//!  12. Nested `M.a = {}; M.a.b = 1` - folds outer, leaves nested intact
 //!  13. Independent constructors back-to-back both fold
 //!
 //! Regression guards:
@@ -472,7 +472,7 @@ fn b047_circular_rhs_terminates_fold() {
     ];
     reconstruct_table_constructors(&mut stmts);
 
-    // Expected: 3 stmts — seed{a=1}, M.b = M.a + 1, M.c = 2
+    // Expected: 3 stmts - seed{a=1}, M.b = M.a + 1, M.c = 2
     assert_eq!(stmts.len(), 3, "expected partial fold; got {:?}", stmts);
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
@@ -485,7 +485,7 @@ fn b047_circular_rhs_terminates_fold() {
     assert!(matches!(&stmts[2], Stat::Assign { .. }));
 }
 
-// ─── Negative 11: empty body — seed alone, untouched ─────────────
+// ─── Negative 11: empty body - seed alone, untouched ─────────────
 
 #[test]
 fn b047_empty_body_seed_unchanged() {
@@ -548,7 +548,7 @@ fn b047_nested_subfield_assign_left_alone() {
             }
         }
     }
-    // M.a.b = 1 — Field-of-Field target, NOT a fold candidate.
+    // M.a.b = 1 - Field-of-Field target, NOT a fold candidate.
     match &stmts[1] {
         Stat::Assign { targets, .. } => match &targets[0] {
             Expr::Field { object, field } if field == "b" => {
@@ -685,7 +685,7 @@ fn b047_is_valid_luau_identifier_classifies_correctly() {
     assert!(!is_valid_luau_identifier("$foo"));
 }
 
-// ─── Edge 16: additional negative — UnOp circular reference ─────
+// ─── Edge 16: additional negative - UnOp circular reference ─────
 
 #[test]
 fn b047_circular_rhs_via_unop_terminates_fold() {

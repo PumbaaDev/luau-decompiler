@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C10R — drop dead empty `function() end` stubs.
+//! Phase C10R - drop dead empty `function() end` stubs.
 //!
 //! C10f emits `Expr::Function { params: [], is_vararg: false, body: [] }`
 //! as a placeholder when a child proto fails to lift (opcode_handlers.rs).
@@ -98,7 +98,7 @@ fn keeps_empty_fn_when_reassigned_later() {
 
 #[test]
 fn keeps_function_with_params() {
-    // local fn2 = function(a) end — non-empty params → not a C10f stub
+    // local fn2 = function(a) end - non-empty params → not a C10f stub
     let mut stmts = vec![
         Stat::Local {
             names: vec!["fn2".to_string()],
@@ -120,7 +120,7 @@ fn keeps_function_with_params() {
 
 #[test]
 fn keeps_function_with_body() {
-    // local fn2 = function() return 1 end — non-empty body → not a stub
+    // local fn2 = function() return 1 end - non-empty body → not a stub
     let mut stmts = vec![
         Stat::Local {
             names: vec!["fn2".to_string()],
@@ -144,7 +144,7 @@ fn keeps_function_with_body() {
 
 #[test]
 fn keeps_vararg_function() {
-    // local fn2 = function(...) end — is_vararg → not a C10f zero-arg stub
+    // local fn2 = function(...) end - is_vararg → not a C10f zero-arg stub
     let mut stmts = vec![
         Stat::Local {
             names: vec!["fn2".to_string()],

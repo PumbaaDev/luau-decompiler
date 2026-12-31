@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
 
-//! Phase C10S — drop stdlib-function-lvalue artifacts.
+//! Phase C10S - drop stdlib-function-lvalue artifacts.
 //!
 //! When an upstream register miss leaves `Name("setmetatable")` (or any
 //! other Luau stdlib *function*) as the base of a field-assign, the
@@ -158,7 +158,7 @@ fn recurses_into_nested_function_bodies() {
 
 #[test]
 fn keeps_multi_target_assign() {
-    // a, b = 1, 2 — not a field assign, never matches the shadow guard.
+    // a, b = 1, 2 - not a field assign, never matches the shadow guard.
     let mut stmts = vec![Stat::Assign {
         targets: vec![Expr::Name("a".into()), Expr::Name("b".into())],
         values: vec![Expr::Number(1.0), Expr::Number(2.0)],

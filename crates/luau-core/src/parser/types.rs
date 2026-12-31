@@ -39,7 +39,7 @@ pub enum Constant {
     String(String),
     /// Import reference (packed path: count << 30 | id0 << 20 | id1 << 10 | id2)
     Import(u32),
-    /// Table template — a list of (key_const_idx, value_const_idx) pairs.
+    /// Table template - a list of (key_const_idx, value_const_idx) pairs.
     /// `value_const_idx == None` means the field is initialized to nil / 0.0
     /// (the basic LBC_CONSTANT_TABLE form). A `Some(idx)` means the Luau
     /// compiler baked a compile-time constant value into the template

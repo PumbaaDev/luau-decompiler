@@ -22,7 +22,7 @@ use std::path::Path;
 
 /// Parse a JSON blob into a `[u8; 256]` ground-truth map (255 = unmapped).
 ///
-/// Malformed entries are silently skipped — the file is written by a live
+/// Malformed entries are silently skipped - the file is written by a live
 /// probe script and partial data is still useful. Returns `None` only if the
 /// JSON itself fails to parse. Accepts either a flat `{hex: name}` map or
 /// a richer `{"mappings": {hex: name}, ...}` envelope for forward

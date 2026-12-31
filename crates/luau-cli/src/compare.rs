@@ -5,7 +5,7 @@
 //!
 //! Produces:
 //!   1. A line-level Myers diff (standard O(ND) LCS reconstruction, small
-//!      and self-contained — no new deps).
+//!      and self-contained - no new deps).
 //!   2. Jaccard similarity: |A ∩ B| / |A ∪ B| over whitespace-normalized
 //!      non-blank lines. 1.0 = identical, 0.0 = no overlap.
 //!   3. Exact-equal flag and summary counts.
@@ -91,7 +91,7 @@ fn jaccard_similarity(a: &[&str], b: &[&str]) -> f64 {
     }
 }
 
-/// Collapse runs of whitespace and trim — so trivial indentation/formatting
+/// Collapse runs of whitespace and trim - so trivial indentation/formatting
 /// differences don't register as "different lines" for the similarity score.
 fn normalize_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -114,7 +114,7 @@ fn normalize_line(line: &str) -> String {
     out
 }
 
-/// LCS-based diff. O(m*n) time, O(m*n) space — fine for the
+/// LCS-based diff. O(m*n) time, O(m*n) space - fine for the
 /// few-thousand-line Luau files we care about.
 fn lcs_diff(a: &[&str], b: &[&str]) -> Vec<DiffOp> {
     let m = a.len();

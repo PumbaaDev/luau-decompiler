@@ -22,7 +22,7 @@ fn workspace_root() -> PathBuf {
     p
 }
 
-/// Strip `--`-style line comments (we don't care about block comments —
+/// Strip `--`-style line comments (we don't care about block comments -
 /// fixtures don't use them). The token extractor sees only real code.
 fn strip_line_comments(src: &str) -> String {
     src.lines()
@@ -35,7 +35,7 @@ fn strip_line_comments(src: &str) -> String {
 }
 
 /// Pull distinctive identifiers + string-literal contents out of a Luau source
-/// snippet. We're not trying to be a real parser — we just want long enough
+/// snippet. We're not trying to be a real parser - we just want long enough
 /// tokens that random collisions in the protected output are unlikely.
 fn distinctive_tokens(src: &str) -> BTreeSet<String> {
     let src = strip_line_comments(src);
@@ -104,7 +104,7 @@ fn distinctive_tokens(src: &str) -> BTreeSet<String> {
 /// Tokens that appear in the protected output of an empty source. These are
 /// part of the runtime dispatcher's vocabulary (`locals`, `stack`, `upvals`,
 /// the word `value` inside an error message, etc.) and are NOT user-specific
-/// leakage — they appear in every build regardless of input.
+/// leakage - they appear in every build regardless of input.
 fn runtime_vocabulary() -> BTreeSet<String> {
     let dummy = protect(
         "return 0\n",
@@ -142,7 +142,7 @@ fn run_resistance(fixture_relative: &str) {
         .collect();
     assert!(
         !user_specific.is_empty(),
-        "no user-specific tokens — test would be vacuous"
+        "no user-specific tokens - test would be vacuous"
     );
 
     let opts = ProtectOptions {

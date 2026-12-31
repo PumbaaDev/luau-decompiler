@@ -295,7 +295,7 @@ fn real_set_open_never_writes_its_upvalue_copies() {
     // Only setOpen's OWN proto has no SETUPVAL. The nested closures it
     // defines (refreshPlace, updateDrag, zoomAt, bringIntoGap, recentre)
     // do SETUPVAL into the file-scope v54/v55 upvalues, and so does the
-    // sibling `turned` — those writes are real and must stay. Scan only
+    // sibling `turned` - those writes are real and must stay. Scan only
     // setOpen's direct body: track nested `local function`/`function`
     // spans by indent and count writes only outside them.
     let mut in_set_open = false;
@@ -341,4 +341,3 @@ fn real_set_open_never_writes_its_upvalue_copies() {
         "ZoomAlpha:Set should read the local copy of v54"
     );
 }
-

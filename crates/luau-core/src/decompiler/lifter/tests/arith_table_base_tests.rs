@@ -7,24 +7,24 @@
 //! `table_expr` (via `is_impossible_as_table`) rejected EVERY arithmetic
 //! BinOp as a table base on the B0.59 assumption "arith → number". That
 //! assumption is false for Roblox Luau: Vector3/Vector2/CFrame/UDim2 all
-//! overload `+ - * /` and their results are indexed constantly —
+//! overload `+ - * /` and their results are indexed constantly -
 //! `(a - b).magnitude` is the idiomatic distance. When the guard fires it
 //! throws away the exactly-correct parked expression and mints an unbound
 //! `vN`, which `free_var_decls` hoists and `declared_never_assigned` flags.
 //!
 //! Round-3 census of the 111 bc defects: 86 READONLY chunk-top hoists, 46
 //! involving TABLE_EXPR_REJECT, and the discarded values were Sub x92 /
-//! Add x12 / Mul x11 / Div x3 — nothing else. Two exhibits proven from raw
+//! Add x12 / Mul x11 / Div x3 - nothing else. Two exhibits proven from raw
 //! operand fields under the MEASURED v9 map:
 //!
 //!   * 473_DragManager proto 13 "updateDrag": pc31 `SUB R2 = R1 - R3`
 //!     (Vector2 - Vector2, the drag delta), pcs 39/47 `GETTABLEKS R6 =
-//!     R2["X"/"Y"]` — the bytecode indexes the SUB result directly.
+//!     R2["X"/"Y"]` - the bytecode indexes the SUB result directly.
 //!   * 511_TriangleMaker proto 1 "createTriangle": pc21 `SUB R26 = R0 - R1`,
-//!     pc22 `GETTABLEKS R26 = R26["magnitude"]` — Heron's formula over
+//!     pc22 `GETTABLEKS R26 = R26["magnitude"]` - Heron's formula over
 //!     `(a - b).magnitude` three times.
 //!
-//! The fix removes exactly Add/Sub/Mul/Div from the impossible set — the
+//! The fix removes exactly Add/Sub/Mul/Div from the impossible set - the
 //! four operators Roblox math types overload, and the only four the census
 //! ever saw discarded. Mod/Pow/IDiv/Concat/comparisons/bitwise stay
 //! rejected: no evidence they occur legitimately, and they still guard the
@@ -96,8 +96,8 @@ fn decompiled(chunk: &Chunk) -> String {
     decompile_proto(&mut ctx, &chunk.protos[0], 0, 0)
 }
 
-/// The output must carry the arithmetic through to the field read — some
-/// line must contain BOTH the operator expression and the key — and must not
+/// The output must carry the arithmetic through to the field read - some
+/// line must contain BOTH the operator expression and the key - and must not
 /// invent an unbound `v2` for a value the register file provably held.
 fn assert_arith_base_survives(out: &str, op_text: &str, key: &str) {
     let carried = out.lines().any(|l| l.contains(op_text) && l.contains(key));
@@ -149,7 +149,7 @@ fn number_literal_base_still_rejected() {
     );
 }
 
-/// A nil base is the round-2 arm-write family, not this one — the reject
+/// A nil base is the round-2 arm-write family, not this one - the reject
 /// stays so the loss remains visible to `declared_never_assigned`.
 #[test]
 fn nil_base_still_rejected() {
@@ -163,7 +163,7 @@ fn nil_base_still_rejected() {
     );
 }
 
-/// Concat yields a string; `.field` off it stays rejected — zero census
+/// Concat yields a string; `.field` off it stays rejected - zero census
 /// evidence it occurs legitimately, and it still guards misdecodes.
 #[test]
 fn concat_base_still_rejected() {

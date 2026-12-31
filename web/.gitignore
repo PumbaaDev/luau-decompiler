@@ -1,0 +1,3 @@
+node_modules/
+dist/
+public/assets/luau_wasm.wasm

@@ -12,7 +12,7 @@
 //!
 //! The fix structures each maximal CONTIGUOUS run of arm blocks with
 //! `structure_numeric_for_body` (the same scan whose loops already survive in
-//! for-loop bodies) — but ONLY contiguous runs, because a gap in an arm's
+//! for-loop bodies) - but ONLY contiguous runs, because a gap in an arm's
 //! block list is exactly where another region's blocks live. The previous
 //! attempt structured `min(start)..max(end)` of the whole arm, double-lifted
 //! foreign blocks in disjoint arms, and broke 23 compile-gate files.

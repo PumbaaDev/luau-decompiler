@@ -25,7 +25,7 @@ static KNOWN_SHUFFLES: [[u8; 256]; NUM_VARIANTS] = [
     make_variant_6(),
 ];
 
-/// Variant 0 — observed across 7 files, 70 mapped opcodes. Most complete.
+/// Variant 0 - observed across 7 files, 70 mapped opcodes. Most complete.
 const fn make_variant_0() -> [u8; 256] {
     let mut m = [255u8; 256];
     m[0xFE] = 0;
@@ -101,7 +101,7 @@ const fn make_variant_0() -> [u8; 256] {
     m
 }
 
-/// Variant 1 — observed across 186 files, 54 mapped opcodes.
+/// Variant 1 - observed across 186 files, 54 mapped opcodes.
 const fn make_variant_1() -> [u8; 256] {
     let mut m = [255u8; 256];
     m[0xFE] = 0;
@@ -161,7 +161,7 @@ const fn make_variant_1() -> [u8; 256] {
     m
 }
 
-/// Variant 2 — observed across 158 files, 43 mapped opcodes.
+/// Variant 2 - observed across 158 files, 43 mapped opcodes.
 const fn make_variant_2() -> [u8; 256] {
     let mut m = [255u8; 256];
     m[0xFE] = 0;
@@ -210,7 +210,7 @@ const fn make_variant_2() -> [u8; 256] {
     m
 }
 
-/// Variant 3 — observed across 123 files, 61 mapped opcodes.
+/// Variant 3 - observed across 123 files, 61 mapped opcodes.
 const fn make_variant_3() -> [u8; 256] {
     let mut m = [255u8; 256];
     m[0xFE] = 0;
@@ -277,7 +277,7 @@ const fn make_variant_3() -> [u8; 256] {
     m
 }
 
-/// Variant 4 — observed across 75 files, 35 mapped opcodes.
+/// Variant 4 - observed across 75 files, 35 mapped opcodes.
 const fn make_variant_4() -> [u8; 256] {
     let mut m = [255u8; 256];
     m[0xFE] = 0;
@@ -319,7 +319,7 @@ const fn make_variant_4() -> [u8; 256] {
     m
 }
 
-/// Variant 5 — observed across 35 files, 63 mapped opcodes.
+/// Variant 5 - observed across 35 files, 63 mapped opcodes.
 const fn make_variant_5() -> [u8; 256] {
     let mut m = [255u8; 256];
     m[0xFE] = 0;
@@ -388,7 +388,7 @@ const fn make_variant_5() -> [u8; 256] {
     m
 }
 
-/// Variant 6 — observed across 30 files, 23 mapped opcodes. Least complete.
+/// Variant 6 - observed across 30 files, 23 mapped opcodes. Least complete.
 const fn make_variant_6() -> [u8; 256] {
     let mut m = [255u8; 256];
     m[0xFE] = 0;
@@ -451,7 +451,7 @@ pub fn find_best_known_shuffle(partial_map: &[u8; 256]) -> Option<[u8; 256]> {
         if conflicts <= 5 && score > 0 {
             if best.is_none() || score > best.as_ref().unwrap().0 {
                 // Merge: start from the partial map, fill gaps from the known variant.
-                // Skip conflicting bytes — keep the heuristic's value for those.
+                // Skip conflicting bytes - keep the heuristic's value for those.
                 let mut merged = *partial_map;
                 let mut assigned = [false; 256];
                 for &v in merged.iter() {
@@ -592,7 +592,7 @@ mod tests {
         // 0xFE=0 and 0xFD=1 are shared by all. We also set several more bytes
         // that are mapped in most variants to wrong values to exceed the 3-conflict limit.
         let mut bad = [255u8; 256];
-        // Set 10 common bytes to wrong values — guarantees >3 conflicts per variant
+        // Set 10 common bytes to wrong values - guarantees >3 conflicts per variant
         for i in 0..10 {
             bad[i] = 200 + i as u8;
         }

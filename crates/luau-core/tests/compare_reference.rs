@@ -15,8 +15,8 @@
 //! disagreement about style.
 //!
 //! ── MATCHING ────────────────────────────────────────────────────────────
-//! `getscripts()` does NOT return a stable order between calls — index 100 is
-//! a different script in each run — so files are matched on the script PATH
+//! `getscripts()` does NOT return a stable order between calls - index 100 is
+//! a different script in each run - so files are matched on the script PATH
 //! portion of the name, never the index prefix.
 //!
 //! Run with:
@@ -113,7 +113,7 @@ fn ours_recovers_what_the_reference_recovers() {
             severe.push((of as f64 / rf as f64, key.clone(), of, rf));
         }
 
-        // THE REVERSE DIRECTION — deliberately measured.
+        // THE REVERSE DIRECTION - deliberately measured.
         //
         // The first version of this test only looked for OUR losses, which
         // cannot answer "which decompiler is better", only "where do we lose".
@@ -153,7 +153,7 @@ fn ours_recovers_what_the_reference_recovers() {
     }
     eprintln!();
     eprintln!(
-        "  TOTAL FUNCTION LOSS ({} files — reference found functions, we found none)",
+        "  TOTAL FUNCTION LOSS ({} files - reference found functions, we found none)",
         missing_all_functions.len()
     );
     for (n, key) in missing_all_functions.iter().take(15) {
@@ -189,7 +189,7 @@ fn ours_recovers_what_the_reference_recovers() {
     eprintln!();
     eprintln!("  ---- REVERSE DIRECTION: where the REFERENCE loses ----");
     eprintln!(
-        "  REFERENCE TOTAL LOSS ({} files — we found functions, reference found none)",
+        "  REFERENCE TOTAL LOSS ({} files - we found functions, reference found none)",
         ref_total_loss.len()
     );
     for (n, key) in ref_total_loss.iter().take(15) {
