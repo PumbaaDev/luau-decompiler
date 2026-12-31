@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Compare our output against an independent reference decompiler.
 //!
 //! ── WHY THIS MATTERS ────────────────────────────────────────────────────
@@ -57,7 +60,9 @@ fn count_functions(src: &str) -> usize {
 }
 
 fn code_lines(src: &str) -> usize {
-    src.lines().filter(|l| !l.trim_start().starts_with("--")).count()
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .count()
 }
 
 #[test]
@@ -80,10 +85,13 @@ fn ours_recovers_what_the_reference_recovers() {
     let mut ref_stub: Vec<(usize, usize, String)> = Vec::new();
 
     for (key, our_path) in &ours {
-        let Some(ref_path) = reference.get(key) else { continue };
-        let (Ok(our_src), Ok(ref_src)) =
-            (std::fs::read_to_string(our_path), std::fs::read_to_string(ref_path))
-        else {
+        let Some(ref_path) = reference.get(key) else {
+            continue;
+        };
+        let (Ok(our_src), Ok(ref_src)) = (
+            std::fs::read_to_string(our_path),
+            std::fs::read_to_string(ref_path),
+        ) else {
             continue;
         };
         let ref_lines = code_lines(&ref_src);
@@ -138,7 +146,10 @@ fn ours_recovers_what_the_reference_recovers() {
         );
     }
     if pairs > 0 {
-        eprintln!("  mean line ratio          {:>5.2}", line_ratio_sum / pairs as f64);
+        eprintln!(
+            "  mean line ratio          {:>5.2}",
+            line_ratio_sum / pairs as f64
+        );
     }
     eprintln!();
     eprintln!(
@@ -146,13 +157,30 @@ fn ours_recovers_what_the_reference_recovers() {
         missing_all_functions.len()
     );
     for (n, key) in missing_all_functions.iter().take(15) {
-        let short: String = key.chars().rev().take(62).collect::<String>().chars().rev().collect();
+        let short: String = key
+            .chars()
+            .rev()
+            .take(62)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         eprintln!("    ref {:>3} fns, ours 0   {}", n, short);
     }
     eprintln!();
-    eprintln!("  SEVERE PARTIAL LOSS ({} files, under 50% of reference)", severe.len());
+    eprintln!(
+        "  SEVERE PARTIAL LOSS ({} files, under 50% of reference)",
+        severe.len()
+    );
     for (_, key, of, rf) in severe.iter().take(10) {
-        let short: String = key.chars().rev().take(56).collect::<String>().chars().rev().collect();
+        let short: String = key
+            .chars()
+            .rev()
+            .take(56)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         eprintln!("    {:>3}/{:<3} fns   {}", of, rf, short);
     }
 
@@ -165,13 +193,30 @@ fn ours_recovers_what_the_reference_recovers() {
         ref_total_loss.len()
     );
     for (n, key) in ref_total_loss.iter().take(15) {
-        let short: String = key.chars().rev().take(62).collect::<String>().chars().rev().collect();
+        let short: String = key
+            .chars()
+            .rev()
+            .take(62)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         eprintln!("    ours {:>3} fns, ref 0   {}", n, short);
     }
     eprintln!();
-    eprintln!("  REFERENCE NEAR-EMPTY ({} files, ref under 12 lines and <1/3 of ours)", ref_stub.len());
+    eprintln!(
+        "  REFERENCE NEAR-EMPTY ({} files, ref under 12 lines and <1/3 of ours)",
+        ref_stub.len()
+    );
     for (rl, ol, key) in ref_stub.iter().take(10) {
-        let short: String = key.chars().rev().take(56).collect::<String>().chars().rev().collect();
+        let short: String = key
+            .chars()
+            .rev()
+            .take(56)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         eprintln!("    ref {:>3} lines vs ours {:>4}   {}", rl, ol, short);
     }
     eprintln!("================================================================");

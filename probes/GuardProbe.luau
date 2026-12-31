@@ -1,11 +1,11 @@
 --!nonstrict
--- The shapes the dispatch fix must NOT damage. Modelled on corpus files that
--- regressed when the branch case ran ungated: case A (a chain of
--- argument guards), case B (a table built in a loop),
--- case C (calls after a guard).
+-- The shapes the dispatch fix must NOT damage. Modelled on the files that
+-- regressed when the branch case ran ungated: `lv_0910 VRCamera` (a chain of
+-- argument guards), `lv_0475 Equip_Accessory` (a table built in a loop),
+-- `lv_0928 ClickToMoveController` (calls after a guard).
 local P = {}
 
--- case A shape: a chain of argument guards, each nested.
+-- lv_0910 shape: a chain of argument guards, each nested.
 function P.guards(mode, head, flag)
 	if mode == "offtrack" then
 		if not flag then
@@ -31,7 +31,7 @@ function P.earlyReturn(x)
 	return "MARKER_E_ok" .. tostring(y)
 end
 
--- case B shape: a table built inside a loop and read afterwards.
+-- lv_0475 shape: a table built inside a loop and read afterwards.
 function P.tableInLoop(items)
 	local out = {}
 	for i, v in pairs(items) do

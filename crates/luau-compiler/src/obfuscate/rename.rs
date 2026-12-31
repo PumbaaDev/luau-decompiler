@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase 5: per-build opcode permutation.
 //!
 //! The encoder always emits **canonical** opcode bytes (`Op::PushNil as u8 = 0`,

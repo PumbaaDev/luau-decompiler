@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Corpus-wide semantic scan — the real quality baseline.
 //!
 //! Marker counting said the corpus was in decent shape. Reading four files by
@@ -13,7 +16,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -54,7 +59,9 @@ fn scan_whole_corpus() {
     let mut total_wrong = 0usize;
 
     for path in &files {
-        let Ok(src) = std::fs::read_to_string(path) else { continue };
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
         let findings = check(&src, proto_count(&src));
         let wrong: Vec<_> = findings
             .iter()
@@ -120,7 +127,11 @@ fn scan_whole_corpus() {
     eprintln!();
     eprintln!("  WORST 15 FILES");
     for (n, rel, summary) in worst.iter().take(15) {
-        let short = if rel.len() > 58 { &rel[rel.len() - 58..] } else { rel };
+        let short = if rel.len() > 58 {
+            &rel[rel.len() - 58..]
+        } else {
+            rel
+        };
         eprintln!("    {:>3}  {:<58} {}", n, short, summary);
     }
     eprintln!("========================================================");

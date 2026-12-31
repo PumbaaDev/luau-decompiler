@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Round-trip bytecode validation.
 //!
 //! Compares an *original* bytecode blob against a *recompiled* bytecode blob
@@ -15,7 +18,9 @@
 //! while the underlying constant value matches is normalized to "same".
 
 use crate::parser::opcodes::LuauOpcode;
-use crate::parser::types::{insn_a, insn_b, insn_c, insn_d, insn_e, insn_op, Chunk, Constant, Proto};
+use crate::parser::types::{
+    insn_a, insn_b, insn_c, insn_d, insn_e, insn_op, Chunk, Constant, Proto,
+};
 
 /// Summary of a roundtrip comparison for one script.
 #[derive(Debug, Clone)]
@@ -160,10 +165,7 @@ fn compare_insn(
     let r_op = LuauOpcode::from_u8(insn_op(r_insn));
 
     if (o_op as u8) != (r_op as u8) {
-        return (
-            false,
-            format!("opcode {} vs {}", o_op.name(), r_op.name()),
-        );
+        return (false, format!("opcode {} vs {}", o_op.name(), r_op.name()));
     }
 
     let (oa, ob, oc, od, oe) = (
@@ -226,7 +228,13 @@ fn compare_insn(
             if oa != ra {
                 return mismatch(format!("{} A differs", o_op.name()));
             }
-            if !kidx_eq(od as u16 as u32, rd as u16 as u32, kmap, orig_proto, rec_proto) {
+            if !kidx_eq(
+                od as u16 as u32,
+                rd as u16 as u32,
+                kmap,
+                orig_proto,
+                rec_proto,
+            ) {
                 return mismatch(format!(
                     "{} constant differs (K{} vs K{})",
                     o_op.name(),
@@ -242,7 +250,13 @@ fn compare_insn(
             if oa != ra {
                 return mismatch("GETIMPORT A differs".to_string());
             }
-            if !kidx_eq(od as u16 as u32, rd as u16 as u32, kmap, orig_proto, rec_proto) {
+            if !kidx_eq(
+                od as u16 as u32,
+                rd as u16 as u32,
+                kmap,
+                orig_proto,
+                rec_proto,
+            ) {
                 return mismatch("GETIMPORT constant differs".to_string());
             }
             (true, String::new())
@@ -345,13 +359,7 @@ fn const_eq(a: &Constant, b: &Constant) -> bool {
 }
 
 /// Compare two K indices modulo the remap.
-fn kidx_eq(
-    orig_idx: u32,
-    rec_idx: u32,
-    kmap: &[Option<usize>],
-    orig: &Proto,
-    rec: &Proto,
-) -> bool {
+fn kidx_eq(orig_idx: u32, rec_idx: u32, kmap: &[Option<usize>], orig: &Proto, rec: &Proto) -> bool {
     let oi = orig_idx as usize;
     let ri = rec_idx as usize;
     if let Some(mapped) = kmap.get(ri).and_then(|o| *o) {
@@ -449,14 +457,8 @@ mod tests {
     /// normalization.
     #[test]
     fn constant_reordered_still_100pct() {
-        let orig_pool = vec![
-            Constant::String("hello".into()),
-            Constant::Number(42.0),
-        ];
-        let rec_pool = vec![
-            Constant::Number(42.0),
-            Constant::String("hello".into()),
-        ];
+        let orig_pool = vec![Constant::String("hello".into()), Constant::Number(42.0)];
+        let rec_pool = vec![Constant::Number(42.0), Constant::String("hello".into())];
 
         // LOADK R0, K0 (which is "hello" in orig, K1 in recompiled)
         let orig_code = vec![enc_ad(LuauOpcode::LoadK as u8, 0, 0)];

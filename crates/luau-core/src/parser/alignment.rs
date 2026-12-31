@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Derive an opcode permutation EXACTLY, by aligning two compilations of the
 //! same source: one whose numbering we know, one whose numbering we do not.
 //!
@@ -138,8 +141,14 @@ pub enum Conflict {
 /// almost everything degrades to a rejected proto instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlignError {
-    VersionMismatch { known: u8, unknown: u8 },
-    ProtoCountMismatch { known: usize, unknown: usize },
+    VersionMismatch {
+        known: u8,
+        unknown: u8,
+    },
+    ProtoCountMismatch {
+        known: usize,
+        unknown: usize,
+    },
     /// Neither chunk has any protos to align.
     Empty,
 }
@@ -442,7 +451,8 @@ pub fn union_alignments(parts: &[Alignment]) -> Alignment {
     for part in parts {
         out.protos_total += part.protos_total;
         out.protos_aligned += part.protos_aligned;
-        out.protos_rejected.extend(part.protos_rejected.iter().cloned());
+        out.protos_rejected
+            .extend(part.protos_rejected.iter().cloned());
         out.instructions_aligned += part.instructions_aligned;
         out.operand_words_checked += part.operand_words_checked;
         out.conflicts.extend(part.conflicts.iter().copied());
@@ -649,17 +659,16 @@ mod tests {
         // The AUX word's low byte collides with a real opcode byte. If the walk
         // treated it as an instruction it would learn a wrong mapping.
         let aux = 0x0000_0000 | MOVE as u32; // low byte == MOVE
-        let code = vec![
-            insn(GETTABLEKS, 0x0304),
-            aux,
-            insn(RETURN, 0x0001),
-        ];
+        let code = vec![insn(GETTABLEKS, 0x0304), aux, insn(RETURN, 0x0001)];
         let known = chunk(vec![proto(code.clone())]);
         let unknown = chunk(vec![proto(shuffled(&code, &[1]))]);
 
         let a = align_pair(&known, &unknown).expect("aligns");
         // MOVE's shuffled byte must NOT have been learned from the AUX word.
-        assert_eq!(a.inv[canonical_to_internal(MOVE).unwrap() as usize], UNMAPPED);
+        assert_eq!(
+            a.inv[canonical_to_internal(MOVE).unwrap() as usize],
+            UNMAPPED
+        );
         assert_eq!(a.pinned(), 2, "only GETTABLEKS and RETURN are real here");
     }
 
@@ -681,8 +690,14 @@ mod tests {
             RejectReason::OperandDivergence { offset: 0 }
         ));
         // The good proto's mappings survived, and CALL was simply not learned.
-        assert_eq!(a.map[permute(MOVE) as usize], canonical_to_internal(MOVE).unwrap());
-        assert_eq!(a.inv[canonical_to_internal(CALL).unwrap() as usize], UNMAPPED);
+        assert_eq!(
+            a.map[permute(MOVE) as usize],
+            canonical_to_internal(MOVE).unwrap()
+        );
+        assert_eq!(
+            a.inv[canonical_to_internal(CALL).unwrap() as usize],
+            UNMAPPED
+        );
     }
 
     #[test]
@@ -754,10 +769,12 @@ mod tests {
     fn union_drops_contradictions_instead_of_voting() {
         // Two "exact" readings that disagree about one byte: different builds.
         let mut a = Alignment::empty();
-        a.record(0x40, canonical_to_internal(MOVE).unwrap()).unwrap();
+        a.record(0x40, canonical_to_internal(MOVE).unwrap())
+            .unwrap();
         a.record(0x41, canonical_to_internal(ADD).unwrap()).unwrap();
         let mut b = Alignment::empty();
-        b.record(0x40, canonical_to_internal(CALL).unwrap()).unwrap();
+        b.record(0x40, canonical_to_internal(CALL).unwrap())
+            .unwrap();
 
         let u = union_alignments(&[a, b]);
         assert_eq!(u.conflicts.len(), 1);
@@ -813,6 +830,9 @@ mod tests {
         assert_eq!(names.len(), CANONICAL_OPCODE_COUNT - 2);
 
         let gt = derive_ground_truth(&[(&known, &unknown)]).unwrap();
-        assert_eq!(gt[permute(MOVE) as usize], canonical_to_internal(MOVE).unwrap());
+        assert_eq!(
+            gt[permute(MOVE) as usize],
+            canonical_to_internal(MOVE).unwrap()
+        );
     }
 }

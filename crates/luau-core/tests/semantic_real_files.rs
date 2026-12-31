@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Semantic checks against real decompiled output.
 //!
 //! These are the exact files that marker-counting scored as clean on
@@ -22,8 +25,20 @@ fn scan_real_decompiled_files() {
     // Point OUR_CORPUS at a ReplicatedStorage dir of decompiled .lua to run
     // this; each file is skipped when absent.
     let bs = std::env::var("OUR_CORPUS").unwrap_or_default();
-    report("module_a.lua", &format!(r"{}\module_a.lua", bs), Some(13));
-    report("module_b.lua", &format!(r"{}\module_b.lua", bs), Some(8));
-    report("module_c.lua", &format!(r"{}\module_c.lua", bs), Some(23));
-    report("module_d.lua", &format!(r"{}\module_d.lua", bs), Some(15));
+    report("Events.lua", &format!(r"{}\Events.lua", bs), Some(13));
+    report(
+        "Activatables/Hives.lua",
+        &format!(r"{}\Activatables\Hives.lua", bs),
+        Some(8),
+    );
+    report(
+        "Collectibles.lua",
+        &format!(r"{}\Collectibles.lua", bs),
+        Some(23),
+    );
+    report(
+        "PlayerActives.lua",
+        &format!(r"{}\PlayerActives.lua", bs),
+        Some(15),
+    );
 }

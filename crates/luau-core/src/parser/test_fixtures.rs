@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Real bytecode for tests that need a chunk the structural detectors can
 //! actually read.
 //!
@@ -40,11 +43,7 @@ pub fn permuted_bytes(original: &[u8], perm: fn(u8) -> u8) -> Vec<u8> {
     // exact we track a cursor so identical runs cannot be matched twice.
     let mut cursor = 0usize;
     for proto in &chunk.protos {
-        let needle: Vec<u8> = proto
-            .code
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
+        let needle: Vec<u8> = proto.code.iter().flat_map(|w| w.to_le_bytes()).collect();
         let at = find_from(&out, &needle, cursor).expect("code array is present in the blob");
         let permuted = permute(&single(&chunk, proto.code.clone()), perm);
         let bytes: Vec<u8> = permuted.protos[0]
@@ -115,13 +114,11 @@ pub fn exact_map(perm: fn(u8) -> u8) -> [u8; 256] {
     m
 }
 
-/// Serialise the tests that install a process-global ground-truth map.
+/// Serialise the tests that install a ground-truth map.
 ///
-/// `GROUND_TRUTH` is process-wide, and the test harness runs tests in parallel,
-/// so two tests installing different maps would race and read each other's
-/// state. That is not a flaw in the tests: it is the same limitation
-/// `GroundTruthGuard` documents for real callers, surfacing exactly where you
-/// would expect it to.
+/// The map is thread-local, so tests no longer race on it; this lock is kept
+/// only so tests that install a map and then assert on process-wide
+/// expectations stay ordered with each other.
 pub fn ground_truth_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
@@ -169,11 +166,7 @@ mod tests {
         let original = canonical(M04_MIRROR_FLOW);
         let shuffled = permute(&original, perm_a);
         let report = OpcodeMap::walk_verify(&shuffled, &exact_map(perm_a));
-        assert!(
-            report.verdict.is_clean(),
-            "{}",
-            report.verdict.describe()
-        );
+        assert!(report.verdict.is_clean(), "{}", report.verdict.describe());
         assert!(report.present_bytes() > 20);
     }
 
@@ -240,7 +233,8 @@ mod reemit_tests {
         let seen = crate::parser::probe::observed_canonical_opcodes(&c).expect("canonical");
         for name in ["NOT", "MINUS", "LENGTH"] {
             let found = (0..crate::parser::alignment::CANONICAL_OPCODE_COUNT as u8).any(|op| {
-                seen[op as usize] && crate::parser::alignment::canonical_opcode_name(op) == Some(name)
+                seen[op as usize]
+                    && crate::parser::alignment::canonical_opcode_name(op) == Some(name)
             });
             assert!(found, "unary fixture is missing {}", name);
         }

@@ -1,18 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Two CAPTURE-resolution cases that used to surface as a bare `upval_N`
 //! (declared-but-never-assigned, read → nil) even though the parent's CAPTURE
 //! instructions name the source exactly. Both were long filed as an
 //! "unfixable floor: Roblox strips CAPTURE data" — the disassembly proves the
 //! CAPTURE is present and the lifter simply did not use it.
 //!
-//! Real corpus origins (the measured corpus):
-//!   * case A — child U2 read `upval_2`. Parent proto
+//! Real corpus origins (union1324):
+//!   * `lv_0579_..._Translation`  — child U2 read `upval_2`. Parent proto
 //!     "Translate" captures it with `CAPTURE ref 1`, i.e. the SECOND parameter
 //!     (`arg2`), conditionally defaulted with `arg2 = arg2 or game`. The value
 //!     tracker moved `regs[1]` to the global `game`, so the upvalue was named
 //!     after a global and the `is_stdlib_shadow_name` guard dropped it to
 //!     `upval_2`. A REF capture of a PARAMETER shares that parameter's cell, so
 //!     the correct, stable name is the parameter name.
-//!   * case B — child U5 read `upval_5`. Parent (main)
+//!   * `rc_0010_..._topbarplus` — child U5 read `upval_5`. Parent (main)
 //!     captures it with `CAPTURE val 5`, and register 5 genuinely held the
 //!     `script` global. Naming the upvalue `script` is EXACT (its value IS the
 //!     global), yet the same shadow guard dropped it to `upval_5`.
@@ -35,7 +38,13 @@ fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
 fn insn_abc(op: u8, a: u8, b: u8, c: u8) -> u32 {
     (op as u32) | ((a as u32) << 8) | ((b as u32) << 16) | ((c as u32) << 24)
 }
-fn proto(code: Vec<u32>, constants: Vec<Constant>, num_params: u8, num_upvalues: u8, name: &str) -> Proto {
+fn proto(
+    code: Vec<u32>,
+    constants: Vec<Constant>,
+    num_params: u8,
+    num_upvalues: u8,
+    name: &str,
+) -> Proto {
     Proto {
         max_stack_size: 16,
         num_params,
@@ -78,13 +87,8 @@ fn ref_capture_of_param_names_the_parameter_not_the_global() {
         insn_abc(OP_CLOSEUPVALS, 1, 0, 0),
         insn_abc(OP_RETURN, 2, 2, 0),
     ];
-    let parent_constants = vec![
-        Constant::String("game".to_string()),
-    ];
-    let child_code = vec![
-        insn_abc(OP_GETUPVAL, 0, 0, 0),
-        insn_abc(OP_RETURN, 0, 2, 0),
-    ];
+    let parent_constants = vec![Constant::String("game".to_string())];
+    let child_code = vec![insn_abc(OP_GETUPVAL, 0, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)];
     let mut parent = proto(parent_code, parent_constants, 2, 0, "translate_parent");
     parent.child_protos = vec![1];
     let child = proto(child_code, Vec::new(), 0, 1, "child");
@@ -145,13 +149,8 @@ fn val_capture_of_script_global_keeps_the_global_name() {
         insn_abc(OP_CAPTURE, 0, 0, 0), // val R0
         insn_abc(OP_RETURN, 1, 2, 0),
     ];
-    let parent_constants = vec![
-        Constant::String("script".to_string()),
-    ];
-    let child_code = vec![
-        insn_abc(OP_GETUPVAL, 0, 0, 0),
-        insn_abc(OP_RETURN, 0, 2, 0),
-    ];
+    let parent_constants = vec![Constant::String("script".to_string())];
+    let child_code = vec![insn_abc(OP_GETUPVAL, 0, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)];
     let mut parent = proto(parent_code, parent_constants, 0, 0, "main");
     parent.child_protos = vec![1];
     let child = proto(child_code, Vec::new(), 0, 1, "child");

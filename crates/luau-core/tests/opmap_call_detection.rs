@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! CALL must be assigned, and must not be stolen by CAPTURE.
 //!
 //! ── THE BUG ─────────────────────────────────────────────────────────────
@@ -47,8 +50,8 @@ use std::path::{Path, PathBuf};
 /// exactly as `luau-cli` does. Falls back to detector inference only when the
 /// database has no entry, which is the same order of precedence the CLI uses.
 fn decompile_like_product(bytes: &[u8]) -> Option<String> {
-    let db_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../opmap_db/roblox_v9_live.json");
+    let db_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opmap_db/roblox_v9_live.json");
     if let Ok((db, _warnings)) = luau_core::parser::opmap_db::OpmapDb::load(&db_path) {
         if let Ok(chunk) = luau_core::parser::parse(bytes) {
             if let Some(entry_id) = match db.lookup(&chunk) {
@@ -60,7 +63,10 @@ fn decompile_like_product(bytes: &[u8]) -> Option<String> {
                 if let Some(entry) = db.get(&entry_id).cloned() {
                     if let Ok((src, _)) = luau_core::decompile_with_plan(
                         bytes,
-                        &luau_core::DecodePlan { prior: None, exact: Some(&entry) },
+                        &luau_core::DecodePlan {
+                            prior: None,
+                            exact: Some(&entry),
+                        },
                     ) {
                         return Some(src);
                     }
@@ -108,7 +114,9 @@ fn call_is_assigned_for_every_shuffled_chunk() {
 
     let mut missing = Vec::new();
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
         // DECODE THE WAY THE PRODUCT DOES. This called `luau_core::decompile`,
         // which runs detector-only opmap inference. On CameraModule that pins
         // 33 of the 40 opcode bytes the chunk uses, fills 4 by bijection and
@@ -130,9 +138,17 @@ fn call_is_assigned_for_every_shuffled_chunk() {
         if !src.lines().any(|l| l.contains("SHUFFLE MAP")) {
             continue;
         }
-        let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         if !map_has_opcode(&src, "CALL") {
-            let stolen_by = if map_has_opcode(&src, "CAPTURE") { " (CAPTURE is assigned)" } else { "" };
+            let stolen_by = if map_has_opcode(&src, "CAPTURE") {
+                " (CAPTURE is assigned)"
+            } else {
+                ""
+            };
             missing.push(format!("{}{}", name, stolen_by));
         }
     }
@@ -163,14 +179,20 @@ fn large_modules_emit_calls_not_empty_tables() {
 
     let mut broken = Vec::new();
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
         // Same reason as the call site above: decode with the measured DB,
         // which is what every real invocation does.
         let src = match decompile_like_product(&bytes) {
             Some(s) => s,
             None => continue,
         };
-        let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
 
         let protos: usize = src
             .lines()
@@ -189,7 +211,10 @@ fn large_modules_emit_calls_not_empty_tables() {
             continue; // only meaningful for substantial chunks
         }
 
-        let code: Vec<&str> = src.lines().filter(|l| !l.trim_start().starts_with("--")).collect();
+        let code: Vec<&str> = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect();
         // A call site looks like `name(` or `obj:method(`.
         let call_sites = code
             .iter()

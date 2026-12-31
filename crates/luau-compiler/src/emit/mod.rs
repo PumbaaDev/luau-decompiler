@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Render an encoded [`crate::vm::Module`] as a self-contained Luau script
 //! that decrypts (Phase 2+) and interprets the embedded bytecode.
 

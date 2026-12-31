@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Emit AST nodes as Luau source code with proper indentation.
 
 use crate::ast::*;
@@ -8,7 +11,25 @@ const INDENT: &str = "    ";
 pub fn emit_block(out: &mut String, stmts: &[Stat], depth: usize) {
     for (i, stmt) in stmts.iter().enumerate() {
         let before = out.len();
-        emit_stat(out, stmt, depth);
+        // Luau requires `return`, `break` and `continue` to be the LAST
+        // statement of a block. When the lifter leaves one mid-block (code
+        // that is reachable by another path follows it), wrap it in `do ... end`
+        // so the program keeps its exact behaviour and still parses.
+        if i + 1 < stmts.len() && is_block_terminator(stmt) {
+            indent(out, depth);
+            out.push_str(
+                "do
+",
+            );
+            emit_stat(out, stmt, depth + 1);
+            indent(out, depth);
+            out.push_str(
+                "end
+",
+            );
+        } else {
+            emit_stat(out, stmt, depth);
+        }
 
         // A statement that begins with '(' fuses with the line above it. Lua's
         // grammar does not treat a newline as a separator, so
@@ -40,6 +61,98 @@ pub fn emit_block(out: &mut String, stmts: &[Stat], depth: usize) {
     }
 }
 
+/// True when `stat` holds a `continue` that targets the enclosing loop
+/// (nested loops and function bodies own their own `continue`).
+fn has_loop_continue(stat: &Stat) -> bool {
+    let any = |b: &[Stat]| b.iter().any(has_loop_continue);
+    match stat {
+        Stat::Continue => true,
+        Stat::If {
+            then_body,
+            elseif_clauses,
+            else_body,
+            ..
+        } => {
+            any(then_body)
+                || elseif_clauses.iter().any(|(_, b)| any(b))
+                || else_body.as_deref().is_some_and(any)
+        }
+        Stat::DoBlock { body } => any(body),
+        _ => false,
+    }
+}
+
+/// True when `name` occurs in `text` as a whole identifier.
+fn mentions_identifier(text: &str, name: &str) -> bool {
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + name.len()..].chars().next();
+        !before.is_some_and(is_id) && !after.is_some_and(is_id)
+    })
+}
+
+/// Luau rejects `repeat ... continue ... local x ... until x`: the `continue`
+/// jumps over a local that the `until` condition reads. The bytecode keeps the
+/// value in a register that survives the jump, so declaring the local before
+/// the loop and assigning it inside matches that behaviour. Returns the names
+/// to declare before the loop and the rewritten body.
+fn hoist_repeat_locals(body: &[Stat], cond_str: &str) -> (Vec<String>, Vec<Stat>) {
+    let Some(first_continue) = body.iter().position(has_loop_continue) else {
+        return (Vec::new(), body.to_vec());
+    };
+    let mut hoisted = Vec::new();
+    let mut out = Vec::with_capacity(body.len());
+    for (i, stat) in body.iter().enumerate() {
+        match stat {
+            Stat::Local { names, values }
+                if i > first_continue && names.iter().any(|n| mentions_identifier(cond_str, n)) =>
+            {
+                hoisted.extend(names.iter().cloned());
+                if !values.is_empty() {
+                    out.push(Stat::Assign {
+                        targets: names.iter().map(|n| Expr::Name(n.clone())).collect(),
+                        values: values.clone(),
+                    });
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    (hoisted, out)
+}
+
+/// True when `target` is a Field/Index chain whose innermost object is a
+/// string literal (`("s").f`, `("s")[k].g`). Such a target is valid Luau once
+/// the literal is parenthesised, which `emit_expr` does for a string object.
+fn string_rooted_lvalue(target: &Expr) -> bool {
+    let mut cur = match target {
+        Expr::Field { object, .. } | Expr::Index { object, .. } => object.as_ref(),
+        _ => return false,
+    };
+    loop {
+        match cur {
+            Expr::Field { object, .. } | Expr::Index { object, .. } => cur = object.as_ref(),
+            Expr::String(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// True for statements Luau only accepts as the last statement of a block.
+/// A `return` of a single non-truthy-then ternary is expanded to an
+/// `if/else` statement by the emitter and so is not a terminator.
+fn is_block_terminator(stmt: &Stat) -> bool {
+    match stmt {
+        Stat::Break | Stat::Continue => true,
+        Stat::Return { values } => match values.as_slice() {
+            [Expr::Ternary { then_expr, .. }] => is_provably_truthy(then_expr),
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
 fn indent(out: &mut String, depth: usize) {
     for _ in 0..depth {
         out.push_str(INDENT);
@@ -52,18 +165,31 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
             // Phase B0.108: single-name local with non-truthy ternary →
             // expand to `local x; if cond then x = a else x = b end`.
             if names.len() == 1 && values.len() == 1 {
-                if let Expr::Ternary { cond, then_expr, else_expr } = &values[0] {
+                if let Expr::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } = &values[0]
+                {
                     if !is_provably_truthy(then_expr) {
                         indent(out, depth);
                         out.push_str(&format!("local {}\n", names[0]));
                         indent(out, depth);
                         out.push_str(&format!("if {} then\n", emit_expr(cond, depth)));
                         indent(out, depth + 1);
-                        out.push_str(&format!("{} = {}\n", names[0], emit_expr(then_expr, depth + 1)));
+                        out.push_str(&format!(
+                            "{} = {}\n",
+                            names[0],
+                            emit_expr(then_expr, depth + 1)
+                        ));
                         indent(out, depth);
                         out.push_str("else\n");
                         indent(out, depth + 1);
-                        out.push_str(&format!("{} = {}\n", names[0], emit_expr(else_expr, depth + 1)));
+                        out.push_str(&format!(
+                            "{} = {}\n",
+                            names[0],
+                            emit_expr(else_expr, depth + 1)
+                        ));
                         indent(out, depth);
                         out.push_str("end\n");
                         return;
@@ -90,7 +216,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
             // the register was assigned at all, and the semantic checker works
             // on the emitted text.
             //
-            // Measured 19 Aug 2026 on a large corpus module: 110 declarations
+            // Measured 19 Aug 2026 on 623_Beesmas2024BQuests: 110 declarations
             // were rendered bare by this strip, and ALL SIX names the checker
             // reported as `declared_never_assigned` were among them. That file's
             // bytecode carries 122 LOADNIL instructions, 12 of them writing the
@@ -123,13 +249,46 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
             // valid.  Emit as a comment instead of broken syntax.
             if targets.len() == 1 {
                 let probe = emit_expr(&targets[0], 0);
-                if probe.starts_with('(') || probe.starts_with('"') || probe.starts_with('\'') {
+                // Only Name / Field / Index are assignable; `v + 3 = 8` and
+                // `f() = x` print without a leading quote or paren.
+                let not_an_lvalue = !matches!(
+                    &targets[0],
+                    Expr::Name(_) | Expr::Field { .. } | Expr::Index { .. }
+                );
+                // p3g_w4: a Field/Index chain rooted in a STRING literal is a
+                // real statement, not a mis-track. Lua 5.1 deobf-tools
+                // captures load a string into the register and then write
+                // through it (1c49c23f: `LOADK R12 "Frame"` pc 931 is the only
+                // definition reaching `SETTABLE R12 "Name" "Credit"` pc 1219).
+                // `("Frame").Name = "Credit"` is valid Luau (prefixexp
+                // `(exp)`); `emit_block` adds the `;` disambiguator. The other
+                // `(`-led roots (`({})[k]`, `(a and b).x`) stay comments: those
+                // are the shapes lifter mis-tracks produce (p3f_w2).
+                // Kill switch: LUAU_NO_STRING_ROOT_LVALUE=1.
+                let string_root = string_rooted_lvalue(&targets[0])
+                    && std::env::var_os("LUAU_NO_STRING_ROOT_LVALUE").is_none();
+                if not_an_lvalue
+                    || (!string_root
+                        && (probe.starts_with('(')
+                            || probe.starts_with('"')
+                            || probe.starts_with('\'')))
+                {
                     indent(out, depth);
-                    let trunc = if probe.len() > 80 { &probe[..80] } else { &probe };
+                    let trunc = if probe.len() > 80 {
+                        &probe[..80]
+                    } else {
+                        &probe
+                    };
                     let val_str = if values.len() == 1 {
                         let v = emit_expr(&values[0], 0);
-                        if v.len() > 80 { v[..80].to_string() } else { v }
-                    } else { "...".to_string() };
+                        if v.len() > 80 {
+                            v[..80].to_string()
+                        } else {
+                            v
+                        }
+                    } else {
+                        "...".to_string()
+                    };
                     out.push_str(&format!("-- invalid lvalue: {} = {}\n", trunc, val_str));
                     return;
                 }
@@ -137,16 +296,29 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
             // Phase B0.108: single-target assign with non-truthy ternary →
             // expand to `if cond then x = a else x = b end`.
             if targets.len() == 1 && values.len() == 1 {
-                if let Expr::Ternary { cond, then_expr, else_expr } = &values[0] {
+                if let Expr::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } = &values[0]
+                {
                     if !is_provably_truthy(then_expr) {
                         indent(out, depth);
                         out.push_str(&format!("if {} then\n", emit_expr(cond, depth)));
                         indent(out, depth + 1);
-                        out.push_str(&format!("{} = {}\n", emit_expr(&targets[0], depth + 1), emit_expr(then_expr, depth + 1)));
+                        out.push_str(&format!(
+                            "{} = {}\n",
+                            emit_expr(&targets[0], depth + 1),
+                            emit_expr(then_expr, depth + 1)
+                        ));
                         indent(out, depth);
                         out.push_str("else\n");
                         indent(out, depth + 1);
-                        out.push_str(&format!("{} = {}\n", emit_expr(&targets[0], depth + 1), emit_expr(else_expr, depth + 1)));
+                        out.push_str(&format!(
+                            "{} = {}\n",
+                            emit_expr(&targets[0], depth + 1),
+                            emit_expr(else_expr, depth + 1)
+                        ));
                         indent(out, depth);
                         out.push_str("end\n");
                         return;
@@ -181,10 +353,18 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                             out.push_str(&emit_expr(right, depth));
                             out.push('\n');
                             true
-                        } else { false }
-                    } else { false }
-                } else { false }
-            } else { false };
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             if !emitted_compound {
                 let lhs: Vec<String> = targets.iter().map(|e| emit_expr(e, depth)).collect();
                 out.push_str(&lhs.join(", "));
@@ -227,11 +407,17 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
         }
 
         Stat::Repeat { body, condition } => {
+            let cond_str = emit_expr(condition, depth);
+            let (hoisted, body) = hoist_repeat_locals(body, &cond_str);
+            if !hoisted.is_empty() {
+                indent(out, depth);
+                out.push_str(&format!("local {}\n", hoisted.join(", ")));
+            }
             indent(out, depth);
             out.push_str("repeat\n");
-            emit_block(out, body, depth + 1);
+            emit_block(out, &body, depth + 1);
             indent(out, depth);
-            out.push_str(&format!("until {}\n", emit_expr(condition, depth)));
+            out.push_str(&format!("until {}\n", cond_str));
         }
 
         Stat::NumericFor {
@@ -280,7 +466,12 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
             if values.is_empty() {
                 out.push_str("return\n");
             } else if values.len() == 1 {
-                if let Expr::Ternary { cond, then_expr, else_expr } = &values[0] {
+                if let Expr::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } = &values[0]
+                {
                     if !is_provably_truthy(then_expr) {
                         // Phase B0.107: full_moon 2.1.1 doesn't support Luau
                         // if-expressions.  When a return has a single Ternary
@@ -288,13 +479,30 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                         // can't use `return cond and a or b` (semantically
                         // wrong) or `return if c then a else b` (unparseable).
                         // Expand to if-statement form instead.
+                        //
+                        // Each arm is emitted as a `return` STATEMENT, not an
+                        // expression, so a ternary nested in an arm gets the
+                        // same expansion. As an expression it rendered
+                        // `return #f == 0 and nil or g(f)`, which returns g(f)
+                        // when #f == 0 (AdoptMe alert_lure_ready
+                        // find_furniture_function, RIVALS LootLibrary).
                         out.push_str(&format!("if {} then\n", emit_expr(cond, depth)));
-                        indent(out, depth + 1);
-                        out.push_str(&format!("return {}\n", emit_expr(then_expr, depth + 1)));
+                        emit_stat(
+                            out,
+                            &Stat::Return {
+                                values: vec![(**then_expr).clone()],
+                            },
+                            depth + 1,
+                        );
                         indent(out, depth);
                         out.push_str("else\n");
-                        indent(out, depth + 1);
-                        out.push_str(&format!("return {}\n", emit_expr(else_expr, depth + 1)));
+                        emit_stat(
+                            out,
+                            &Stat::Return {
+                                values: vec![(**else_expr).clone()],
+                            },
+                            depth + 1,
+                        );
                         indent(out, depth);
                         out.push_str("end\n");
                         return;
@@ -342,7 +550,12 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
         // than crashing.
         Stat::LocalFunction { name, func } => {
             indent(out, depth);
-            if let Expr::Function { params, is_vararg, body } = func {
+            if let Expr::Function {
+                params,
+                is_vararg,
+                body,
+            } = func
+            {
                 let mut param_list = params.join(", ");
                 if *is_vararg {
                     if !params.is_empty() {
@@ -355,11 +568,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                 indent(out, depth);
                 out.push_str("end\n");
             } else {
-                out.push_str(&format!(
-                    "local {} = {}\n",
-                    name,
-                    emit_expr(func, depth)
-                ));
+                out.push_str(&format!("local {} = {}\n", name, emit_expr(func, depth)));
             }
         }
 
@@ -368,9 +577,25 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
         // parameter of the underlying `Expr::Function` — we strip it so the
         // rendered source matches the idiomatic `:method` sugar.  When
         // false we render as `function obj.method(params) ... end`.
-        Stat::MethodFunction { receiver, method, is_method, func } => {
+        Stat::MethodFunction {
+            receiver,
+            method,
+            is_method,
+            func,
+        } => {
             indent(out, depth);
-            if let Expr::Function { params, is_vararg, body } = func {
+            // `function a.b.c()` only accepts a Name{.Name} path and a plain
+            // identifier method; anything else must use the assign form.
+            let sugar_ok = is_valid_identifier(method) && is_function_name_path(receiver);
+            if let (
+                true,
+                Expr::Function {
+                    params,
+                    is_vararg,
+                    body,
+                },
+            ) = (sugar_ok, func)
+            {
                 let sep = if *is_method { ":" } else { "." };
                 // For `:method` sugar, skip a leading implicit `self` param
                 // if present.  If the lifter produced method-function shape
@@ -399,13 +624,16 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
                 indent(out, depth);
                 out.push_str("end\n");
             } else {
-                // Defensive fallback: treat as assign.
-                let sep = if *is_method { ":" } else { "." };
+                // Assign form. `self` stays an explicit first parameter in
+                // `func`, so `recv.method = function(self, ...)` is equivalent
+                // to the `:method` sugar. Non-identifier names use `[...]`.
+                let field = Expr::Field {
+                    object: Box::new(receiver.clone()),
+                    field: method.clone(),
+                };
                 out.push_str(&format!(
-                    "{}{}{} = {}\n",
-                    emit_prefix_expr(receiver, depth),
-                    sep,
-                    method,
+                    "{} = {}\n",
+                    emit_expr(&field, depth),
                     emit_expr(func, depth)
                 ));
             }
@@ -413,7 +641,7 @@ fn emit_stat(out: &mut String, stmt: &Stat, depth: usize) {
     }
 }
 
-fn emit_expr(expr: &Expr, depth: usize) -> String {
+pub(crate) fn emit_expr(expr: &Expr, depth: usize) -> String {
     match expr {
         Expr::Nil => "nil".to_string(),
         Expr::Bool(b) => b.to_string(),
@@ -476,11 +704,31 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
             // The VM has native BAND/BOR/etc opcodes but the source must use the
             // bit32 library.
             match op {
-                BinOp::BAnd => format!("bit32.band({}, {})", emit_expr(left, depth), emit_expr(right, depth)),
-                BinOp::BOr => format!("bit32.bor({}, {})", emit_expr(left, depth), emit_expr(right, depth)),
-                BinOp::BXor => format!("bit32.bxor({}, {})", emit_expr(left, depth), emit_expr(right, depth)),
-                BinOp::Shl => format!("bit32.lshift({}, {})", emit_expr(left, depth), emit_expr(right, depth)),
-                BinOp::Shr => format!("bit32.rshift({}, {})", emit_expr(left, depth), emit_expr(right, depth)),
+                BinOp::BAnd => format!(
+                    "bit32.band({}, {})",
+                    emit_expr(left, depth),
+                    emit_expr(right, depth)
+                ),
+                BinOp::BOr => format!(
+                    "bit32.bor({}, {})",
+                    emit_expr(left, depth),
+                    emit_expr(right, depth)
+                ),
+                BinOp::BXor => format!(
+                    "bit32.bxor({}, {})",
+                    emit_expr(left, depth),
+                    emit_expr(right, depth)
+                ),
+                BinOp::Shl => format!(
+                    "bit32.lshift({}, {})",
+                    emit_expr(left, depth),
+                    emit_expr(right, depth)
+                ),
+                BinOp::Shr => format!(
+                    "bit32.rshift({}, {})",
+                    emit_expr(left, depth),
+                    emit_expr(right, depth)
+                ),
                 _ => {
                     let left_str = emit_expr_with_parens(left, Some(*op), true, depth);
                     let right_str = emit_expr_with_parens(right, Some(*op), false, depth);
@@ -505,10 +753,7 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
                 // `-(-x)` would emit `--x` (comment syntax!) so we must
                 // parenthesise.  Similarly `-<binop>` can change meaning:
                 // `-(a - b)` must NOT become `-a - b`.
-                UnOp::Negate => matches!(
-                    operand.as_ref(),
-                    Expr::UnOp { .. } | Expr::BinOp { .. }
-                ),
+                UnOp::Negate => matches!(operand.as_ref(), Expr::UnOp { .. } | Expr::BinOp { .. }),
                 // `not <binop>` needs parens: `not a or b` != `not (a or b)`.
                 UnOp::Not => matches!(operand.as_ref(), Expr::BinOp { .. }),
                 // `#<binop>` needs parens: `#a .. b` != `#(a .. b)`.
@@ -544,12 +789,7 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
             let obj_str = emit_prefix_expr(object, depth);
             let args_str: Vec<String> = args.iter().map(|a| emit_expr(a, depth)).collect();
             if is_valid_identifier(method) {
-                format!(
-                    "{}:{}({})",
-                    obj_str,
-                    method,
-                    args_str.join(", ")
-                )
+                format!("{}:{}({})", obj_str, method, args_str.join(", "))
             } else {
                 // Desugar to index + call, passing self explicitly
                 let s = emit_string(method);
@@ -588,16 +828,27 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
             }
 
             // Short tables (1-3 simple sequential values) can be inline
+            // `...` / `(...)` is a one-token value: `{...}` and `{a, ...}`
+            // read as the source wrote them, not as a three-line table.
+            let is_vararg_token = |e: &Expr| match e {
+                Expr::Varargs => true,
+                Expr::Paren(inner) => matches!(**inner, Expr::Varargs),
+                _ => false,
+            };
             let is_short_inline = fields.len() <= 3
-                && fields.iter().all(|f| matches!(f, TableField::Sequential(e) if is_simple_literal(e)));
+                && fields.iter().all(|f| {
+                    matches!(f, TableField::Sequential(e)
+                        if is_simple_literal(e) || is_vararg_token(e))
+                });
 
             if is_short_inline {
-                let items: Vec<String> = fields.iter().map(|f| {
-                    match f {
+                let items: Vec<String> = fields
+                    .iter()
+                    .map(|f| match f {
                         TableField::Sequential(val) => emit_expr(val, depth),
                         _ => unreachable!(),
-                    }
-                }).collect();
+                    })
+                    .collect();
                 return format!("{{{}}}", items.join(", "));
             }
 
@@ -630,8 +881,14 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
                         // when the key is a string literal that forms a valid
                         // Luau identifier. Matches the Named table-field form.
                         let ident_key = if let Expr::String(s) = key {
-                            if is_valid_identifier(s) { Some(s.clone()) } else { None }
-                        } else { None };
+                            if is_valid_identifier(s) {
+                                Some(s.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let val_s = emit_expr(val, depth + 1);
                         if let Some(s) = ident_key {
                             out.push_str(&format!("{} = {}", s, val_s));
@@ -650,8 +907,7 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
                 // keyed (hash) sections; commas within a section.  This makes
                 // the output unambiguous for the Luau parser.
                 if i + 1 < fields.len() {
-                    let next_is_sequential =
-                        matches!(fields[i + 1], TableField::Sequential(_));
+                    let next_is_sequential = matches!(fields[i + 1], TableField::Sequential(_));
                     if is_sequential != next_is_sequential {
                         out.push(';');
                     } else {
@@ -703,7 +959,12 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
         // minimal flat form.  We delegate the parenthesisation decision to
         // `emit_prefix_expr` via the existing needs_parens rules (Ternary
         // is added to that list below).
-        Expr::Ternary { cond, then_expr, else_expr } => {
+        Expr::Paren(inner) => format!("({})", emit_expr(inner, depth)),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
             // Phase B0.107: full_moon 2.1.1 (our parse validator) doesn't
             // support Luau if-expressions (`if c then a else b` as expr).
             // Always use `cond and a or b` form.  When then_expr is provably
@@ -713,12 +974,69 @@ fn emit_expr(expr: &Expr, depth: usize) -> String {
             // is the best we can do without if-expression support in the
             // validator.  Return-statement ternaries get special expansion
             // in the Stat::Return handler instead.
+            //
+            // p9_w24: a literal-bool arm has an EXACT and/or form, so the
+            // lossy `c and a or b` is not used there (5489 initSerialFX:
+            // `c and (d ~= nil) or true` was constantly true).
+            if let Some(exact) = exact_bool_arm_ternary(cond, then_expr, else_expr) {
+                return emit_expr(&exact, depth);
+            }
             let cond_s = emit_expr_with_parens(cond, Some(BinOp::And), true, depth);
             let a_s = emit_expr_with_parens(then_expr, Some(BinOp::And), false, depth);
             let ab_s = format!("{} and {}", cond_s, a_s);
             let b_s = emit_expr_with_parens(else_expr, Some(BinOp::Or), false, depth);
             format!("{} or {}", ab_s, b_s)
         }
+    }
+}
+
+/// `not cond`, flipping a plain `==` / `~=` (both exact for any operands) and
+/// wrapping anything else in `not (..)`.
+fn negate_for_ternary(cond: &Expr) -> Expr {
+    match cond {
+        Expr::BinOp {
+            left,
+            op: op @ (BinOp::Eq | BinOp::NotEq),
+            right,
+        } => Expr::BinOp {
+            left: left.clone(),
+            op: if *op == BinOp::Eq { BinOp::NotEq } else { BinOp::Eq },
+            right: right.clone(),
+        },
+        _ => Expr::UnOp {
+            op: UnOp::Not,
+            operand: Box::new(cond.clone()),
+        },
+    }
+}
+
+/// p9_w24: exact boolean-algebra forms of a ternary with a literal-bool arm.
+///
+/// * `c ? false : true`            = `not c`
+/// * `c ? false : b`               = `not c and b`
+/// * `c ? a : true` (a maybe falsy) = `not c or a`
+///
+/// `c and a or b` is wrong in all three (`c and false or b` is always `b`;
+/// `c and a or true` is always true when `a` is false/nil). Other shapes keep
+/// the compact form. `LUAU_NO_P9_W24_TERNARY_BOOL=1` restores the old output.
+fn exact_bool_arm_ternary(cond: &Expr, then_expr: &Expr, else_expr: &Expr) -> Option<Expr> {
+    if std::env::var_os("LUAU_NO_P9_W24_TERNARY_BOOL").is_some() {
+        return None;
+    }
+    let not_c = negate_for_ternary(cond);
+    match (then_expr, else_expr) {
+        (Expr::Bool(false), Expr::Bool(true)) => Some(not_c),
+        (Expr::Bool(false), b) => Some(Expr::BinOp {
+            left: Box::new(not_c),
+            op: BinOp::And,
+            right: Box::new(b.clone()),
+        }),
+        (a, Expr::Bool(true)) if !is_provably_truthy(a) => Some(Expr::BinOp {
+            left: Box::new(not_c),
+            op: BinOp::Or,
+            right: Box::new(a.clone()),
+        }),
+        _ => None,
     }
 }
 
@@ -753,20 +1071,48 @@ pub(crate) fn is_provably_truthy(e: &Expr) -> bool {
         // null-safe accessor `t and (t.n or default) or default` expressible
         // as `and`/`or`: the inner `or` is always truthy even though neither
         // operand is on its own.
-        Expr::BinOp { op: BinOp::Or, right, .. } => is_provably_truthy(right),
+        Expr::BinOp {
+            op: BinOp::Or,
+            right,
+            ..
+        } => is_provably_truthy(right),
         // `a and b` yields `a` when `a` is falsy, so BOTH sides must be truthy.
-        Expr::BinOp { op: BinOp::And, left, right } => {
-            is_provably_truthy(left) && is_provably_truthy(right)
-        }
+        Expr::BinOp {
+            op: BinOp::And,
+            left,
+            right,
+        } => is_provably_truthy(left) && is_provably_truthy(right),
         // A ternary is truthy exactly when both of its arms are.
-        Expr::Ternary { then_expr, else_expr, .. } => {
-            is_provably_truthy(then_expr) && is_provably_truthy(else_expr)
-        }
+        Expr::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => is_provably_truthy(then_expr) && is_provably_truthy(else_expr),
         _ => false,
     }
 }
 
+/// p11_w28: integers up to this value are always decimal. A bytecode number is
+/// an f64 with no radix, so `0x1E` vs `30` cannot be recovered; decimal reads
+/// better for the small values (timeouts, sizes, colour channels) that fill
+/// real code. Larger bitmask-shaped values keep the hex form.
+const DECIMAL_SMALL_MAX: i64 = 0x7FF;
+
+/// `LUAU_NO_P11_POLISH` (all p11_w28 polish) or `LUAU_HEX_SMALL` restores the
+/// old heuristic. Read once: `emit_number` runs for every literal.
+fn decimal_small_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LUAU_NO_P11_POLISH").is_none()
+            && std::env::var_os("LUAU_HEX_SMALL").is_none()
+    })
+}
+
 fn emit_number(n: f64) -> String {
+    emit_number_with(n, decimal_small_enabled())
+}
+
+fn emit_number_with(n: f64, decimal_small: bool) -> String {
     if n.is_nan() {
         return "0/0".to_string();
     }
@@ -790,7 +1136,8 @@ fn emit_number(n: f64) -> String {
         // Heuristic: positive integers that look like bitmasks render as hex
         // for readability — power-of-two flags, low/high anchored masks, and
         // sparse bit patterns.  Conservative: ordinary numbers stay decimal.
-        if as_i64 > 8 && as_i64 <= u32::MAX as i64 {
+        let hex_floor = if decimal_small { DECIMAL_SMALL_MAX } else { 8 };
+        if as_i64 > hex_floor && as_i64 <= u32::MAX as i64 {
             let u = as_i64 as u32;
             if looks_like_bitmask(u) {
                 return format!("0x{:X}", u);
@@ -909,11 +1256,11 @@ fn emit_string(s: &str) -> String {
     for b in s.bytes() {
         match b {
             b'\\' => escaped.push_str("\\\\"),
-            b'"'  => escaped.push_str("\\\""),
+            b'"' => escaped.push_str("\\\""),
             b'\n' => escaped.push_str("\\n"),
             b'\r' => escaped.push_str("\\r"),
             b'\t' => escaped.push_str("\\t"),
-            0     => escaped.push_str("\\000"),
+            0 => escaped.push_str("\\000"),
             // Remaining control characters and non-ASCII: use zero-padded
             // 3-digit decimal escape so a following digit character is never
             // absorbed into the escape sequence (e.g. "\0055" vs "\55").
@@ -925,6 +1272,18 @@ fn emit_string(s: &str) -> String {
     }
     escaped.push('"');
     escaped
+}
+
+/// True when `e` is a `Name` or `Name.Name...` path, the only receiver shapes
+/// the `function a.b.c()` statement accepts.
+fn is_function_name_path(e: &Expr) -> bool {
+    match e {
+        Expr::Name(n) => is_valid_identifier(n),
+        Expr::Field { object, field } => {
+            is_valid_identifier(field) && is_function_name_path(object)
+        }
+        _ => false,
+    }
 }
 
 /// Try to render `s` as a Luau long-string literal `[[...]]` (or `[=[...]=]`
@@ -958,7 +1317,11 @@ fn try_emit_long_string(s: &str) -> Option<String> {
     for level in 0..=8 {
         let eq: String = "=".repeat(level);
         let close = format!("]{}]", eq);
-        if !s.contains(&close) {
+        // The first occurrence of the closer in `content + closer` must be the
+        // real closer. Content ending in `]` (level 0) or `]=` (level 1) would
+        // otherwise close early and leave a stray bracket.
+        let probe = format!("{}{}", s, close);
+        if probe.find(&close) == Some(s.len()) {
             // Insert a leading newline only if user content begins with `]`,
             // which would otherwise be ambiguous; not strictly required.
             return Some(format!("[{}[{}]{}]", eq, s, eq));
@@ -985,14 +1348,31 @@ fn is_valid_identifier(name: &str) -> bool {
     }
     !matches!(
         name,
-        "and" | "break" | "continue" | "do" | "else" | "elseif" | "end"
-            | "false" | "for" | "function" | "if" | "in" | "local" | "nil"
-            | "not" | "or" | "repeat" | "return" | "then" | "true" | "until"
-            | "while"
-        // NOTE: `type` and `export` are CONTEXTUAL keywords in Luau, not
-        // reserved words — `local type = 5` and `t.export` are both legal.
-        // Listing them here turned the stdlib global `type` into the string
-        // literal `("type")`, which is not callable.
+        "and"
+            | "break"
+            | "continue"
+            | "do"
+            | "else"
+            | "elseif"
+            | "end"
+            | "false"
+            | "for"
+            | "function"
+            | "if"
+            | "in"
+            | "local"
+            | "nil"
+            | "not"
+            | "or"
+            | "repeat"
+            | "return"
+            | "then"
+            | "true"
+            | "until"
+            | "while" // NOTE: `type` and `export` are CONTEXTUAL keywords in Luau, not
+                      // reserved words — `local type = 5` and `t.export` are both legal.
+                      // Listing them here turned the stdlib global `type` into the string
+                      // literal `("type")`, which is not callable.
     )
 }
 
@@ -1004,16 +1384,16 @@ fn is_valid_identifier(name: &str) -> bool {
 fn emit_prefix_expr(expr: &Expr, depth: usize) -> String {
     let needs_parens = match expr {
         Expr::Function { .. }
-            | Expr::Table { .. }
-            | Expr::Number(_)
-            | Expr::String(_)
-            | Expr::Bool(_)
-            | Expr::Nil
-            | Expr::BinOp { .. }
-            | Expr::UnOp { .. }
-            | Expr::Varargs
-            | Expr::Vector(..)
-            | Expr::Ternary { .. } => true,
+        | Expr::Table { .. }
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Bool(_)
+        | Expr::Nil
+        | Expr::BinOp { .. }
+        | Expr::UnOp { .. }
+        | Expr::Varargs
+        | Expr::Vector(..)
+        | Expr::Ternary { .. } => true,
         // Non-identifier names are emitted as quoted strings by emit_expr,
         // so they need parens in prefix position (e.g., ("string"):Method()).
         Expr::Name(n) if !is_valid_identifier(n) => true,
@@ -1026,7 +1406,12 @@ fn emit_prefix_expr(expr: &Expr, depth: usize) -> String {
     }
 }
 
-fn emit_expr_with_parens(expr: &Expr, parent_op: Option<BinOp>, is_left: bool, depth: usize) -> String {
+fn emit_expr_with_parens(
+    expr: &Expr,
+    parent_op: Option<BinOp>,
+    is_left: bool,
+    depth: usize,
+) -> String {
     let s = emit_expr(expr, depth);
     if let Expr::BinOp { op, .. } = expr {
         if let Some(parent) = parent_op {
@@ -1072,7 +1457,10 @@ fn emit_expr_with_parens(expr: &Expr, parent_op: Option<BinOp>, is_left: bool, d
 
 /// Check if an expression is a simple literal (for inline table formatting)
 fn is_simple_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::Name(_))
+    matches!(
+        expr,
+        Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::Name(_)
+    )
 }
 
 #[cfg(test)]
@@ -1090,25 +1478,67 @@ mod tests {
         Expr::Name(s.to_string())
     }
 
+    // ---------- p11_w28: small integers are decimal ----------
+
+    #[test]
+    fn p11_integers_up_to_0x7ff_are_decimal() {
+        // The bytecode stores every number as an f64: there is no record of
+        // whether the source wrote 0x1E or 30, and decimal reads better.
+        for (v, want) in [
+            (16.0, "16"),
+            (30.0, "30"),
+            (60.0, "60"),
+            (120.0, "120"),
+            (255.0, "255"),
+            (256.0, "256"),
+            (300.0, "300"),
+            (400.0, "400"),
+            (600.0, "600"),
+            (1024.0 - 1.0, "1023"),
+            (1800.0, "1800"),
+            (2047.0, "2047"),
+        ] {
+            assert_eq!(emit_number(v), want, "value {v}");
+        }
+    }
+
+    #[test]
+    fn p11_hex_still_fires_above_0x7ff() {
+        assert_eq!(emit_number(2048.0), "0x800");
+        assert_eq!(emit_number(4096.0), "0x1000");
+        assert_eq!(emit_number(65535.0), "0xFFFF");
+        assert_eq!(emit_number(0xFF00 as f64), "0xFF00");
+        assert_eq!(emit_number(4294967295.0), "0xFFFFFFFF");
+    }
+
+    #[test]
+    fn p11_kill_switch_restores_the_old_hex_heuristic() {
+        assert_eq!(emit_number_with(255.0, false), "0xFF");
+        assert_eq!(emit_number_with(300.0, false), "0x12C");
+        assert_eq!(emit_number_with(255.0, true), "255");
+    }
+
     // ---------- Hex literal output ----------
 
     #[test]
     fn hex_emits_for_power_of_two_above_threshold() {
+        // p11_w28: the legacy heuristic (LUAU_HEX_SMALL), now off by default.
         // 16 is power-of-two, >= 16 → hex
-        assert_eq!(emit_number(16.0), "0x10");
-        assert_eq!(emit_number(256.0), "0x100");
-        assert_eq!(emit_number(65536.0), "0x10000");
+        assert_eq!(emit_number_with(16.0, false), "0x10");
+        assert_eq!(emit_number_with(256.0, false), "0x100");
+        assert_eq!(emit_number_with(65536.0, false), "0x10000");
         // B0.44C spec examples
-        assert_eq!(emit_number(1024.0), "0x400");
-        assert_eq!(emit_number(4096.0), "0x1000");
+        assert_eq!(emit_number_with(1024.0, false), "0x400");
+        assert_eq!(emit_number_with(4096.0, false), "0x1000");
     }
 
     #[test]
     fn hex_emits_for_low_anchored_full_mask() {
+        // p11_w28: the legacy heuristic (LUAU_HEX_SMALL), now off by default.
         // 0xFF, 0xFFFF, 0xFFFFFFFF — classic masks
-        assert_eq!(emit_number(255.0), "0xFF");
-        assert_eq!(emit_number(65535.0), "0xFFFF");
-        assert_eq!(emit_number(4294967295.0), "0xFFFFFFFF");
+        assert_eq!(emit_number_with(255.0, false), "0xFF");
+        assert_eq!(emit_number_with(65535.0, false), "0xFFFF");
+        assert_eq!(emit_number_with(4294967295.0, false), "0xFFFFFFFF");
     }
 
     #[test]
@@ -1121,15 +1551,16 @@ mod tests {
 
     #[test]
     fn hex_emits_for_sparse_bit_pattern() {
+        // p11_w28: the legacy heuristic (LUAU_HEX_SMALL), now off by default.
         // 0x101 = 257 has 2 bits set, >= 256 → hex
-        assert_eq!(emit_number(257.0), "0x101");
+        assert_eq!(emit_number_with(257.0, false), "0x101");
         // 0x808 = 2056 has 2 bits set, >= 256 → hex
-        assert_eq!(emit_number(2056.0), "0x808");
+        assert_eq!(emit_number_with(2056.0, false), "0x808");
         // Below the >= 256 threshold, sparse small values stay decimal:
         // 0x88 = 136 has 2 bits set BUT < 256 → decimal (could be a count)
-        assert_eq!(emit_number(136.0), "136");
+        assert_eq!(emit_number_with(136.0, false), "136");
         // 10 (existing lifter test value) — sparse but small, stays decimal
-        assert_eq!(emit_number(10.0), "10");
+        assert_eq!(emit_number_with(10.0, false), "10");
     }
 
     #[test]
@@ -1196,10 +1627,12 @@ mod tests {
         // Loop over every value 0..=8 to pin down the full range.
         for i in 0_i64..=8 {
             let s = emit_number(i as f64);
-            assert_eq!(s, format!("{i}"),
-                "value {i} rendered wrong (got {s:?}, expected decimal)");
-            assert!(!s.starts_with("0x"),
-                "value {i} leaked as hex: {s:?}");
+            assert_eq!(
+                s,
+                format!("{i}"),
+                "value {i} rendered wrong (got {s:?}, expected decimal)"
+            );
+            assert!(!s.starts_with("0x"), "value {i} leaked as hex: {s:?}");
         }
     }
 
@@ -1209,15 +1642,19 @@ mod tests {
         // return false from every branch.  Defense-in-depth check so
         // future refactors don't silently reintroduce the over-fire.
         for u in 0_u32..=8 {
-            assert!(!looks_like_bitmask(u),
-                "looks_like_bitmask({u}) returned true — must be false for small values");
+            assert!(
+                !looks_like_bitmask(u),
+                "looks_like_bitmask({u}) returned true — must be false for small values"
+            );
         }
         // But 16 (first legal power-of-two) should still fire:
         assert!(looks_like_bitmask(16));
         // And 9..=15 should stay decimal too (too small for readability win).
         for u in 9_u32..=15 {
-            assert!(!looks_like_bitmask(u),
-                "looks_like_bitmask({u}) fires — values 9..=15 should stay decimal");
+            assert!(
+                !looks_like_bitmask(u),
+                "looks_like_bitmask({u}) fires — values 9..=15 should stay decimal"
+            );
         }
     }
 
@@ -1283,6 +1720,23 @@ mod tests {
     }
 
     #[test]
+    fn long_string_ending_in_bracket_does_not_close_early() {
+        // Content ending in `]` plus the closer `]]` reads `]]]`, which the
+        // lexer closes after two brackets, leaving a stray `]`.
+        let out = emit_string(
+            "[%* %* remaining]
+x]",
+        );
+        assert!(out.starts_with("[=["), "expected level-1, got: {out}");
+        // Level 1 also closes early on content ending `]=`, so use level 2.
+        let out = emit_string(
+            "a
+]]b]=",
+        );
+        assert!(out.starts_with("[==["), "expected level-2, got: {out}");
+    }
+
+    #[test]
     fn long_string_skipped_for_leading_newline() {
         // Luau eats leading newline of long-string → fall back to quoted form
         let out = emit_string("\nhello");
@@ -1317,76 +1771,124 @@ mod tests {
     #[test]
     fn paren_pow_right_assoc_flat() {
         // a^b^c should emit flat (not a^(b^c))
-        let e = binop(name("a"), BinOp::Pow, binop(name("b"), BinOp::Pow, name("c")));
+        let e = binop(
+            name("a"),
+            BinOp::Pow,
+            binop(name("b"), BinOp::Pow, name("c")),
+        );
         assert_eq!(emit_expr(&e, 0), "a ^ b ^ c");
     }
 
     #[test]
     fn paren_pow_left_grouping_keeps_parens() {
         // (a^b)^c needs parens on left
-        let e = binop(binop(name("a"), BinOp::Pow, name("b")), BinOp::Pow, name("c"));
+        let e = binop(
+            binop(name("a"), BinOp::Pow, name("b")),
+            BinOp::Pow,
+            name("c"),
+        );
         assert_eq!(emit_expr(&e, 0), "(a ^ b) ^ c");
     }
 
     #[test]
     fn paren_concat_right_assoc_flat() {
         // a..b..c should emit flat
-        let e = binop(name("a"), BinOp::Concat, binop(name("b"), BinOp::Concat, name("c")));
+        let e = binop(
+            name("a"),
+            BinOp::Concat,
+            binop(name("b"), BinOp::Concat, name("c")),
+        );
         assert_eq!(emit_expr(&e, 0), "a .. b .. c");
     }
 
     #[test]
     fn paren_sub_left_assoc_keeps_right_parens() {
         // a-(b-c) MUST keep parens — left-assoc, equal-prec on right
-        let e = binop(name("a"), BinOp::Sub, binop(name("b"), BinOp::Sub, name("c")));
+        let e = binop(
+            name("a"),
+            BinOp::Sub,
+            binop(name("b"), BinOp::Sub, name("c")),
+        );
         assert_eq!(emit_expr(&e, 0), "a - (b - c)");
     }
 
     #[test]
     fn paren_sub_left_assoc_left_flat() {
         // (a-b)-c should be flat
-        let e = binop(binop(name("a"), BinOp::Sub, name("b")), BinOp::Sub, name("c"));
+        let e = binop(
+            binop(name("a"), BinOp::Sub, name("b")),
+            BinOp::Sub,
+            name("c"),
+        );
         assert_eq!(emit_expr(&e, 0), "a - b - c");
     }
 
     #[test]
     fn paren_lower_prec_child_keeps_parens() {
         // (a + b) * c — `+` has lower prec than `*`
-        let e = binop(binop(name("a"), BinOp::Add, name("b")), BinOp::Mul, name("c"));
+        let e = binop(
+            binop(name("a"), BinOp::Add, name("b")),
+            BinOp::Mul,
+            name("c"),
+        );
         assert_eq!(emit_expr(&e, 0), "(a + b) * c");
         // a * (b + c)
-        let e2 = binop(name("a"), BinOp::Mul, binop(name("b"), BinOp::Add, name("c")));
+        let e2 = binop(
+            name("a"),
+            BinOp::Mul,
+            binop(name("b"), BinOp::Add, name("c")),
+        );
         assert_eq!(emit_expr(&e2, 0), "a * (b + c)");
     }
 
     #[test]
     fn paren_higher_prec_child_no_parens() {
         // a + b * c — `*` has higher prec
-        let e = binop(name("a"), BinOp::Add, binop(name("b"), BinOp::Mul, name("c")));
+        let e = binop(
+            name("a"),
+            BinOp::Add,
+            binop(name("b"), BinOp::Mul, name("c")),
+        );
         assert_eq!(emit_expr(&e, 0), "a + b * c");
         // a * b + c
-        let e2 = binop(binop(name("a"), BinOp::Mul, name("b")), BinOp::Add, name("c"));
+        let e2 = binop(
+            binop(name("a"), BinOp::Mul, name("b")),
+            BinOp::Add,
+            name("c"),
+        );
         assert_eq!(emit_expr(&e2, 0), "a * b + c");
     }
 
     #[test]
     fn paren_add_left_assoc_flat() {
         // a+b+c should be flat (left-assoc, equal-prec on left = no parens)
-        let e = binop(binop(name("a"), BinOp::Add, name("b")), BinOp::Add, name("c"));
+        let e = binop(
+            binop(name("a"), BinOp::Add, name("b")),
+            BinOp::Add,
+            name("c"),
+        );
         assert_eq!(emit_expr(&e, 0), "a + b + c");
     }
 
     #[test]
     fn paren_add_left_assoc_right_grouping_keeps_parens() {
         // a + (b + c) — left-assoc, equal-prec on right needs parens
-        let e = binop(name("a"), BinOp::Add, binop(name("b"), BinOp::Add, name("c")));
+        let e = binop(
+            name("a"),
+            BinOp::Add,
+            binop(name("b"), BinOp::Add, name("c")),
+        );
         assert_eq!(emit_expr(&e, 0), "a + (b + c)");
     }
 
     #[test]
     fn paren_concat_left_grouping_keeps_parens() {
         // (a..b)..c — right-assoc parent, equal-prec on left needs parens
-        let e = binop(binop(name("a"), BinOp::Concat, name("b")), BinOp::Concat, name("c"));
+        let e = binop(
+            binop(name("a"), BinOp::Concat, name("b")),
+            BinOp::Concat,
+            name("c"),
+        );
         assert_eq!(emit_expr(&e, 0), "(a .. b) .. c");
     }
 
@@ -1475,6 +1977,229 @@ mod tests {
         };
         let out = emit_stmt_str(&s);
         assert_eq!(out, "function Obj:method(a)\nend\n");
+    }
+
+    #[test]
+    fn method_function_with_non_identifier_name_uses_assign_form() {
+        // `function tbl2.nil(a)` and `function t["1"].1(a)` do not parse.
+        let s = Stat::MethodFunction {
+            receiver: name("tbl2"),
+            method: "nil".to_string(),
+            is_method: false,
+            func: func(vec!["a"], false, vec![]),
+        };
+        assert_eq!(
+            emit_stmt_str(&s),
+            "tbl2[\"nil\"] = function(a)
+end
+"
+        );
+        let s = Stat::MethodFunction {
+            receiver: Expr::Field {
+                object: Box::new(name("tbl")),
+                field: "1".to_string(),
+            },
+            method: "1".to_string(),
+            is_method: false,
+            func: func(vec!["a"], false, vec![]),
+        };
+        assert_eq!(
+            emit_stmt_str(&s),
+            "tbl[\"1\"][\"1\"] = function(a)
+end
+"
+        );
+        let s = Stat::MethodFunction {
+            receiver: Expr::Field {
+                object: Box::new(name("tbl")),
+                field: "1".to_string(),
+            },
+            method: "go".to_string(),
+            is_method: true,
+            func: func(vec!["self", "a"], false, vec![]),
+        };
+        assert_eq!(
+            emit_stmt_str(&s),
+            "tbl[\"1\"].go = function(self, a)
+end
+"
+        );
+    }
+
+    #[test]
+    fn mid_block_terminators_are_wrapped_in_do_end() {
+        let ret = Stat::Return { values: vec![] };
+        let call = Stat::ExprStat(Expr::Call {
+            func: Box::new(name("f")),
+            args: vec![],
+        });
+        for (term, text) in [
+            (ret.clone(), "return"),
+            (Stat::Break, "break"),
+            (Stat::Continue, "continue"),
+        ] {
+            let mut out = String::new();
+            emit_block(&mut out, &[term.clone(), call.clone()], 0);
+            assert_eq!(
+                out,
+                format!(
+                    "do
+    {text}
+end
+f()
+"
+                )
+            );
+            let mut last = String::new();
+            emit_block(&mut last, &[call.clone(), term], 0);
+            assert_eq!(
+                last,
+                format!(
+                    "f()
+{text}
+"
+                ),
+                "last statement stays bare"
+            );
+        }
+    }
+
+    #[test]
+    fn repeat_local_read_by_until_is_hoisted_past_a_continue() {
+        let guard = Stat::If {
+            condition: name("c"),
+            then_body: vec![Stat::Continue],
+            elseif_clauses: vec![],
+            else_body: None,
+        };
+        let decl = Stat::Local {
+            names: vec!["ready".to_string()],
+            values: vec![name("g")],
+        };
+        let other = Stat::Local {
+            names: vec!["unused".to_string()],
+            values: vec![name("h")],
+        };
+        let s = Stat::Repeat {
+            body: vec![guard.clone(), decl, other],
+            condition: name("ready"),
+        };
+        let out = emit_stmt_str(&s);
+        assert_eq!(
+            out,
+            "local ready
+repeat
+    if c then
+        continue
+    end
+    ready = g
+    local unused = h
+until ready
+"
+        );
+        // No continue before the local: untouched.
+        let decl = Stat::Local {
+            names: vec!["ready".to_string()],
+            values: vec![name("g")],
+        };
+        let s = Stat::Repeat {
+            body: vec![decl, guard],
+            condition: name("ready"),
+        };
+        assert!(emit_stmt_str(&s).starts_with(
+            "repeat
+    local ready = g
+"
+        ));
+    }
+
+    #[test]
+    fn assignment_to_an_arithmetic_expression_is_commented_not_emitted() {
+        let s = Stat::Assign {
+            targets: vec![Expr::BinOp {
+                left: Box::new(name("v83")),
+                op: BinOp::Add,
+                right: Box::new(Expr::Number(3.0)),
+            }],
+            values: vec![Expr::Number(8.0)],
+        };
+        assert_eq!(emit_stmt_str(&s), "-- invalid lvalue: v83 + 3 = 8\n");
+    }
+
+    fn sfield(root: &str, field: &str) -> Expr {
+        Expr::Field {
+            object: Box::new(Expr::String(root.to_string())),
+            field: field.to_string(),
+        }
+    }
+
+    /// p3g_w4: a write through a register that really holds a string (Lua 5.1
+    /// deobf-tools captures: `LOADK R12 "Frame"` then `SETTABLE R12 "Name"
+    /// "Credit"`) is the statement `("Frame").Name = "Credit"`. That is valid
+    /// Lua/Luau syntax (prefixexp `(exp)`), so it must be emitted, not turned
+    /// into a comment: commenting it drops a statement the bytecode executes.
+    #[test]
+    fn string_rooted_field_assignment_is_emitted_not_commented() {
+        let s = Stat::Assign {
+            targets: vec![sfield("Frame", "Name")],
+            values: vec![Expr::String("Credit".to_string())],
+        };
+        assert_eq!(emit_stmt_str(&s), "(\"Frame\").Name = \"Credit\"\n");
+    }
+
+    #[test]
+    fn string_rooted_index_chain_assignment_is_emitted_not_commented() {
+        // ("getfenv").getfenv[("getfenv").getfenv] = "getfenv"
+        let s = Stat::Assign {
+            targets: vec![Expr::Index {
+                object: Box::new(sfield("getfenv", "getfenv")),
+                key: Box::new(sfield("getfenv", "getfenv")),
+            }],
+            values: vec![Expr::String("getfenv".to_string())],
+        };
+        assert_eq!(
+            emit_stmt_str(&s),
+            "(\"getfenv\").getfenv[(\"getfenv\").getfenv] = \"getfenv\"\n"
+        );
+    }
+
+    /// The emitted line starts with `(`; after another statement it must get
+    /// the `;` disambiguator or Luau parses it as a call on the line above.
+    #[test]
+    fn string_rooted_assignment_after_a_statement_gets_the_semicolon() {
+        let first = Stat::Assign {
+            targets: vec![name("x")],
+            values: vec![Expr::Field {
+                object: Box::new(name("a")),
+                field: "b".to_string(),
+            }],
+        };
+        let second = Stat::Assign {
+            targets: vec![sfield("Frame", "Parent")],
+            values: vec![name("x")],
+        };
+        let mut out = String::new();
+        emit_block(&mut out, &[first, second], 0);
+        assert_eq!(out, "x = a.b\n;(\"Frame\").Parent = x\n");
+    }
+
+    /// Only a string-literal root is relaxed. A table-literal root such as
+    /// `({})[k] = v` is the shape lifter mis-tracks produce (p3f_w2) and stays
+    /// a comment.
+    #[test]
+    fn table_rooted_assignment_stays_commented() {
+        let s = Stat::Assign {
+            targets: vec![Expr::Index {
+                object: Box::new(Expr::Table { fields: vec![] }),
+                key: Box::new(name("k")),
+            }],
+            values: vec![name("v")],
+        };
+        assert!(
+            emit_stmt_str(&s).starts_with("-- invalid lvalue: "),
+            "{}",
+            emit_stmt_str(&s)
+        );
     }
 
     #[test]
@@ -1611,13 +2336,14 @@ mod tests {
 
     #[test]
     fn ternary_uses_and_or_for_bool_false_then() {
-        // Phase B0.107: even Bool(false) uses and/or form
+        // Phase B0.107 printed `cond and false or true`, which is constantly
+        // `true`; p9_w24 prints the exact `not cond` for a false/true pair.
         let e = Expr::Ternary {
             cond: Box::new(name("cond")),
             then_expr: Box::new(Expr::Bool(false)),
             else_expr: Box::new(Expr::Bool(true)),
         };
-        assert_eq!(emit_expr(&e, 0), "cond and false or true");
+        assert_eq!(emit_expr(&e, 0), "not cond");
     }
 
     #[test]
@@ -1681,7 +2407,11 @@ mod tests {
         // opt-in only.
         let e = binop(name("cond"), BinOp::And, name("a"));
         assert_eq!(emit_expr(&e, 0), "cond and a");
-        let e2 = binop(binop(name("cond"), BinOp::And, name("a")), BinOp::Or, name("b"));
+        let e2 = binop(
+            binop(name("cond"), BinOp::And, name("a")),
+            BinOp::Or,
+            name("b"),
+        );
         assert_eq!(emit_expr(&e2, 0), "cond and a or b");
     }
 
@@ -1769,6 +2499,31 @@ mod tests {
     }
 
     #[test]
+    fn return_ternary_nested_non_truthy_arm_expands_too() {
+        // `if f then (if empty then return nil end; return g) else return nil end`
+        // folded to nested ternaries must not emit `empty and nil or g`,
+        // which returns g when `empty` holds.
+        let inner = Expr::Ternary {
+            cond: Box::new(name("empty")),
+            then_expr: Box::new(Expr::Nil),
+            else_expr: Box::new(name("g")),
+        };
+        let stmts = vec![Stat::Return {
+            values: vec![Expr::Ternary {
+                cond: Box::new(name("f")),
+                then_expr: Box::new(inner),
+                else_expr: Box::new(Expr::Nil),
+            }],
+        }];
+        let mut out = String::new();
+        emit_block(&mut out, &stmts, 0);
+        assert_eq!(
+            out,
+            "if f then\n    if empty then\n        return nil\n    else\n        return g\n    end\nelse\n    return nil\nend\n"
+        );
+    }
+
+    #[test]
     fn return_ternary_truthy_stays_inline() {
         // return cond and "yes" or "no" — string is provably truthy
         let stmts = vec![Stat::Return {
@@ -1797,7 +2552,10 @@ mod tests {
         }];
         let mut out = String::new();
         emit_block(&mut out, &stmts, 0);
-        assert_eq!(out, "local x\nif cond then\n    x = a\nelse\n    x = b\nend\n");
+        assert_eq!(
+            out,
+            "local x\nif cond then\n    x = a\nelse\n    x = b\nend\n"
+        );
     }
 
     #[test]
@@ -1878,8 +2636,14 @@ mod tests {
         let out = emit_expr(&e, 0);
         // The string "foo\nbar" should render as long string [[foo\nbar]]
         // and be spaced from the opening [ to avoid [[[
-        assert!(out.starts_with("v0[ "), "expected space after `[`, got: {out}");
-        assert!(!out.contains("[[["), "must not contain [[[ ambiguity: {out}");
+        assert!(
+            out.starts_with("v0[ "),
+            "expected space after `[`, got: {out}"
+        );
+        assert!(
+            !out.contains("[[["),
+            "must not contain [[[ ambiguity: {out}"
+        );
     }
 
     #[test]
@@ -1913,7 +2677,10 @@ mod tests {
             Expr::Number(-1.0)
         )));
         assert!(is_provably_truthy(&binop(
-            Expr::Field { object: Box::new(name("t")), field: "n".to_string() },
+            Expr::Field {
+                object: Box::new(name("t")),
+                field: "n".to_string()
+            },
             BinOp::Or,
             Expr::String("d".to_string())
         )));
@@ -1970,7 +2737,11 @@ mod tests {
             object: Box::new(name("t")),
             field: "k".to_string(),
         }));
-        assert!(!is_provably_truthy(&binop(name("a"), BinOp::Add, name("b"))));
+        assert!(!is_provably_truthy(&binop(
+            name("a"),
+            BinOp::Add,
+            name("b")
+        )));
         assert!(!is_provably_truthy(&Expr::UnOp {
             op: UnOp::Negate,
             operand: Box::new(name("x")),
@@ -1986,7 +2757,7 @@ mod tests {
         // CORRECTED 19 Aug 2026: `local x = nil` now KEEPS its initialiser.
         //
         // This test pinned a COSMETIC choice, not a correctness property - the
-        // two forms are identical to Lua. Measured on a large corpus module:
+        // two forms are identical to Lua. Measured on 623_Beesmas2024BQuests:
         // stripping rendered 110 declarations bare, and all six names the
         // semantic checker reported as `declared_never_assigned` were among
         // them. That file's bytecode carries 122 LOADNIL instructions, 12 of
@@ -1994,10 +2765,14 @@ mod tests {
         // assigned value. The strip destroyed the evidence and manufactured 61
         // false-positive defects corpus-wide (93 -> 32).
         let mut out = String::new();
-        emit_stat(&mut out, &Stat::Local {
-            names: vec!["x".into()],
-            values: vec![Expr::Nil],
-        }, 0);
+        emit_stat(
+            &mut out,
+            &Stat::Local {
+                names: vec!["x".into()],
+                values: vec![Expr::Nil],
+            },
+            0,
+        );
         assert_eq!(out.trim(), "local x = nil");
     }
 
@@ -2005,10 +2780,14 @@ mod tests {
     fn b094b_local_trailing_nils_stripped() {
         // local x, y = 1, nil → local x, y = 1
         let mut out = String::new();
-        emit_stat(&mut out, &Stat::Local {
-            names: vec!["x".into(), "y".into()],
-            values: vec![Expr::Number(1.0), Expr::Nil],
-        }, 0);
+        emit_stat(
+            &mut out,
+            &Stat::Local {
+                names: vec!["x".into(), "y".into()],
+                values: vec![Expr::Number(1.0), Expr::Nil],
+            },
+            0,
+        );
         assert_eq!(out.trim(), "local x, y = 1");
     }
 
@@ -2018,10 +2797,14 @@ mod tests {
         // is kept. Trailing nils are still stripped when a REAL value survives
         // (see b094b_local_trailing_nils_stripped, unchanged and still passing).
         let mut out = String::new();
-        emit_stat(&mut out, &Stat::Local {
-            names: vec!["x".into(), "y".into()],
-            values: vec![Expr::Nil, Expr::Nil],
-        }, 0);
+        emit_stat(
+            &mut out,
+            &Stat::Local {
+                names: vec!["x".into(), "y".into()],
+                values: vec![Expr::Nil, Expr::Nil],
+            },
+            0,
+        );
         assert_eq!(out.trim(), "local x, y = nil, nil");
     }
 
@@ -2029,10 +2812,14 @@ mod tests {
     fn b094b_local_non_trailing_nil_preserved() {
         // local x, y = nil, 1 → stays as local x, y = nil, 1
         let mut out = String::new();
-        emit_stat(&mut out, &Stat::Local {
-            names: vec!["x".into(), "y".into()],
-            values: vec![Expr::Nil, Expr::Number(1.0)],
-        }, 0);
+        emit_stat(
+            &mut out,
+            &Stat::Local {
+                names: vec!["x".into(), "y".into()],
+                values: vec![Expr::Nil, Expr::Number(1.0)],
+            },
+            0,
+        );
         assert_eq!(out.trim(), "local x, y = nil, 1");
     }
 
@@ -2040,10 +2827,14 @@ mod tests {
     fn b094b_local_non_nil_preserved() {
         // local x = 42 → stays as local x = 42
         let mut out = String::new();
-        emit_stat(&mut out, &Stat::Local {
-            names: vec!["x".into()],
-            values: vec![Expr::Number(42.0)],
-        }, 0);
+        emit_stat(
+            &mut out,
+            &Stat::Local {
+                names: vec!["x".into()],
+                values: vec![Expr::Number(42.0)],
+            },
+            0,
+        );
         assert_eq!(out.trim(), "local x = 42");
     }
 

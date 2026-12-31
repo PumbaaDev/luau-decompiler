@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -22,15 +25,15 @@ use super::super::{infer_main_proto_upval_names, is_sane_identifier};
 use crate::parser::types::{Constant, Proto};
 
 // Canonical (non-shuffled) Luau v6 opcode bytes.
-const OP_GETGLOBAL: u8   = 7;
-const OP_SETGLOBAL: u8   = 8;
-const OP_GETUPVAL: u8    = 9;
-const OP_GETIMPORT: u8   = 12;
-const OP_GETTABLEKS: u8  = 15;
-const OP_NEWCLOSURE: u8  = 19;
-const OP_NAMECALL: u8    = 20;
-const OP_CALL: u8        = 21;
-const OP_RETURN: u8      = 22;
+const OP_GETGLOBAL: u8 = 7;
+const OP_SETGLOBAL: u8 = 8;
+const OP_GETUPVAL: u8 = 9;
+const OP_GETIMPORT: u8 = 12;
+const OP_GETTABLEKS: u8 = 15;
+const OP_NEWCLOSURE: u8 = 19;
+const OP_NAMECALL: u8 = 20;
+const OP_CALL: u8 = 21;
+const OP_RETURN: u8 = 22;
 
 fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
     let du = d as u16 as u32;
@@ -44,9 +47,15 @@ fn insn_abc(op: u8, a: u8, b: u8, c: u8) -> u32 {
 fn pack_import(ids: &[u32]) -> u32 {
     let count = (ids.len() as u32) & 0x3;
     let mut v = count << 30;
-    if !ids.is_empty()   { v |= (ids[0] & 0x3FF) << 20; }
-    if ids.len() >= 2    { v |= (ids[1] & 0x3FF) << 10; }
-    if ids.len() >= 3    { v |=  ids[2] & 0x3FF;        }
+    if !ids.is_empty() {
+        v |= (ids[0] & 0x3FF) << 20;
+    }
+    if ids.len() >= 2 {
+        v |= (ids[1] & 0x3FF) << 10;
+    }
+    if ids.len() >= 3 {
+        v |= ids[2] & 0x3FF;
+    }
     v
 }
 
@@ -81,10 +90,10 @@ fn b043b_is_sane_identifier_accepts_plain_names() {
 #[test]
 fn b043b_is_sane_identifier_rejects_bad_strings() {
     assert!(!is_sane_identifier(""));
-    assert!(!is_sane_identifier("1foo"));      // starts with digit
-    assert!(!is_sane_identifier("foo.bar"));   // dotted
-    assert!(!is_sane_identifier("foo-bar"));   // hyphen
-    assert!(!is_sane_identifier(" name"));     // leading space
+    assert!(!is_sane_identifier("1foo")); // starts with digit
+    assert!(!is_sane_identifier("foo.bar")); // dotted
+    assert!(!is_sane_identifier("foo-bar")); // hyphen
+    assert!(!is_sane_identifier(" name")); // leading space
 }
 
 // ─── Pattern 1: SETGLOBAL <- upval ───────────────────────────────────
@@ -101,15 +110,17 @@ fn b043b_setglobal_from_upval_names_by_global_name() {
     let code = vec![
         insn_abc(OP_GETUPVAL, 0, 0, 0),
         insn_ad(OP_SETGLOBAL, 0, 0),
-        0,                                // AUX for SETGLOBAL
+        0, // AUX for SETGLOBAL
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let constants = vec![Constant::String("MyConfig".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
     assert_eq!(names.len(), 1);
-    assert_eq!(names[0], "MyConfig",
-        "SETGLOBAL <- GETUPVAL should name the upval by the global it's written to");
+    assert_eq!(
+        names[0], "MyConfig",
+        "SETGLOBAL <- GETUPVAL should name the upval by the global it's written to"
+    );
 }
 
 #[test]
@@ -135,8 +146,11 @@ fn b043b_setglobal_from_upval_does_not_fire_after_overwrite() {
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
     assert_eq!(names.len(), 1);
-    assert!(names[0].is_empty() || names[0] != "Unrelated",
-        "overwrite must break the GETUPVAL → SETGLOBAL chain; got {:?}", names[0]);
+    assert!(
+        names[0].is_empty() || names[0] != "Unrelated",
+        "overwrite must break the GETUPVAL → SETGLOBAL chain; got {:?}",
+        names[0]
+    );
 }
 
 #[test]
@@ -159,8 +173,11 @@ fn b043b_setglobal_rejects_non_identifier_names() {
     let constants = vec![Constant::String("not.an.ident".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert!(names[0].is_empty(),
-        "non-identifier global name must not be used as upval name; got {:?}", names[0]);
+    assert!(
+        names[0].is_empty(),
+        "non-identifier global name must not be used as upval name; got {:?}",
+        names[0]
+    );
 }
 
 // ─── Pattern 5: NAMECALL-based instance/signal/remote detection ──────
@@ -177,15 +194,17 @@ fn b043b_namecall_connect_names_upval_as_signal() {
     let code = vec![
         insn_abc(OP_GETUPVAL, 0, 0, 0),
         insn_abc(OP_NAMECALL, 0, 0, 0),
-        0,                                // AUX = 0 (K[0])
+        0, // AUX = 0 (K[0])
         insn_abc(OP_CALL, 0, 2, 1),
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let constants = vec![Constant::String("Connect".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "signal",
-        "`:Connect(...)` on an upval must name it \"signal\"");
+    assert_eq!(
+        names[0], "signal",
+        "`:Connect(...)` on an upval must name it \"signal\""
+    );
 }
 
 #[test]
@@ -201,8 +220,10 @@ fn b043b_namecall_fireserver_names_upval_as_remote() {
     let constants = vec![Constant::String("FireServer".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "remote",
-        "`:FireServer(...)` on an upval must name it \"remote\"");
+    assert_eq!(
+        names[0], "remote",
+        "`:FireServer(...)` on an upval must name it \"remote\""
+    );
 }
 
 #[test]
@@ -219,8 +240,10 @@ fn b043b_namecall_findfirstancestor_names_upval_as_instance() {
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
     // No field access was observed → we get "instance", not "script".
-    assert_eq!(names[0], "instance",
-        "`:FindFirstAncestor(...)` alone must name upval \"instance\" (no field-access evidence)");
+    assert_eq!(
+        names[0], "instance",
+        "`:FindFirstAncestor(...)` alone must name upval \"instance\" (no field-access evidence)"
+    );
 }
 
 #[test]
@@ -236,8 +259,10 @@ fn b043b_namecall_invokeserver_names_upval_as_remote() {
     let constants = vec![Constant::String("InvokeServer".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "remote",
-        "`:InvokeServer(...)` on an upval must name it \"remote\"");
+    assert_eq!(
+        names[0], "remote",
+        "`:InvokeServer(...)` on an upval must name it \"remote\""
+    );
 }
 
 // ─── Pattern 6: require(upval) ───────────────────────────────────────
@@ -254,8 +279,8 @@ fn b043b_require_upval_names_as_module_via_getimport() {
     //   3: CALL R0, 2, 2        -- require(R1)
     //   4: RETURN R0, 1
     let code = vec![
-        insn_ad(OP_GETIMPORT, 0, 1),  // D = 1 (K[1] = Import)
-        pack_import(&[0]),            // AUX = packed import ids
+        insn_ad(OP_GETIMPORT, 0, 1), // D = 1 (K[1] = Import)
+        pack_import(&[0]),           // AUX = packed import ids
         insn_abc(OP_GETUPVAL, 1, 0, 0),
         insn_abc(OP_CALL, 0, 2, 2),
         insn_abc(OP_RETURN, 0, 1, 0),
@@ -266,8 +291,10 @@ fn b043b_require_upval_names_as_module_via_getimport() {
     ];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "module",
-        "require(upval_0) via GETIMPORT should name upval_0 \"module\"");
+    assert_eq!(
+        names[0], "module",
+        "require(upval_0) via GETIMPORT should name upval_0 \"module\""
+    );
 }
 
 #[test]
@@ -290,8 +317,10 @@ fn b043b_require_upval_names_as_module_via_getglobal() {
     let constants = vec![Constant::String("require".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "module",
-        "require(upval_0) via GETGLOBAL should name upval_0 \"module\"");
+    assert_eq!(
+        names[0], "module",
+        "require(upval_0) via GETGLOBAL should name upval_0 \"module\""
+    );
 }
 
 #[test]
@@ -315,8 +344,11 @@ fn b043b_non_require_call_does_not_trigger_module_naming() {
     let constants = vec![Constant::String("print".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_ne!(names[0], "module",
-        "print(upval_0) must not trigger pattern 6 module naming; got {:?}", names[0]);
+    assert_ne!(
+        names[0], "module",
+        "print(upval_0) must not trigger pattern 6 module naming; got {:?}",
+        names[0]
+    );
 }
 
 // ─── Existing patterns must still work (regression guards) ───────────
@@ -327,15 +359,17 @@ fn b043b_getservice_still_names_upval_game() {
     let code = vec![
         insn_abc(OP_GETUPVAL, 0, 0, 0),
         insn_abc(OP_NAMECALL, 0, 0, 0),
-        0,                                 // AUX = K[0] = "GetService"
+        0, // AUX = K[0] = "GetService"
         insn_abc(OP_CALL, 0, 2, 2),
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let constants = vec![Constant::String("GetService".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "game",
-        ":GetService() detection must still produce \"game\"");
+    assert_eq!(
+        names[0], "game",
+        ":GetService() detection must still produce \"game\""
+    );
 }
 
 #[test]
@@ -343,24 +377,24 @@ fn b043b_parent_field_still_names_upval_script() {
     // K[0] = "Parent"
     let code = vec![
         insn_abc(OP_GETUPVAL, 0, 0, 0),
-        insn_abc(OP_GETTABLEKS, 1, 0, 0),  // R1 = R0.Parent
-        0,                                  // AUX = K[0] = "Parent"
+        insn_abc(OP_GETTABLEKS, 1, 0, 0), // R1 = R0.Parent
+        0,                                // AUX = K[0] = "Parent"
         insn_abc(OP_RETURN, 1, 2, 0),
     ];
     let constants = vec![Constant::String("Parent".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "script",
-        ".Parent detection must still produce \"script\"");
+    assert_eq!(
+        names[0], "script",
+        ".Parent detection must still produce \"script\""
+    );
 }
 
 // ─── Edge: no upvalues → empty result ────────────────────────────────
 
 #[test]
 fn b043b_no_upvalues_returns_empty() {
-    let code = vec![
-        insn_abc(OP_RETURN, 0, 1, 0),
-    ];
+    let code = vec![insn_abc(OP_RETURN, 0, 1, 0)];
     let proto = make_proto(code, Vec::new(), 0);
     let names = infer_main_proto_upval_names(&proto, &[]);
     assert!(names.is_empty());
@@ -402,8 +436,11 @@ fn b043b_setglobal_does_not_override_getservice_game() {
     ];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert_eq!(names[0], "game",
-        "`:GetService` must outrank pattern-1 SETGLOBAL; got {:?}", names[0]);
+    assert_eq!(
+        names[0], "game",
+        "`:GetService` must outrank pattern-1 SETGLOBAL; got {:?}",
+        names[0]
+    );
 }
 
 // ─── Multi-upval disambiguation ──────────────────────────────────────
@@ -430,11 +467,17 @@ fn b043b_require_names_only_the_argument_upval() {
     let proto = make_proto(code, constants, 2);
     let names = infer_main_proto_upval_names(&proto, &[]);
     assert_eq!(names.len(), 2);
-    assert_eq!(names[1], "module",
-        "upval_1 (require arg) must be named \"module\"; got {:?}", names[1]);
+    assert_eq!(
+        names[1], "module",
+        "upval_1 (require arg) must be named \"module\"; got {:?}",
+        names[1]
+    );
     // upval_0 was never touched → must remain unnamed.
-    assert!(names[0].is_empty(),
-        "upval_0 (not referenced) must remain unnamed; got {:?}", names[0]);
+    assert!(
+        names[0].is_empty(),
+        "upval_0 (not referenced) must remain unnamed; got {:?}",
+        names[0]
+    );
 }
 
 // ─── DupClosure does not leak an upval signal into pattern 1 ─────────
@@ -463,6 +506,9 @@ fn b043b_newclosure_clears_reg_state() {
     let constants = vec![Constant::String("WouldBeWrongName".to_string())];
     let proto = make_proto(code, constants, 1);
     let names = infer_main_proto_upval_names(&proto, &[]);
-    assert!(names[0].is_empty() || names[0] != "WouldBeWrongName",
-        "NEWCLOSURE must invalidate pattern-1 tracking; got {:?}", names[0]);
+    assert!(
+        names[0].is_empty() || names[0] != "WouldBeWrongName",
+        "NEWCLOSURE must invalidate pattern-1 tracking; got {:?}",
+        names[0]
+    );
 }

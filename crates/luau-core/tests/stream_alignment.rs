@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Is the instruction stream aligned?
 //!
 //! ── WHY THIS QUESTION COMES FIRST ───────────────────────────────────────
@@ -69,11 +72,15 @@ fn instruction_streams_land_exactly_on_their_length() {
     let mut worst: Vec<(String, usize, usize)> = Vec::new();
 
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
         // Remap exactly as the decompiler does, so we measure the stream the
         // decompiler actually sees rather than raw shuffled bytes. Measuring
         // the raw stream would answer a different (and useless) question.
-        let Ok(mut chunk) = luau_core::parser::parse(&bytes) else { continue };
+        let Ok(mut chunk) = luau_core::parser::parse(&bytes) else {
+            continue;
+        };
         if luau_core::parser::opmap::OpcodeMap::needs_remapping(&chunk) {
             let map = luau_core::parser::opmap::OpcodeMap::detect(&chunk);
             let _ = map.remap_chunk(&mut chunk);
@@ -106,7 +113,10 @@ fn instruction_streams_land_exactly_on_their_length() {
         if bad_here > 0 {
             chunks_with_misalignment += 1;
             worst.push((
-                path.file_stem().unwrap_or_default().to_string_lossy().to_string(),
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
                 bad_here,
                 chunk.protos.len(),
             ));

@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Round-4: a register written by BOTH arms of an if/else diamond and read at
 //! the merge, with NO pre-branch binding, must keep ONE identity across the
 //! join.
 //!
 //! The mechanism (traced to raw operand fields under the MEASURED v9 map):
 //!
-//!   * a corpus module proto 15 "GetPlaceableCanvases": pc4 `JUMPIFNOT R0`,
+//!   * 16_StickerPlacer proto 15 "GetPlaceableCanvases": pc4 `JUMPIFNOT R0`,
 //!     pc5 `MOVE R2 = R0` (fallthrough arm), pc7-10 `R2 = tbl.GetLocal
 //!     PlayerCanvasSet()` (jump arm), pc11 `JUMPIFNOT R2` — the merge READS
 //!     R2. Pre-branch R2 is Unknown (never written), so
@@ -14,7 +17,7 @@
 //!     read minted an unbound `v2` that `free_var_decls` hoisted —
 //!     `declared_never_assigned`.
 //!
-//!   * another corpus module proto 10 "CheckIfSetIsReadyToCollect": same shape with
+//!   * 162_Badges proto 10 "CheckIfSetIsReadyToCollect": same shape with
 //!     inverted polarity — pc24 `JUMPIF R12`, pc25 `LOADNIL R11` (fallthrough
 //!     arm), pc49 `MOVE R11 = R14` (jump arm, the GetStat call result), pc50
 //!     `MOVE R6 = R11` at the merge. Output read `v11`, permanently nil.
@@ -113,16 +116,14 @@ fn assert_identity_survives_join(out: &str) {
         .expect("output must end in a return")
         .trim()
         .to_string();
-    let assigns = out
-        .matches(&format!("{ret_name} = "))
-        .count();
+    let assigns = out.matches(&format!("{ret_name} = ")).count();
     assert!(
         assigns >= 2,
         "`{ret_name}` must be assigned in both arms (found {assigns}):\n{out}"
     );
 }
 
-/// First-exhibit shape: JUMPIFNOT entry, fallthrough arm `MOVE R2 = R0`,
+/// StickerPlacer shape: JUMPIFNOT entry, fallthrough arm `MOVE R2 = R0`,
 /// jump arm `R2 = fetchCanvas()`, merge `RETURN R2`.
 ///
 /// ```text
@@ -144,10 +145,21 @@ fn both_arm_write_survives_merge_read() {
         insn_abc(OP_CALL, 2, 1, 2),
         insn_abc(OP_RETURN, 2, 2, 0),
     ]));
+    // Since 1 Nov 2026 the CFG keeps this span whole and it lifts as one value:
+    // the arm's MOVE copies the tested register, which is proven truthy there,
+    // so `arg1 and arg1 or fetchCanvas()` is exactly `arg1 or fetchCanvas()`.
+    // That form has no join for an identity to be lost across.
+    if out
+        .lines()
+        .any(|l| l.trim() == "return arg1 or fetchCanvas()")
+    {
+        assert!(wrong_findings(&out).is_empty(), "{out}");
+        return;
+    }
     assert_identity_survives_join(&out);
 }
 
-/// Inverted polarity: JUMPIF entry, fallthrough arm `LOADNIL R2`, jump arm
+/// Badges polarity: JUMPIF entry, fallthrough arm `LOADNIL R2`, jump arm
 /// `R2 = fetchCanvas()`, merge `RETURN R2`. The nil arm must survive as an
 /// explicit `= nil` assignment (or an else keeping the name bound) — not be
 /// deleted.

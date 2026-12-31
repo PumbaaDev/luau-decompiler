@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Arm-interior for-loop recovery.
 //!
 //! `structure_control_flow` marks if/else arm blocks `handled` and stores them

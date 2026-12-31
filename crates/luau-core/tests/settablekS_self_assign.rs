@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! `SETTABLEKS Rn.key Rn` and the `{X = "X"}` tables it folds into.
 //!
 //! ── THE ORIGINAL DEFECT (fixed; this file is now its regression guard) ───
-//! a corpus module, proto 11:
+//! `ReplicatedStorage.Stickers.StickerPlacer`, proto 11:
 //!
 //! ```text
 //! 0: LOADK       R2 K0 "GetCanvasTouchPoint"   -- R2 = a STRING
@@ -28,7 +31,7 @@
 //! invariant is FALSE, and it had been red ever since.
 //!
 //! It is refuted by ground truth, not by argument. Decoding
-//! a corpus module under `opmap_db/roblox_v9_live`
+//! `ReplicatedStorage.Beequips.BeequipTypes` under `opmap_db/roblox_v9_live`
 //! - a permutation read off the client's OWN compiler by `probe align`, so
 //! SETTABLEKS's byte there is measured, not inferred - gives:
 //!
@@ -38,7 +41,7 @@
 //! ```
 //!
 //! `tbl.__index = tbl` is the ordinary Lua metatable idiom and compiles to
-//! exactly A == B. Measured across the corpus: 69 of the 70
+//! exactly A == B. Measured on the 1,324-file union corpus: 69 of the 70
 //! `x.field = x` lines in the output are `__index`.
 //!
 //! The constructor form is no safer. `X = "X"` is an ordinary table entry, and
@@ -71,7 +74,7 @@ fn corpus_dir() -> PathBuf {
 /// The CLI silently applies the bundled measured permutation
 /// (`opmap_db/roblox_v9_live.json`) via its `bundled_db_path()`; bare
 /// `luau_core::decompile` does not, and on that weaker detector-only path
-/// the sample module still emits the artifact. Asserting against the bare API
+/// StickerPlacer still emits the artifact. Asserting against the bare API
 /// would therefore be measuring a path no shipped consumer of this tool takes.
 ///
 /// KNOWN GAP, recorded here because this helper is where it becomes visible:
@@ -80,13 +83,15 @@ fn corpus_dir() -> PathBuf {
 /// difference in output quality between the binary and the library, and it is
 /// not this test's job to paper over it.
 fn decompile_shipping(bytes: &[u8]) -> Option<String> {
-    let db_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../opmap_db/roblox_v9_live.json");
+    let db_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opmap_db/roblox_v9_live.json");
     if let Ok((db, _warnings)) = luau_core::parser::opmap_db::OpmapDb::load(&db_path) {
         if let Some(entry) = db.get("roblox_v9_live") {
             if let Ok((src, _)) = luau_core::decompile_with_plan(
                 bytes,
-                &luau_core::DecodePlan { prior: None, exact: Some(entry) },
+                &luau_core::DecodePlan {
+                    prior: None,
+                    exact: Some(entry),
+                },
             ) {
                 return Some(src);
             }
@@ -107,8 +112,8 @@ fn decompile_named(stem: &str) -> Option<String> {
 /// entry. Both of those are what the bad decode produced.
 #[test]
 fn stickerplacer_reads_the_field_it_calls() {
-    let Some(src) = decompile_named("sample_module") else {
-        eprintln!("SKIP: sample_module.bin not in corpus");
+    let Some(src) = decompile_named("16_ReplicatedStorage_Stickers_StickerPlacer") else {
+        eprintln!("SKIP: 16_ReplicatedStorage_Stickers_StickerPlacer.bin not in corpus");
         return;
     };
 
@@ -119,7 +124,7 @@ fn stickerplacer_reads_the_field_it_calls() {
         .any(|l| l.starts_with("GetCanvasTouchPoint = \"GetCanvasTouchPoint\""));
     assert!(
         !artifact,
-        "The sample module emitted `GetCanvasTouchPoint = \"GetCanvasTouchPoint\"` - the \
+        "StickerPlacer emitted `GetCanvasTouchPoint = \"GetCanvasTouchPoint\"` - the \
          SETTABLEKS byte is holding GETTABLEKS again. Instruction 1 of proto 11 is a \
          field READ; the source is `u1.GetCanvasTouchPoint(p38)`."
     );
@@ -129,7 +134,7 @@ fn stickerplacer_reads_the_field_it_calls() {
     let reads_field = src.contains(".GetCanvasTouchPoint");
     assert!(
         reads_field,
-        "The sample module no longer reads `.GetCanvasTouchPoint` off a table at all - the \
+        "StickerPlacer no longer reads `.GetCanvasTouchPoint` off a table at all - the \
          call site is gone, which is a worse failure than the artifact this guards."
     );
 }
@@ -142,11 +147,11 @@ fn stickerplacer_reads_the_field_it_calls() {
 /// this test reds. It is deliberately an assertion that the shape EXISTS.
 #[test]
 fn a_table_may_store_itself_in_its_own_field() {
-    let Some(src) = decompile_named("sample_module") else {
+    let Some(src) = decompile_named("16_ReplicatedStorage_Stickers_StickerPlacer") else {
         eprintln!("SKIP: corpus not present");
         return;
     };
-    // The sample module itself need not contain one; scan the corpus for the idiom.
+    // StickerPlacer itself need not contain one; scan the corpus for the idiom.
     let dir = corpus_dir();
     if !dir.exists() {
         eprintln!("SKIP: corpus dir {} not present", dir.display());
@@ -169,8 +174,12 @@ fn a_table_may_store_itself_in_its_own_field() {
 
     let mut found = 0usize;
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
-        let Some(src) = decompile_shipping(&bytes) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Some(src) = decompile_shipping(&bytes) else {
+            continue;
+        };
         for raw in src.lines() {
             let t = raw.trim().trim_end_matches(',');
             if let Some((lhs, rhs)) = t.split_once(" = ") {

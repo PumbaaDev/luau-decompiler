@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -36,7 +39,7 @@
 //!  10. `is_semantic_local_name` classifies generic vs semantic correctly.
 //!  11. First-write on a fresh register is still FirstDecl.
 
-use super::super::{LocalTracker, WriteKind, is_semantic_local_name};
+use super::super::{is_semantic_local_name, LocalTracker, WriteKind};
 use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
 
@@ -47,11 +50,11 @@ use crate::parser::types::{Chunk, Constant, Proto};
 //    `LuauOpcode`).  This means these end-to-end tests now genuinely
 //    exercise the NEWTABLE → seed → SETTABLEKS pipeline, in addition to
 //    the B0.51 "R(b) is Unknown, materialize it" safety net.
-const OP_NEWTABLE: u8   = 53;
+const OP_NEWTABLE: u8 = 53;
 const OP_NEWCLOSURE: u8 = 19;
-const OP_RETURN: u8     = 22;
-const OP_ADDK: u8       = 39;
-const OP_LOADN: u8      = 4;
+const OP_RETURN: u8 = 22;
+const OP_ADDK: u8 = 39;
+const OP_LOADN: u8 = 4;
 const OP_SETTABLEKS: u8 = 16;
 
 fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
@@ -161,8 +164,11 @@ fn b049_classify_write_shadow_on_semantic_rename() {
     let mut tracker = LocalTracker::new(0);
     let _ = tracker.classify_write(1, "arithmetic");
     let (kind, name) = tracker.classify_write(1, "reverse_k_arith");
-    assert_eq!(kind, WriteKind::Shadow,
-        "semantic-rename must trigger Shadow");
+    assert_eq!(
+        kind,
+        WriteKind::Shadow,
+        "semantic-rename must trigger Shadow"
+    );
     assert_eq!(name, "reverse_k_arith");
 }
 
@@ -172,8 +178,11 @@ fn b049_classify_write_reassign_on_same_name() {
     let mut tracker = LocalTracker::new(0);
     let _ = tracker.classify_write(1, "count");
     let (kind, name) = tracker.classify_write(1, "count");
-    assert_eq!(kind, WriteKind::Reassign,
-        "identical-name write must be a plain reassignment");
+    assert_eq!(
+        kind,
+        WriteKind::Reassign,
+        "identical-name write must be a plain reassignment"
+    );
     assert_eq!(name, "count");
 }
 
@@ -185,10 +194,15 @@ fn b049_classify_write_suppresses_shadow_on_generic_rename() {
     let (k1, _) = tracker.classify_write(3, "v3");
     assert_eq!(k1, WriteKind::FirstDecl);
     let (k2, n2) = tracker.classify_write(3, "v12");
-    assert_eq!(k2, WriteKind::Reassign,
-        "generic v\\d+ rename must not shadow");
-    assert_eq!(n2, "v3",
-        "Reassign must use the EXISTING declared name, not the new generic");
+    assert_eq!(
+        k2,
+        WriteKind::Reassign,
+        "generic v\\d+ rename must not shadow"
+    );
+    assert_eq!(
+        n2, "v3",
+        "Reassign must use the EXISTING declared name, not the new generic"
+    );
 }
 
 #[test]
@@ -199,8 +213,10 @@ fn b049_classify_write_suppresses_shadow_when_one_side_generic() {
     let _ = tracker.classify_write(2, "arithmetic");
     let (kind, name) = tracker.classify_write(2, "v7");
     assert_eq!(kind, WriteKind::Reassign);
-    assert_eq!(name, "arithmetic",
-        "must keep the semantic name even when new hint is generic");
+    assert_eq!(
+        name, "arithmetic",
+        "must keep the semantic name even when new hint is generic"
+    );
 }
 
 #[test]
@@ -208,8 +224,7 @@ fn b049_classify_write_params_never_shadow() {
     // Parameter registers always reassign — the register IS the param.
     let mut tracker = LocalTracker::new(2);
     let (kind, name) = tracker.classify_write(0, "renamed_arg");
-    assert_eq!(kind, WriteKind::Reassign,
-        "param reg must never shadow");
+    assert_eq!(kind, WriteKind::Reassign, "param reg must never shadow");
     assert_eq!(name, "renamed_arg");
     // Second write still Reassign.
     let (kind2, _) = tracker.classify_write(0, "another");
@@ -268,15 +283,15 @@ fn b049_two_newclosures_with_distinct_debug_names_emit_shadow_local() {
     // which is the END-TO-END post-processed output.  The shadow-local
     // invariant we still guard: NO global write to `reverse_k_arith`.
     let code = vec![
-        insn_ad(OP_NEWTABLE, 0, 0),        // NEWTABLE R0
-        0u32,                              // NEWTABLE AUX (size hint)
-        insn_ad(OP_NEWCLOSURE, 1, 1),      // NEWCLOSURE R1, child_proto[1]
-        insn_abc(OP_SETTABLEKS, 1, 0, 0),  // SETTABLEKS R0, R1, K=0
-        0u32,                              // AUX = const index 0 ("arithmetic")
-        insn_ad(OP_NEWCLOSURE, 1, 2),      // NEWCLOSURE R1, child_proto[2]
-        insn_abc(OP_SETTABLEKS, 1, 0, 0),  // SETTABLEKS R0, R1, K=1
-        1u32,                              // AUX = const index 1 ("reverse_k_arith")
-        insn_abc(OP_RETURN, 0, 2, 0),      // RETURN R0
+        insn_ad(OP_NEWTABLE, 0, 0),       // NEWTABLE R0
+        0u32,                             // NEWTABLE AUX (size hint)
+        insn_ad(OP_NEWCLOSURE, 1, 1),     // NEWCLOSURE R1, child_proto[1]
+        insn_abc(OP_SETTABLEKS, 1, 0, 0), // SETTABLEKS R0, R1, K=0
+        0u32,                             // AUX = const index 0 ("arithmetic")
+        insn_ad(OP_NEWCLOSURE, 1, 2),     // NEWCLOSURE R1, child_proto[2]
+        insn_abc(OP_SETTABLEKS, 1, 0, 0), // SETTABLEKS R0, R1, K=1
+        1u32,                             // AUX = const index 1 ("reverse_k_arith")
+        insn_abc(OP_RETURN, 0, 2, 0),     // RETURN R0
     ];
     let constants = vec![
         Constant::String("arithmetic".to_string()),
@@ -292,31 +307,46 @@ fn b049_two_newclosures_with_distinct_debug_names_emit_shadow_local() {
 
     // Both closures must appear, either as separate `local` bindings OR
     // as named fields absorbed into the B0.47/B0.48 constructor.
-    let arith_local  = out.contains("local arithmetic = function");
-    let arith_field  = out.contains("arithmetic = function");
-    let rev_local    = out.contains("local reverse_k_arith = function");
-    let rev_field    = out.contains("reverse_k_arith = function");
-    assert!(arith_local || arith_field,
-        "expected `arithmetic` to appear as local or constructor field; got:\n{}", out);
-    assert!(rev_local || rev_field,
-        "expected `reverse_k_arith` to appear as local or constructor field; got:\n{}", out);
+    let arith_local = out.contains("local arithmetic = function");
+    let arith_field = out.contains("arithmetic = function");
+    let rev_local = out.contains("local reverse_k_arith = function");
+    let rev_field = out.contains("reverse_k_arith = function");
+    assert!(
+        arith_local || arith_field,
+        "expected `arithmetic` to appear as local or constructor field; got:\n{}",
+        out
+    );
+    assert!(
+        rev_local || rev_field,
+        "expected `reverse_k_arith` to appear as local or constructor field; got:\n{}",
+        out
+    );
     // Critical shadow-local invariant: `reverse_k_arith = function` at
     // COLUMN 0 (no leading indentation) would be a global write.  The
     // constructor-field form `    reverse_k_arith = function` has
     // leading whitespace, so a strict newline+identifier match
     // distinguishes the two.
-    assert!(!out.contains("\nreverse_k_arith = function"),
-        "MUST NOT emit bare `reverse_k_arith = function` (global write); got:\n{}", out);
+    assert!(
+        !out.contains("\nreverse_k_arith = function"),
+        "MUST NOT emit bare `reverse_k_arith = function` (global write); got:\n{}",
+        out
+    );
     // Module-table must be present — either as a seeded local (`local v0 = {` /
     // `local tbl = {`) or inlined directly into return (`return {`).
     // B0.104 allows single-use table inlining.
-    let has_table = out.contains("local v0 = {") || out.contains("local tbl = {")
-        || out.contains("return {");
-    assert!(has_table,
-        "expected module-table seed or inlined `return {{`; got:\n{}", out);
+    let has_table =
+        out.contains("local v0 = {") || out.contains("local tbl = {") || out.contains("return {");
+    assert!(
+        has_table,
+        "expected module-table seed or inlined `return {{`; got:\n{}",
+        out
+    );
     // Return path must resolve to either the seeded name or an inline table.
-    assert!(out.contains("return v0") || out.contains("return tbl") || out.contains("return {"),
-        "expected `return v0` or `return tbl` or `return {{`; got:\n{}", out);
+    assert!(
+        out.contains("return v0") || out.contains("return tbl") || out.contains("return {"),
+        "expected `return v0` or `return tbl` or `return {{`; got:\n{}",
+        out
+    );
 }
 
 // ─── Arithmetic self-mutation (B0.43C LHS propagation) interaction ─
@@ -337,8 +367,11 @@ fn b049_arithmetic_self_mutation_stays_as_assign() {
     let mut tracker = LocalTracker::new(0);
     let _ = tracker.classify_write(2, "count");
     let (kind, name) = tracker.classify_write(2, "count");
-    assert_eq!(kind, WriteKind::Reassign,
-        "self-mutation `count = count + 1` must not re-declare");
+    assert_eq!(
+        kind,
+        WriteKind::Reassign,
+        "self-mutation `count = count + 1` must not re-declare"
+    );
     assert_eq!(name, "count");
 }
 
@@ -373,8 +406,11 @@ fn b049_record_name_without_recording_treats_as_generic_reassign() {
     let mut tracker = LocalTracker::new(0);
     tracker.pre_declare(9);
     let (kind, name) = tracker.classify_write(9, "x");
-    assert_eq!(kind, WriteKind::Reassign,
-        "pre_declare w/o record_name must default to Reassign on first classify");
+    assert_eq!(
+        kind,
+        WriteKind::Reassign,
+        "pre_declare w/o record_name must default to Reassign on first classify"
+    );
     assert_eq!(name, "x");
     // Subsequent same-name is still Reassign.
     let (k2, _) = tracker.classify_write(9, "x");
@@ -390,8 +426,8 @@ fn b049_b045a_single_use_inline_preserved() {
     // (the B0.45A aggressive-inline path may reduce it, but the
     // core shape is preserved).
     let code = vec![
-        insn_ad(OP_NEWCLOSURE, 0, 1),    // NEWCLOSURE R0, proto[1]
-        insn_abc(OP_RETURN, 0, 2, 0),    // RETURN R0, 1 result
+        insn_ad(OP_NEWCLOSURE, 0, 1), // NEWCLOSURE R0, proto[1]
+        insn_abc(OP_RETURN, 0, 2, 0), // RETURN R0, 1 result
     ];
     let parent = make_parent_proto(code, Vec::new());
     let child = make_child_proto("myFn");
@@ -404,8 +440,11 @@ fn b049_b045a_single_use_inline_preserved() {
     assert!(out.contains("local myFn = function") || out.contains("local function myFn") || out.contains("return function"),
         "expected `local myFn = function` / `local function myFn` / inlined `return function`; got:\n{}", out);
     // Must NOT emit `myFn = function` as a global write.
-    assert!(!out.contains("\nmyFn = function"),
-        "MUST NOT emit global `myFn = function`; got:\n{}", out);
+    assert!(
+        !out.contains("\nmyFn = function"),
+        "MUST NOT emit global `myFn = function`; got:\n{}",
+        out
+    );
 }
 
 // ─── Fresh-register FirstDecl preservation ────────────────────────
@@ -467,18 +506,26 @@ fn b049_single_newclosure_followed_by_field_assign_no_shadow() {
     // local binding or a constructor field).  More than one would mean
     // a redundant shadow; zero would mean the closure was dropped.
     let occurrences = out.matches("arithmetic = function").count();
-    assert_eq!(occurrences, 1,
+    assert_eq!(
+        occurrences, 1,
         "expected exactly 1 `arithmetic = function` emission; got {}:\n{}",
-        occurrences, out);
+        occurrences, out
+    );
     // Must not emit a bare global write (newline-prefixed identifier with
     // no `local` and no leading indentation).
-    assert!(!out.contains("\narithmetic = function"),
-        "MUST NOT emit bare `arithmetic = function` (global); got:\n{}", out);
+    assert!(
+        !out.contains("\narithmetic = function"),
+        "MUST NOT emit bare `arithmetic = function` (global); got:\n{}",
+        out
+    );
     // Module-table must be present — either as a seeded local or inlined into return.
-    let has_table = out.contains("local v0 = {") || out.contains("local tbl = {")
-        || out.contains("return {");
-    assert!(has_table,
-        "expected module-table seed or inlined `return {{`; got:\n{}", out);
+    let has_table =
+        out.contains("local v0 = {") || out.contains("local tbl = {") || out.contains("return {");
+    assert!(
+        has_table,
+        "expected module-table seed or inlined `return {{`; got:\n{}",
+        out
+    );
 }
 
 // ─── snapshot/new_since invariance under classify_write ───────────
@@ -494,8 +541,11 @@ fn b049_snapshot_still_works_after_shadow() {
     let (kind, _) = tracker.classify_write(4, "second");
     assert_eq!(kind, WriteKind::Shadow);
     let new = tracker.new_since(&snap);
-    assert!(new.is_empty(),
-        "Shadow on already-declared reg must NOT appear in new_since; got {:?}", new);
+    assert!(
+        new.is_empty(),
+        "Shadow on already-declared reg must NOT appear in new_since; got {:?}",
+        new
+    );
 }
 
 #[test]

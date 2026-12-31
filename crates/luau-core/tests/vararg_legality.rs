@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! `...` must only appear inside a function that is actually vararg.
 //!
 //! ── THE DEFECT ──────────────────────────────────────────────────────────
@@ -84,7 +87,11 @@ fn contains_vararg_outside_strings(line: &str) -> bool {
             None => {
                 if c == '"' || c == '\'' {
                     quote = Some(c);
-                } else if c == '.' && i + 2 < chars.len() && chars[i + 1] == '.' && chars[i + 2] == '.' {
+                } else if c == '.'
+                    && i + 2 < chars.len()
+                    && chars[i + 1] == '.'
+                    && chars[i + 2] == '.'
+                {
                     return true;
                 }
             }
@@ -139,7 +146,11 @@ fn illegal_vararg_uses(src: &str) -> Vec<(usize, String)> {
             if !declares {
                 out.push((
                     i + 1,
-                    format!("{} (declared line {})", decl.chars().take(60).collect::<String>(), decl_line),
+                    format!(
+                        "{} (declared line {})",
+                        decl.chars().take(60).collect::<String>(),
+                        decl_line
+                    ),
                 ));
             }
         }
@@ -166,12 +177,20 @@ fn no_vararg_outside_a_vararg_function() {
     let mut scanned = 0usize;
 
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
-        let Ok(src) = luau_core::decompile(&bytes) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(src) = luau_core::decompile(&bytes) else {
+            continue;
+        };
         scanned += 1;
         let bad = illegal_vararg_uses(&src);
         if !bad.is_empty() {
-            let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            let name = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             offenders.push((name, bad.len(), bad[0].1.clone(), bad[0].0));
         }
     }
@@ -180,7 +199,10 @@ fn no_vararg_outside_a_vararg_function() {
 
     eprintln!();
     eprintln!("  scanned {} chunks", scanned);
-    eprintln!("  chunks emitting `...` outside a vararg function: {}", offenders.len());
+    eprintln!(
+        "  chunks emitting `...` outside a vararg function: {}",
+        offenders.len()
+    );
     for (name, n, decl, line) in offenders.iter().take(12) {
         let short: String = name.chars().take(52).collect();
         eprintln!("    {:>2} uses  {}", n, short);

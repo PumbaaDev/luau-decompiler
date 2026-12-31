@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Small typed IR sitting between `full_moon`'s AST and the stack VM.
 //!
 //! Each `Proto` is a function body (the script itself is the top-level proto).

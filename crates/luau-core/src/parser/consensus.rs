@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Cross-script opcode-shuffle consensus.
 //!
 //! # Why this exists
@@ -142,7 +145,12 @@ impl Default for ConsensusConfig {
     /// +5.8 and +7.8 points, so a floor of 10 would throw away real evidence to
     /// avoid a cold zone that ends at four.
     fn default() -> Self {
-        Self { min_ballots: 5, min_votes: 1, min_share_pct: 0, min_margin_pct: 0 }
+        Self {
+            min_ballots: 5,
+            min_votes: 1,
+            min_share_pct: 0,
+            min_margin_pct: 0,
+        }
     }
 }
 
@@ -251,7 +259,11 @@ pub fn resolve(ballots: &[Ballot], cfg: &ConsensusConfig) -> Resolved {
             }
         }
     }
-    triples.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    triples.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     let mut byte_assigned = [false; 256];
     let mut opcode_assigned = [false; 256];
@@ -288,7 +300,11 @@ pub fn resolve(ballots: &[Ballot], cfg: &ConsensusConfig) -> Resolved {
         // Members that fail the gate are withheld rather than guessed, which
         // leaves the opcode free for a better-supported byte to claim.
         let is_comparison_branch = (27..=32).contains(&oi);
-        let family_floor = if is_comparison_branch { 2 } else { cfg.min_votes };
+        let family_floor = if is_comparison_branch {
+            2
+        } else {
+            cfg.min_votes
+        };
 
         let passes = count >= cfg.min_votes
             && count >= family_floor
@@ -490,7 +506,10 @@ pub fn encode_ballot(b: &Ballot) -> String {
         }
         p.push_str(&format!("{:x}", nib));
     }
-    format!("{{\"k\":\"{:016x}\",\"m\":\"{}\",\"p\":\"{}\"}}", b.key, m, p)
+    format!(
+        "{{\"k\":\"{:016x}\",\"m\":\"{}\",\"p\":\"{}\"}}",
+        b.key, m, p
+    )
 }
 
 /// Decode one JSON line. Returns `None` for anything unparseable — callers skip
@@ -527,7 +546,11 @@ pub fn decode_ballot(line: &str) -> Option<Ballot> {
             present[i * 4 + bit] = nib & (1 << bit) != 0;
         }
     }
-    Some(Ballot { key: k, map, present })
+    Some(Ballot {
+        key: k,
+        map,
+        present,
+    })
 }
 
 /// Parse a whole store. Malformed lines are skipped; later lines replace
@@ -557,7 +580,12 @@ mod tests {
     }
 
     fn open_cfg() -> ConsensusConfig {
-        ConsensusConfig { min_ballots: 1, min_votes: 1, min_share_pct: 0, min_margin_pct: 0 }
+        ConsensusConfig {
+            min_ballots: 1,
+            min_votes: 1,
+            min_share_pct: 0,
+            min_margin_pct: 0,
+        }
     }
 
     #[test]
@@ -605,7 +633,11 @@ mod tests {
             [b.clone(), c.clone(), a.clone()],
             [b.clone(), a.clone(), c.clone()],
         ] {
-            assert_eq!(resolve(&order, &cfg).map, base, "order must not change the map");
+            assert_eq!(
+                resolve(&order, &cfg).map,
+                base,
+                "order must not change the map"
+            );
         }
     }
 
@@ -617,9 +649,17 @@ mod tests {
         lone.present[0x0C] = true;
         let mut silent = ballot(2, &[(0x40, 22)]);
         silent.present[0x0C] = false;
-        let cfg = ConsensusConfig { min_ballots: 1, min_votes: 1, min_share_pct: 90, min_margin_pct: 0 };
+        let cfg = ConsensusConfig {
+            min_ballots: 1,
+            min_votes: 1,
+            min_share_pct: 90,
+            min_margin_pct: 0,
+        };
         let r = resolve(&[lone, silent], &cfg);
-        assert_eq!(r.support[0x0C], 1, "only present ballots count toward support");
+        assert_eq!(
+            r.support[0x0C], 1,
+            "only present ballots count toward support"
+        );
         assert_eq!(r.map[0x0C], 33, "unanimous among files that contain it");
     }
 
@@ -644,7 +684,12 @@ mod tests {
                 b.present[0x77] = true;
             }
         }
-        let cfg = ConsensusConfig { min_ballots: 1, min_votes: 1, min_share_pct: 50, min_margin_pct: 0 };
+        let cfg = ConsensusConfig {
+            min_ballots: 1,
+            min_votes: 1,
+            min_share_pct: 50,
+            min_margin_pct: 0,
+        };
         let r = resolve(&bs, &cfg);
         assert!(r.withheld[0x0C], "40% plurality must not be published");
         assert_eq!(r.map[0x0C], 255, "withheld byte stays unmapped");
@@ -655,7 +700,10 @@ mod tests {
     fn cold_start_publishes_nothing() {
         // One ballot is not a consensus; it is one file's guess. Below the
         // floor every file must fall back to solo detection.
-        let cfg = ConsensusConfig { min_ballots: 5, ..ConsensusConfig::default() };
+        let cfg = ConsensusConfig {
+            min_ballots: 5,
+            ..ConsensusConfig::default()
+        };
         let bs: Vec<Ballot> = (0..4u64).map(|i| ballot(i, &[(0x35, 4)])).collect();
         let r = resolve(&bs, &cfg);
         assert!(r.is_empty(), "must publish nothing below the ballot floor");
@@ -673,9 +721,16 @@ mod tests {
         let cfg = ConsensusConfig::default();
         assert!(cfg.min_ballots >= 5, "cold-start floor must clear K = 4");
         let four: Vec<Ballot> = (0..4u64).map(|i| ballot(i, &[(0x35, 4)])).collect();
-        assert!(resolve(&four, &cfg).is_empty(), "four ballots must publish nothing");
+        assert!(
+            resolve(&four, &cfg).is_empty(),
+            "four ballots must publish nothing"
+        );
         let five: Vec<Ballot> = (0..5u64).map(|i| ballot(i, &[(0x35, 4)])).collect();
-        assert_eq!(resolve(&five, &cfg).map[0x35], 4, "five ballots must publish");
+        assert_eq!(
+            resolve(&five, &cfg).map[0x35],
+            4,
+            "five ballots must publish"
+        );
     }
 
     #[test]
@@ -752,8 +807,14 @@ mod tests {
         z[0x40] = 21; // one coincidental collision
         z[0x56] = 6;
 
-        assert!(same_shuffle(&x, &y), "detector error on a weak anchor is not a shuffle change");
-        assert!(!same_shuffle(&x, &z), "one coincidence is not a shuffle match");
+        assert!(
+            same_shuffle(&x, &y),
+            "detector error on a weak anchor is not a shuffle change"
+        );
+        assert!(
+            !same_shuffle(&x, &z),
+            "one coincidence is not a shuffle match"
+        );
         assert!(same_shuffle(&x, &x));
     }
 
@@ -809,12 +870,21 @@ mod tests {
         anchor(&mut probe, 0x82, 0x11, 0x63);
         let probe = Ballot::new(999, probe, [true; 256]);
 
-        let cfg = ConsensusConfig { min_ballots: 1, ..ConsensusConfig::default() };
+        let cfg = ConsensusConfig {
+            min_ballots: 1,
+            ..ConsensusConfig::default()
+        };
         let unfiltered = book.resolve(&cfg);
-        assert_eq!(unfiltered.map[0x30], 9, "unfiltered, the foreign majority wins");
+        assert_eq!(
+            unfiltered.map[0x30], 9,
+            "unfiltered, the foreign majority wins"
+        );
 
         let filtered = book.resolve_for(&probe, &cfg);
-        assert_eq!(filtered.map[0x30], 4, "filtered, only same-shuffle ballots count");
+        assert_eq!(
+            filtered.map[0x30], 4,
+            "filtered, only same-shuffle ballots count"
+        );
         assert_eq!(filtered.ballots, 3);
     }
 

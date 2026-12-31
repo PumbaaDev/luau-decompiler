@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C2 pass #4 — SETLIST / sequential-integer-index table coalesce.
 //!
 //! The lifter emits `local t = {}; t[1] = a; t[2] = b; t[3] = c` for the
@@ -19,12 +22,21 @@
 use super::super::{coalesce_setlist_sequential, reconstruct_table_constructors};
 use crate::ast::{Expr, Stat, TableField};
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
-fn num(n: f64) -> Expr { Expr::Number(n) }
-fn empty_table() -> Expr { Expr::Table { fields: vec![] } }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
+fn num(n: f64) -> Expr {
+    Expr::Number(n)
+}
+fn empty_table() -> Expr {
+    Expr::Table { fields: vec![] }
+}
 
 fn local_empty(n: &str) -> Stat {
-    Stat::Local { names: vec![n.to_string()], values: vec![empty_table()] }
+    Stat::Local {
+        names: vec![n.to_string()],
+        values: vec![empty_table()],
+    }
 }
 
 fn index_assign(target: &str, key: Expr, value: Expr) -> Stat {
@@ -38,7 +50,9 @@ fn index_assign(target: &str, key: Expr, value: Expr) -> Stat {
 }
 
 fn ret_name(n: &str) -> Stat {
-    Stat::Return { values: vec![Expr::Name(n.to_string())] }
+    Stat::Return {
+        values: vec![Expr::Name(n.to_string())],
+    }
 }
 
 // ─── Test 1: basic 5-element array fold ─────────────────────────────────
@@ -86,10 +100,9 @@ fn c2_basic_five_element_array_folds_to_sequential() {
                                     i, expected[i], s
                                 );
                             }
-                            other => panic!(
-                                "field {} should be Sequential(String), got {:?}",
-                                i, other
-                            ),
+                            other => {
+                                panic!("field {} should be Sequential(String), got {:?}", i, other)
+                            }
                         }
                     }
                 }
@@ -157,19 +170,13 @@ fn c2_gap_in_indices_does_not_fold_past_gap() {
                         TableField::Sequential(Expr::String(s)) => {
                             assert_eq!(s, "a", "fields[0] should be Sequential(\"a\")");
                         }
-                        other => panic!(
-                            "fields[0] should be Sequential(\"a\"), got {:?}",
-                            other
-                        ),
+                        other => panic!("fields[0] should be Sequential(\"a\"), got {:?}", other),
                     }
                     match &fields[1] {
                         TableField::Sequential(Expr::String(s)) => {
                             assert_eq!(s, "b", "fields[1] should be Sequential(\"b\")");
                         }
-                        other => panic!(
-                            "fields[1] should be Sequential(\"b\"), got {:?}",
-                            other
-                        ),
+                        other => panic!("fields[1] should be Sequential(\"b\"), got {:?}", other),
                     }
                     // Third must remain Indexed because 4 is a gap (3 missing).
                     match &fields[2] {
@@ -192,4 +199,58 @@ fn c2_gap_in_indices_does_not_fold_past_gap() {
 
     // Silence unused-import warning for `name` — we only use helper fns above.
     let _ = name;
+}
+
+// ─── Later SETLIST chunks extend a positional seed ───────────────────────
+
+fn seq_table(items: &[&str]) -> Expr {
+    Expr::Table {
+        fields: items
+            .iter()
+            .map(|s| TableField::Sequential(Expr::String((*s).into())))
+            .collect(),
+    }
+}
+
+#[test]
+fn c2_later_setlist_chunk_extends_positional_seed() {
+    // local t = {"a", "b"}; t[3] = "c"; t[4] = "d"  ->  local t = {"a","b","c","d"}
+    let mut stmts = vec![
+        Stat::Local {
+            names: vec!["t".into()],
+            values: vec![seq_table(&["a", "b"])],
+        },
+        index_assign("t", num(3.0), Expr::String("c".into())),
+        index_assign("t", num(4.0), Expr::String("d".into())),
+        ret_name("t"),
+    ];
+    reconstruct_table_constructors(&mut stmts);
+    assert_eq!(stmts.len(), 2);
+    match &stmts[0] {
+        Stat::Local { values, .. } => match &values[0] {
+            Expr::Table { fields } => {
+                assert_eq!(fields.len(), 4);
+                assert!(fields
+                    .iter()
+                    .all(|f| matches!(f, TableField::Sequential(_))));
+            }
+            other => panic!("expected table, got {other:?}"),
+        },
+        other => panic!("expected local, got {other:?}"),
+    }
+}
+
+#[test]
+fn c2_non_consecutive_key_leaves_positional_seed_alone() {
+    // t[5] after a 2-element seed is a gap: nothing is absorbed.
+    let mut stmts = vec![
+        Stat::Local {
+            names: vec!["t".into()],
+            values: vec![seq_table(&["a", "b"])],
+        },
+        index_assign("t", num(5.0), Expr::String("c".into())),
+        ret_name("t"),
+    ];
+    reconstruct_table_constructors(&mut stmts);
+    assert_eq!(stmts.len(), 3);
 }

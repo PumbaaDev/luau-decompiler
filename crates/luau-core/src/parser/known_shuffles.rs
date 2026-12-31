@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Hardcoded known opcode shuffle maps for Roblox bytecode v6.
 //!
 //! Roblox permutes Luau opcodes per client version. This module contains
@@ -517,8 +520,7 @@ mod tests {
                     assert!(
                         !seen[map[i] as usize],
                         "variant {} maps two bytes to opcode {}",
-                        idx,
-                        map[i]
+                        idx, map[i]
                     );
                     seen[map[i] as usize] = true;
                 }

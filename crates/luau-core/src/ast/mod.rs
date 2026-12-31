@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 /// AST nodes representing Luau source code.
 /// This is the intermediate representation between bytecode analysis
 /// and final source code emission.
@@ -22,15 +25,9 @@ pub enum Stat {
         else_body: Option<Vec<Stat>>,
     },
     /// while cond do ... end
-    While {
-        condition: Expr,
-        body: Vec<Stat>,
-    },
+    While { condition: Expr, body: Vec<Stat> },
     /// repeat ... until cond
-    Repeat {
-        body: Vec<Stat>,
-        condition: Expr,
-    },
+    Repeat { body: Vec<Stat>, condition: Expr },
     /// for i = start, stop [, step] do ... end
     NumericFor {
         var: String,
@@ -46,17 +43,13 @@ pub enum Stat {
         body: Vec<Stat>,
     },
     /// return expr, expr, ...
-    Return {
-        values: Vec<Expr>,
-    },
+    Return { values: Vec<Expr> },
     /// break
     Break,
     /// continue
     Continue,
     /// do ... end
-    DoBlock {
-        body: Vec<Stat>,
-    },
+    DoBlock { body: Vec<Stat> },
     /// expr (function call as statement)
     ExprStat(Expr),
     /// Raw comment for readability
@@ -70,10 +63,7 @@ pub enum Stat {
     /// form is preferred by Luau style and — unlike the assign-form — allows
     /// the function body to refer to `NAME` recursively (the name is in
     /// scope during its own body).
-    LocalFunction {
-        name: String,
-        func: Expr,
-    },
+    LocalFunction { name: String, func: Expr },
     /// `function obj:method(params) ... end`
     /// or `function obj.field(params) ... end` when `is_method` is false.
     ///
@@ -107,15 +97,9 @@ pub enum Expr {
     /// Variable name (local or global)
     Name(String),
     /// table.field
-    Field {
-        object: Box<Expr>,
-        field: String,
-    },
+    Field { object: Box<Expr>, field: String },
     /// table[key]
-    Index {
-        object: Box<Expr>,
-        key: Box<Expr>,
-    },
+    Index { object: Box<Expr>, key: Box<Expr> },
     /// Binary operation
     BinOp {
         left: Box<Expr>,
@@ -123,15 +107,9 @@ pub enum Expr {
         right: Box<Expr>,
     },
     /// Unary operation
-    UnOp {
-        op: UnOp,
-        operand: Box<Expr>,
-    },
+    UnOp { op: UnOp, operand: Box<Expr> },
     /// Function call: func(args)
-    Call {
-        func: Box<Expr>,
-        args: Vec<Expr>,
-    },
+    Call { func: Box<Expr>, args: Vec<Expr> },
     /// Method call: obj:method(args)
     MethodCall {
         object: Box<Expr>,
@@ -145,9 +123,7 @@ pub enum Expr {
         body: Vec<Stat>,
     },
     /// Table constructor: { [key] = value, ... }
-    Table {
-        fields: Vec<TableField>,
-    },
+    Table { fields: Vec<TableField> },
     /// Vector3.new(x, y, z)
     Vector(f32, f32, f32),
     /// Ternary: `if cond then a else b` (Luau native) or `cond and a or b`
@@ -167,6 +143,10 @@ pub enum Expr {
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
+    /// `(expr)`: truncates a multi-value call/vararg to exactly one value.
+    /// Only the local-pressure pass creates it, where splicing a single-use
+    /// `local x = f()` into a multi-value position must keep its truncation.
+    Paren(Box<Expr>),
 }
 
 #[derive(Debug, Clone)]

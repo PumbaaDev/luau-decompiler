@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::parser::opcodes::LuauOpcode;
@@ -80,12 +83,20 @@ impl ControlFlowGraph {
                         leaders.insert(next_pc);
                     }
                 }
-                LuauOpcode::JumpIf | LuauOpcode::JumpIfNot
-                | LuauOpcode::JumpIfEq | LuauOpcode::JumpIfLE | LuauOpcode::JumpIfLT
-                | LuauOpcode::JumpIfNotEq | LuauOpcode::JumpIfNotLE | LuauOpcode::JumpIfNotLT
-                | LuauOpcode::JumpXEqKNil | LuauOpcode::JumpXEqKB
-                | LuauOpcode::JumpXEqKN | LuauOpcode::JumpXEqKS
-                | LuauOpcode::ForNLoop | LuauOpcode::ForGLoop
+                LuauOpcode::JumpIf
+                | LuauOpcode::JumpIfNot
+                | LuauOpcode::JumpIfEq
+                | LuauOpcode::JumpIfLE
+                | LuauOpcode::JumpIfLT
+                | LuauOpcode::JumpIfNotEq
+                | LuauOpcode::JumpIfNotLE
+                | LuauOpcode::JumpIfNotLT
+                | LuauOpcode::JumpXEqKNil
+                | LuauOpcode::JumpXEqKB
+                | LuauOpcode::JumpXEqKN
+                | LuauOpcode::JumpXEqKS
+                | LuauOpcode::ForNLoop
+                | LuauOpcode::ForGLoop
                 | LuauOpcode::Deprecated61 => {
                     // The compare-to-boolean idiom (`local x = a < b`) is a value
                     // computation, not control flow. Splitting it into blocks
@@ -102,21 +113,95 @@ impl ControlFlowGraph {
                     // as dangling, and the block it pointed at becomes
                     // unreachable. Keep the boundaries in that case and let the
                     // value-join structuring handle the shape.
-                    let keep_whole = crate::analysis::bool_idiom::recognize_bool_idiom(code, pc)
-                        .is_some()
-                        || crate::analysis::bool_idiom::recognize_or_and_chain(code, pc).map_or(
-                            false,
-                            |c| {
-                                !crate::analysis::bool_idiom::span_has_external_entry(
-                                    code, pc, c.end_pc,
-                                )
-                            },
+                    let keep_whole =
+                        crate::analysis::bool_idiom::recognize_bool_idiom(code, pc).is_some()
+                            || crate::analysis::bool_idiom::recognize_or_and_chain(code, pc)
+                                .map_or(false, |c| {
+                                    !crate::analysis::bool_idiom::span_has_external_entry(
+                                        code, pc, c.end_pc,
+                                    )
+                                });
+                    if std::env::var("LUAU_ORAND_TRACE").is_ok() && keep_whole {
+                        eprintln!(
+                            "ORAND_WHOLE proto={}@{} pc={} opcode={:?} kept_whole (target={} next={})",
+                            proto.debug_name.as_deref().unwrap_or("?"),
+                            proto.line_defined,
+                            pc,
+                            op,
+                            (pc as i32 + d as i32 + 1),
+                            next_pc
                         );
+                    }
                     if keep_whole {
                         pc = next_pc;
                         continue;
                     }
-                    let target = (pc as i32 + d as i32 + 1) as usize;
+                    // `x ~= nil and x:IsA(..) and x or nil` opened by a
+                    // compare-to-constant jump: one value, lifted flat by the
+                    // JumpXEqK arm. Split, its guards become an `if` whose
+                    // merge sits on the fallback and the value is lost.
+                    // `p and p:IsA(..) and p or nil` (an inlined `getPart`,
+                    // BloxFruits ZiplineRider getShoulderAttachment) opens with
+                    // JUMPIFNOT: split, the fallback LOADNIL ran after the arm
+                    // and every later `if not t` read a constant nil.
+                    if matches!(
+                        op,
+                        LuauOpcode::JumpIfNot
+                            | LuauOpcode::JumpXEqKNil
+                            | LuauOpcode::JumpXEqKB
+                            | LuauOpcode::JumpXEqKN
+                            | LuauOpcode::JumpXEqKS
+                    ) || (crate::analysis::bool_idiom::is_compare_jump(op)
+                        && crate::analysis::bool_idiom::cmp_andor_enabled())
+                    {
+                        if let Some((av, _)) =
+                            crate::analysis::bool_idiom::recognize_guarded_and_or_value(
+                                code,
+                                pc,
+                                code.len(),
+                            )
+                        {
+                            pc = av.end_pc;
+                            continue;
+                        }
+                        // The unguarded `s and s.Value or Color3.new()` too
+                        // (BloxFruits AuraVisuals `enable`): split, the arm's
+                        // `JUMPIF R6 -> join` left the region as an unlifted
+                        // out-of-range jump and the fallback overwrote the value.
+                        // `x ~= nil and x:FindFirstChild(..) or nil` (Ouwland
+                        // NPC water-return, 146 copies) opens with JUMPXEQKNIL:
+                        // split, the arm became `if x ~= nil then local t = ..
+                        // end` and the join register was never assigned.
+                        if (op == LuauOpcode::JumpIfNot
+                            || crate::analysis::bool_idiom::is_compare_jump(op)
+                            || (crate::analysis::bool_idiom::is_xeqk_jump(op)
+                                && std::env::var_os("LUAU_NO_XEQK_ANDOR_WHOLE").is_none()))
+                            && std::env::var("LUAU_NO_PLAIN_ANDOR_WHOLE").is_err()
+                        {
+                            if let Some(av) = crate::analysis::bool_idiom::recognize_and_or_value(
+                                code,
+                                pc,
+                                code.len(),
+                            ) {
+                                pc = av.end_pc;
+                                continue;
+                            }
+                        }
+                    }
+                    let mut target = (pc as i32 + d as i32 + 1) as usize;
+                    // A d==0 conditional jump lands on its own fall-through, so
+                    // the guard's two arms collapse onto one block and the body
+                    // after it is orphaned. When that fall-through is a bare
+                    // RETURN the compiler meant the instruction after it (the
+                    // body) as the other arm: target pc+2, fall through to
+                    // the RETURN at pc+1.
+                    if d == 0
+                        && !op.has_aux()
+                        && next_pc < code.len()
+                        && LuauOpcode::from_u8(insn_op(code[next_pc])) == LuauOpcode::Return
+                    {
+                        target = next_pc + 1;
+                    }
                     if target < code.len() {
                         leaders.insert(target);
                     }
@@ -127,8 +212,10 @@ impl ControlFlowGraph {
                 // For-prep opcodes must start their own block so the structuring
                 // pass can identify them via try_match_for_loop (which checks the
                 // first instruction of each block).
-                LuauOpcode::ForNPrep | LuauOpcode::ForGPrep
-                | LuauOpcode::ForGPrepINext | LuauOpcode::ForGPrepNext => {
+                LuauOpcode::ForNPrep
+                | LuauOpcode::ForGPrep
+                | LuauOpcode::ForGPrepINext
+                | LuauOpcode::ForGPrepNext => {
                     leaders.insert(pc); // prep itself is a leader
                     let target = (pc as i32 + d as i32 + 1) as usize;
                     if target < code.len() {
@@ -244,19 +331,37 @@ impl ControlFlowGraph {
                     let target = (last_pc as i32 + e + 1) as usize;
                     successors.push(target);
                 }
-                LuauOpcode::JumpIf | LuauOpcode::JumpIfNot
-                | LuauOpcode::JumpIfEq | LuauOpcode::JumpIfLE | LuauOpcode::JumpIfLT
-                | LuauOpcode::JumpIfNotEq | LuauOpcode::JumpIfNotLE | LuauOpcode::JumpIfNotLT
-                | LuauOpcode::JumpXEqKNil | LuauOpcode::JumpXEqKB
-                | LuauOpcode::JumpXEqKN | LuauOpcode::JumpXEqKS => {
+                LuauOpcode::JumpIf
+                | LuauOpcode::JumpIfNot
+                | LuauOpcode::JumpIfEq
+                | LuauOpcode::JumpIfLE
+                | LuauOpcode::JumpIfLT
+                | LuauOpcode::JumpIfNotEq
+                | LuauOpcode::JumpIfNotLE
+                | LuauOpcode::JumpIfNotLT
+                | LuauOpcode::JumpXEqKNil
+                | LuauOpcode::JumpXEqKB
+                | LuauOpcode::JumpXEqKN
+                | LuauOpcode::JumpXEqKS => {
                     if block_end < code.len() {
                         successors.push(block_end); // fallthrough
                     }
-                    let target = (last_pc as i32 + d as i32 + 1) as usize;
+                    let mut target = (last_pc as i32 + d as i32 + 1) as usize;
+                    // Same d==0 guard shape as the leader pass: fall through
+                    // to the bare RETURN, branch to the body after it.
+                    if d == 0
+                        && !op.has_aux()
+                        && block_end < code.len()
+                        && LuauOpcode::from_u8(insn_op(code[block_end])) == LuauOpcode::Return
+                    {
+                        target = block_end + 1;
+                    }
                     successors.push(target); // branch
                 }
-                LuauOpcode::ForNPrep | LuauOpcode::ForGPrep
-                | LuauOpcode::ForGPrepINext | LuauOpcode::ForGPrepNext => {
+                LuauOpcode::ForNPrep
+                | LuauOpcode::ForGPrep
+                | LuauOpcode::ForGPrepINext
+                | LuauOpcode::ForGPrepNext => {
                     if block_end < code.len() {
                         successors.push(block_end); // into loop
                     }
@@ -278,7 +383,10 @@ impl ControlFlowGraph {
                 }
             }
 
-            let valid: Vec<usize> = successors.into_iter().filter(|s| blocks.contains_key(s)).collect();
+            let valid: Vec<usize> = successors
+                .into_iter()
+                .filter(|s| blocks.contains_key(s))
+                .collect();
             // Bounds-checked: `start` comes from `leader_vec` which seeds
             // `blocks`; a missing entry here indicates malformed CFG state
             // (e.g. a block was removed mid-build). Skip rather than panic.
@@ -309,17 +417,22 @@ impl ControlFlowGraph {
         let mut idom: HashMap<usize, usize> = HashMap::new();
         idom.insert(self.entry, self.entry);
         let rpo = self.reverse_postorder();
-        let rpo_index: HashMap<usize, usize> = rpo.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let rpo_index: HashMap<usize, usize> =
+            rpo.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
         let mut changed = true;
         while changed {
             changed = false;
             for &b in &rpo {
-                if b == self.entry { continue; }
+                if b == self.entry {
+                    continue;
+                }
                 let preds = &self.blocks[&b].predecessors;
                 let mut new_idom: Option<usize> = None;
                 for &p in preds {
-                    if !idom.contains_key(&p) { continue; }
+                    if !idom.contains_key(&p) {
+                        continue;
+                    }
                     new_idom = Some(match new_idom {
                         None => p,
                         Some(cur) => self.intersect(&idom, &rpo_index, cur, p),
@@ -336,12 +449,22 @@ impl ControlFlowGraph {
         idom
     }
 
-    fn intersect(&self, idom: &HashMap<usize, usize>, rpo_index: &HashMap<usize, usize>, mut a: usize, mut b: usize) -> usize {
+    fn intersect(
+        &self,
+        idom: &HashMap<usize, usize>,
+        rpo_index: &HashMap<usize, usize>,
+        mut a: usize,
+        mut b: usize,
+    ) -> usize {
         while a != b {
-            while rpo_index.get(&a).copied().unwrap_or(usize::MAX) > rpo_index.get(&b).copied().unwrap_or(usize::MAX) {
+            while rpo_index.get(&a).copied().unwrap_or(usize::MAX)
+                > rpo_index.get(&b).copied().unwrap_or(usize::MAX)
+            {
                 a = *idom.get(&a).unwrap_or(&a);
             }
-            while rpo_index.get(&b).copied().unwrap_or(usize::MAX) > rpo_index.get(&a).copied().unwrap_or(usize::MAX) {
+            while rpo_index.get(&b).copied().unwrap_or(usize::MAX)
+                > rpo_index.get(&a).copied().unwrap_or(usize::MAX)
+            {
                 b = *idom.get(&b).unwrap_or(&b);
             }
         }
@@ -357,7 +480,9 @@ impl ControlFlowGraph {
     }
 
     fn rpo_visit(&self, node: usize, visited: &mut BTreeSet<usize>, order: &mut Vec<usize>) {
-        if !visited.insert(node) { return; }
+        if !visited.insert(node) {
+            return;
+        }
         if let Some(block) = self.blocks.get(&node) {
             for &succ in &block.successors {
                 self.rpo_visit(succ, visited, order);
@@ -373,7 +498,11 @@ impl ControlFlowGraph {
             for &succ in &block.successors {
                 if self.dominates(&idom, succ, block_id) {
                     let body = self.collect_loop_body(succ, block_id);
-                    loops.push(NaturalLoop { header: succ, back_edge_source: block_id, body });
+                    loops.push(NaturalLoop {
+                        header: succ,
+                        back_edge_source: block_id,
+                        body,
+                    });
                 }
             }
         }
@@ -382,7 +511,9 @@ impl ControlFlowGraph {
 
     fn dominates(&self, idom: &HashMap<usize, usize>, a: usize, mut b: usize) -> bool {
         loop {
-            if b == a { return true; }
+            if b == a {
+                return true;
+            }
             match idom.get(&b) {
                 Some(&dom) if dom != b => b = dom,
                 _ => return false,
@@ -393,7 +524,9 @@ impl ControlFlowGraph {
     fn collect_loop_body(&self, header: usize, back_edge_src: usize) -> BTreeSet<usize> {
         let mut body = BTreeSet::new();
         body.insert(header);
-        if header == back_edge_src { return body; }
+        if header == back_edge_src {
+            return body;
+        }
         body.insert(back_edge_src);
         let mut worklist = VecDeque::new();
         worklist.push_back(back_edge_src);
@@ -437,7 +570,10 @@ impl ControlFlowGraph {
             .and_then(|v| v.parse::<usize>().ok());
         if mp_trace.is_some() {
             let succ = |b: usize| -> Vec<usize> {
-                self.blocks.get(&b).map(|x| x.successors.clone()).unwrap_or_default()
+                self.blocks
+                    .get(&b)
+                    .map(|x| x.successors.clone())
+                    .unwrap_or_default()
             };
             eprintln!(
                 "MERGEPT	true={} succ={:?}	false={} succ={:?}",

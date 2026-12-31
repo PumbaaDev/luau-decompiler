@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase 6: source-level decompile-resistance harness.
 //!
 //! The protected `.lua` IS the deployment artifact for Roblox executor

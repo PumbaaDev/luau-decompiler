@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C2 pass #2 tests: recursive upvalue-name propagation with a
 //! bounded fixpoint. Exercises `propagate_upval_names_once` driven by the
 //! same iteration cap used in `lift_proto_inner`.
@@ -36,7 +39,9 @@ fn run_fixpoint(
     for _ in 0..PROPAGATE_UPVAL_MAX_ITERATIONS {
         ran += 1;
         let changed = propagate_upval_names_once(protos, inferred, links);
-        if !changed { break; }
+        if !changed {
+            break;
+        }
     }
     ran
 }
@@ -73,14 +78,20 @@ fn c2_grandchild_propagation_requires_fixpoint_iterations() {
     // one-level-per-call because it reads parents from the snapshot).
     let changed1 = propagate_upval_names_once(&protos, &mut inferred, &links);
     assert!(changed1, "first pass must resolve at least P1");
-    assert_eq!(inferred[&1][0], "game", "P1 should receive grandparent name");
+    assert_eq!(
+        inferred[&1][0], "game",
+        "P1 should receive grandparent name"
+    );
 
     // Run the fixpoint to completion; must converge with P2 also resolved.
     let ran = run_fixpoint(&protos, &mut inferred, &links);
     assert!(ran <= PROPAGATE_UPVAL_MAX_ITERATIONS);
     assert_eq!(inferred[&0][0], "game");
     assert_eq!(inferred[&1][0], "game");
-    assert_eq!(inferred[&2][0], "game", "grandchild must be reached by fixpoint");
+    assert_eq!(
+        inferred[&2][0], "game",
+        "grandchild must be reached by fixpoint"
+    );
 }
 
 // ─── Test 2 ──────────────────────────────────────────────────────────
@@ -93,10 +104,7 @@ fn c2_grandchild_propagation_requires_fixpoint_iterations() {
 
 #[test]
 fn c2_cycle_safe_terminates_at_iteration_cap() {
-    let protos = vec![
-        make_proto(1),
-        make_proto(1),
-    ];
+    let protos = vec![make_proto(1), make_proto(1)];
 
     // All slots are placeholders — nothing is ever resolvable.
     let mut inferred: HashMap<usize, Vec<String>> = HashMap::new();
@@ -108,14 +116,20 @@ fn c2_cycle_safe_terminates_at_iteration_cap() {
     // defensive skip. A naive implementation could loop forever chasing
     // these; our bounded loop must terminate.
     let mut links: HashMap<usize, Vec<(usize, usize, u8)>> = HashMap::new();
-    links.insert(0, vec![
-        (0usize, 1usize, 0u8),          // P0 ← P1 slot 0
-        (0usize, 0usize, 0u8),          // P0 ← P0 slot 0 (self-link)
-        (0usize, 999usize, 0u8),        // bogus parent index, must be skipped
-    ]);
-    links.insert(1, vec![
-        (0usize, 0usize, 0u8),          // P1 ← P0 slot 0
-    ]);
+    links.insert(
+        0,
+        vec![
+            (0usize, 1usize, 0u8),   // P0 ← P1 slot 0
+            (0usize, 0usize, 0u8),   // P0 ← P0 slot 0 (self-link)
+            (0usize, 999usize, 0u8), // bogus parent index, must be skipped
+        ],
+    );
+    links.insert(
+        1,
+        vec![
+            (0usize, 0usize, 0u8), // P1 ← P0 slot 0
+        ],
+    );
     // Bogus child index.
     links.insert(999, vec![(0usize, 0usize, 0u8)]);
 
@@ -127,7 +141,9 @@ fn c2_cycle_safe_terminates_at_iteration_cap() {
     for _ in 0..PROPAGATE_UPVAL_MAX_ITERATIONS {
         ran += 1;
         final_changed = propagate_upval_names_once(&protos, &mut inferred, &links);
-        if !final_changed { break; }
+        if !final_changed {
+            break;
+        }
     }
 
     // With only placeholder parents, nothing propagates → converges on pass 1.
@@ -144,10 +160,14 @@ fn c2_cycle_safe_terminates_at_iteration_cap() {
     for _ in 0..PROPAGATE_UPVAL_MAX_ITERATIONS {
         ran2 += 1;
         let changed = propagate_upval_names_once(&protos, &mut inferred, &links);
-        if !changed { break; }
+        if !changed {
+            break;
+        }
     }
-    assert!(ran2 <= PROPAGATE_UPVAL_MAX_ITERATIONS,
-        "bounded loop must terminate within the iteration cap");
+    assert!(
+        ran2 <= PROPAGATE_UPVAL_MAX_ITERATIONS,
+        "bounded loop must terminate within the iteration cap"
+    );
     // P1 should pick up "game" from P0. P0 is already "game", self-link no-op.
     assert_eq!(inferred[&0][0], "game");
     assert_eq!(inferred[&1][0], "game");

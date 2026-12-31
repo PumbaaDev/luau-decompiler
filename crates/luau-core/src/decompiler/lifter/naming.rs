@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Register-to-local-name tracking and classification.
 //!
 //! Extracted from `lifter.rs` as part of Phase B0.52P6 (part 3/3 of the split).
@@ -8,7 +11,41 @@
 //! All items are `pub(super)` so the rest of the `lifter` module can use them,
 //! but nothing is exposed outside the module tree.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+
+thread_local! {
+    /// Fresh names minted when an upvalue alias was retired. A local with one of
+    /// these names that nothing reads is a discarded temporary, not a real value.
+    /// Keyed by (proto identity, fresh name) and cleared at the start of every
+    /// decompile, so no result depends on files lifted earlier on this thread.
+    static RETIRED_FRESH: RefCell<HashMap<(usize, String), String>> = RefCell::new(HashMap::new());
+}
+
+/// Forget every retired name; called once per decompile.
+pub(super) fn clear_retired_fresh() {
+    RETIRED_FRESH.with(|map| map.borrow_mut().clear());
+}
+
+/// The upvalue alias name a retired temporary `name` was split off from.
+/// Looked up for the proto currently being post-processed.
+pub(super) fn retired_fresh_alias(name: &str) -> Option<String> {
+    let proto = crate::decompiler::lifter::current_dce_proto_id();
+    RETIRED_FRESH.with(|map| map.borrow().get(&(proto, name.to_string())).cloned())
+}
+
+/// Every retired fresh name of the proto being post-processed, with the
+/// upvalue alias it was split off from.
+pub(super) fn retired_fresh_names() -> HashMap<String, String> {
+    let proto = crate::decompiler::lifter::current_dce_proto_id();
+    RETIRED_FRESH.with(|map| {
+        map.borrow()
+            .iter()
+            .filter(|((p, _), _)| *p == proto)
+            .map(|((_, fresh), alias)| (fresh.clone(), alias.clone()))
+            .collect()
+    })
+}
 
 use crate::ast::Expr;
 
@@ -82,8 +119,32 @@ pub(in crate::decompiler) struct LocalTracker {
     /// value. When such a register is later given its own value, `classify_write`
     /// must NOT preserve the alias name: reusing e.g. `v9` (a captured upvalue's
     /// own name) for an unrelated later CALL result collides with the real
-    /// upvalue and makes dead-store elimination delete real statements (a corpus case).
+    /// upvalue and makes dead-store elimination delete real statements (lv_0452).
     alias_regs: HashSet<usize>,
+    /// For each alias register, the upvalue index it was loaded from and the
+    /// pc of that GETUPVAL.
+    alias_upval: HashMap<usize, (usize, usize)>,
+    /// The destination register of the instruction being lifted, when it is an
+    /// ALIAS register being overwritten with a value of its own and no SETUPVAL
+    /// stores that value back: `(reg, alias_name, fresh_name)`. Set by the
+    /// dispatch loop before the handler runs and cleared before the next one,
+    /// so it can only ever affect the one write it was computed for.
+    alias_retire: Option<(usize, String, String)>,
+    /// Registers whose upvalue alias was retired by a write of their own, with
+    /// the alias name they carried. A branch-merge seed that is just that
+    /// alias name must not be assigned back (see `bind_arm_merge_seeds`).
+    retired_alias: HashMap<usize, String>,
+    /// Loop-tail re-lift only: `pc -> (reg, name)` for the header CALL whose
+    /// result is the loop condition. The pre-loop lift bound `reg` to `name`;
+    /// the body then reused the register, so at the tail the recorded name is
+    /// stale and the write would classify as a Shadow (`local name = call()`
+    /// inside the body, which the outer `while name` test never sees).
+    tail_pins: HashMap<usize, (usize, String)>,
+    /// p5_w11: true only while a `while` header is being re-lifted at the
+    /// bottom of its body (between `set_tail_pins` and `clear_tail_pins`).
+    in_tail_relift: bool,
+    /// The pin armed for the instruction currently being lifted.
+    armed_tail_pin: Option<(usize, String)>,
 }
 
 impl LocalTracker {
@@ -92,7 +153,67 @@ impl LocalTracker {
         for i in 0..param_count {
             declared.insert(i);
         }
-        Self { declared, param_count, current_names: HashMap::new(), alias_regs: HashSet::new() }
+        Self {
+            declared,
+            param_count,
+            current_names: HashMap::new(),
+            alias_regs: HashSet::new(),
+            alias_upval: HashMap::new(),
+            alias_retire: None,
+            retired_alias: HashMap::new(),
+            tail_pins: HashMap::new(),
+            in_tail_relift: false,
+            armed_tail_pin: None,
+        }
+    }
+
+    /// Forget the declarations `self` gained since `before` was cloned, except for
+    /// `keep`. Used when speculative lifts declared temps whose `local` statements
+    /// were folded away, so a later write to the register declares it afresh.
+    pub(super) fn forget_declared_since(&mut self, before: &LocalTracker, keep: usize) {
+        let leaked: Vec<usize> = self
+            .declared
+            .iter()
+            .copied()
+            .filter(|r| *r != keep && !before.declared.contains(r))
+            .collect();
+        for r in leaked {
+            self.declared.remove(&r);
+            match before.current_names.get(&r) {
+                Some(n) => {
+                    self.current_names.insert(r, n.clone());
+                }
+                None => {
+                    self.current_names.remove(&r);
+                }
+            }
+        }
+    }
+
+    /// Was `reg` a declared local in `before`? Then bind it to `name` (the
+    /// name the register value carries) on `self`: speculative lifts, or an
+    /// arm-entry fresh binding, may have rebound it. Returns whether it did.
+    pub(super) fn restore_declared_from(
+        &mut self,
+        before: &LocalTracker,
+        reg: usize,
+        name: &str,
+    ) -> bool {
+        if !before.declared.contains(&reg) {
+            return false;
+        }
+        self.declared.insert(reg);
+        self.current_names.insert(reg, name.to_string());
+        true
+    }
+
+    /// Drop the binding of `reg` so its next write declares a fresh local. Only
+    /// for a register whose previous value is provably dead.
+    pub(super) fn forget_binding(&mut self, reg: usize) {
+        self.declared.remove(&reg);
+        self.current_names.remove(&reg);
+        self.alias_regs.remove(&reg);
+        self.alias_upval.remove(&reg);
     }
 
     /// Returns true if this register needs a `local` declaration (first write).
@@ -114,6 +235,11 @@ impl LocalTracker {
     /// A register that is not one of this proto's parameters.
     pub(super) fn is_non_param(&self, reg: usize) -> bool {
         reg >= self.param_count
+    }
+
+    /// A register that is one of this proto's parameter slots.
+    pub(super) fn is_param(&self, reg: usize) -> bool {
+        reg < self.param_count
     }
 
     /// Snapshot the current declared set before entering a nested scope.
@@ -143,7 +269,7 @@ impl LocalTracker {
     /// name is bit-exact whenever both arms write the register and the merge
     /// reads it before redefining it — the pre-branch (dead) value is provably
     /// never observed — and it never reuses the old name, so the repurposed-slot
-    /// hazard (a corpus module) cannot arise.
+    /// hazard (476_BadgeMenu) cannot arise.
     pub(super) fn reseed_shadow(&mut self, reg: usize, name: &str) -> String {
         self.declared.insert(reg);
         self.current_names.insert(reg, name.to_string());
@@ -178,10 +304,84 @@ impl LocalTracker {
     /// upvalue read), under the outer binding's own `name`. Behaves like
     /// `record_name` for reads, but marks `reg` so a later write of the
     /// register's OWN value does not silently inherit the alias name and
-    /// collide with the real binding (a corpus case). Cleared by the next real write.
+    /// collide with the real binding (lv_0452). Cleared by the next real write.
     pub(super) fn record_alias_name(&mut self, reg: usize, name: &str) {
         self.current_names.insert(reg, name.to_string());
         self.alias_regs.insert(reg);
+    }
+
+    /// Remember which upvalue index the alias register `reg` was loaded from.
+    pub(super) fn record_alias_upval(&mut self, reg: usize, upval: usize, pc: usize) {
+        self.alias_upval.insert(reg, (upval, pc));
+    }
+
+    /// `(upvalue index, alias name, pc of the GETUPVAL)` if `reg` currently
+    /// holds a read-only alias of an upvalue.
+    pub(super) fn alias_upval_of(&self, reg: usize) -> Option<(usize, String, usize)> {
+        if !self.alias_regs.contains(&reg) {
+            return None;
+        }
+        let (idx, pc) = *self.alias_upval.get(&reg)?;
+        let name = self.current_names.get(&reg)?.clone();
+        Some((idx, name, pc))
+    }
+
+    /// Arm the retire for the write about to be lifted (see `alias_retire`).
+    pub(super) fn begin_alias_retire(
+        &mut self,
+        proto_key: usize,
+        reg: usize,
+        alias: String,
+        fresh: String,
+    ) {
+        RETIRED_FRESH.with(|map| {
+            map.borrow_mut()
+                .insert((proto_key, fresh.clone()), alias.clone())
+        });
+        self.alias_retire = Some((reg, alias, fresh));
+    }
+
+    /// The upvalue alias name `reg` carried before a write of its own retired it.
+    pub(super) fn retired_alias_of(&self, reg: usize) -> Option<&str> {
+        self.retired_alias.get(&reg).map(|s| s.as_str())
+    }
+
+    /// Install the loop-tail pins (see `tail_pins`). Replaces any previous set.
+    pub(super) fn set_tail_pins(&mut self, pins: HashMap<usize, (usize, String)>) {
+        self.tail_pins = pins;
+        self.in_tail_relift = true;
+        self.armed_tail_pin = None;
+    }
+
+    /// Is a loop header being re-lifted at the bottom of its body right now?
+    pub(super) fn in_tail_relift(&self) -> bool {
+        self.in_tail_relift
+    }
+
+    /// Drop the loop-tail pins once the tail re-lift is done.
+    pub(super) fn clear_tail_pins(&mut self) {
+        self.tail_pins.clear();
+        self.in_tail_relift = false;
+        self.armed_tail_pin = None;
+    }
+
+    /// Arm (or clear) the pin for the instruction at `pc`. Cheap no-op when no
+    /// pins are installed.
+    pub(super) fn arm_tail_pin(&mut self, pc: usize) {
+        if self.tail_pins.is_empty() && self.armed_tail_pin.is_none() {
+            return;
+        }
+        self.armed_tail_pin = self.tail_pins.get(&pc).cloned();
+    }
+
+    pub(super) fn clear_alias_retire(&mut self) {
+        self.alias_retire = None;
+    }
+
+    /// Is the write of `reg` that is being lifted one that must NOT reuse the
+    /// upvalue alias it currently carries?
+    pub(super) fn alias_retire_pending(&self, reg: usize) -> bool {
+        matches!(&self.alias_retire, Some((r, _, _)) if *r == reg)
     }
 
     /// Phase B0.49 — decide how to emit a single-register write.
@@ -199,10 +399,52 @@ impl LocalTracker {
     /// Phase B0.44A regression (which broadly rewrote writes via a
     /// write-tracking map and inflated `v\d+` by +51%).
     pub(super) fn classify_write(&mut self, reg: usize, new_name: &str) -> (WriteKind, String) {
+        if std::env::var_os("LUAU_V55_TRACE").is_some() && (new_name == "v54" || new_name == "v55") {
+            eprintln!("CLASS55 reg={reg} new={new_name} cur={:?} alias={:?} retire={:?}",
+                self.current_names.get(&reg), self.alias_upval.get(&reg), self.alias_retire);
+        }
         // Params always reassign — the register IS the parameter, never
         // re-declared.  Mirrors `needs_local`'s behavior.
         if reg < self.param_count {
             return (WriteKind::Reassign, new_name.to_string());
+        }
+        // A write of the register's OWN value into an upvalue alias that no
+        // SETUPVAL stores back: the register is a fresh local, never a
+        // reassignment of the upvalue. This must run BEFORE the same-name arm
+        // below, because a derived result name (`value(...)` -> `value`) or a
+        // generic one equals the alias name and would otherwise reassign it.
+        if std::env::var("LUAU_V55_TRACE").is_ok()
+            && (matches!(self.current_names.get(&reg).map(|s| s.as_str()), Some("v54") | Some("v55"))
+                || matches!(&self.alias_retire, Some((_, a, _)) if a == "v54" || a == "v55"))
+        {
+            eprintln!("CLASSIFY reg={} new={} retire={:?} cur={:?} declared={}",
+                reg, new_name, self.alias_retire, self.current_names.get(&reg), self.declared.contains(&reg));
+        }
+        if let Some((r, alias, fresh)) = self.alias_retire.clone() {
+            if r == reg {
+                self.alias_retire = None;
+                self.alias_regs.remove(&reg);
+                self.alias_upval.remove(&reg);
+                self.retired_alias.insert(reg, alias.clone());
+                let name = if new_name == alias {
+                    fresh
+                } else {
+                    new_name.to_string()
+                };
+                self.declared.insert(reg);
+                self.current_names.insert(reg, name.clone());
+                return (WriteKind::Shadow, name);
+            }
+        }
+        // Loop-tail re-lift of the header CALL: it re-assigns the condition
+        // local the pre-loop lift declared.
+        if let Some((r, name)) = self.armed_tail_pin.clone() {
+            if r == reg {
+                self.declared.insert(reg);
+                self.alias_regs.remove(&reg);
+                self.current_names.insert(reg, name.clone());
+                return (WriteKind::Reassign, name);
+            }
         }
         if !self.declared.contains(&reg) {
             self.declared.insert(reg);
@@ -239,7 +481,7 @@ impl LocalTracker {
                     // `v9`), not this register's own binding. Reusing it here
                     // would emit `v9 = <call result>` and collide with the real
                     // upvalue `v9`, which dead-store elimination then unpicks by
-                    // deleting real writes (a corpus case). Mint the fresh name instead.
+                    // deleting real writes (lv_0452). Mint the fresh name instead.
                     self.current_names.insert(reg, new_name.to_string());
                     (WriteKind::Shadow, new_name.to_string())
                 } else {
@@ -279,9 +521,13 @@ impl LocalTracker {
 /// narrative of the bytecode (e.g., a `fn` closure register getting
 /// re-declared as a `tbl` is semantically meaningful).
 pub(super) fn is_semantic_local_name(name: &str) -> bool {
-    if name.is_empty() { return false; }
+    if name.is_empty() {
+        return false;
+    }
     let mut chars = name.chars();
-    if chars.next() != Some('v') { return true; }
+    if chars.next() != Some('v') {
+        return true;
+    }
     // Must be at least one digit after the leading 'v' to qualify as generic
     let mut saw_digit = false;
     for c in chars {

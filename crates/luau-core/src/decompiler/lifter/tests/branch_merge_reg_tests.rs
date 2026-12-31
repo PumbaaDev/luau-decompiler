@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Branch-merge register identity: arm writes must reach the join.
 //!
 //! A register written across if/else(if) arms and read after the merge lost
@@ -6,8 +9,8 @@
 //! `merge_regs` to `Unknown` at the region level, `*regs = regs_snapshot` on
 //! the inline paths — and `is_empty_if` then deleted the statement-free arms.
 //! Every post-merge read arrived as a permanently-nil hoisted `vN`. Census
-//! exhibits: a corpus module GetStat (`LOADNIL R2` + three-way ORK diamond +
-//! `SUB R2 ...` after the merge, whole diamond deleted), another corpus module (three
+//! exhibits: 95_TaskTypes GetStat (`LOADNIL R2` + three-way ORK diamond +
+//! `SUB R2 ...` after the merge, whole diamond deleted), 180_NPC (three
 //! `LOADK R18` arm writes deleted, `.Text = v18` emitted).
 //!
 //! The fix threads ONE identity through every path: the pre-branch parked
@@ -203,12 +206,16 @@ fn regex_lite_reads(out: &str) -> Vec<String> {
     let bytes = out.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'v' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
+        if bytes[i] == b'v'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if j > i + 1 && (j == bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'_')) {
+            if j > i + 1
+                && (j == bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'_'))
+            {
                 found.insert(out[i..j].to_string());
             }
             i = j;

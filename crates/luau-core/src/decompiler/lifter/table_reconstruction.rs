@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Table-constructor reconstruction passes.
 //!
 //! Extracted from `lifter.rs` as part of Phase B0.52P6 (part 3/3).  Folds
@@ -25,7 +28,7 @@ use std::collections::HashMap;
 
 use crate::ast::{Expr, Stat, TableField};
 
-use super::expr_references_name;
+use super::expr_uses_name_deep;
 
 /// Phase B0.47: Reconstruct `local M = { a = ..., b = ... }` table-constructor
 /// expressions from a `local M = {}` statement followed by a CONTIGUOUS run of
@@ -75,7 +78,12 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
     // other post-AST passes).
     for stmt in stmts.iter_mut() {
         match stmt {
-            Stat::If { then_body, elseif_clauses, else_body, .. } => {
+            Stat::If {
+                then_body,
+                elseif_clauses,
+                else_body,
+                ..
+            } => {
                 reconstruct_table_constructors(then_body);
                 for (_, body) in elseif_clauses.iter_mut() {
                     reconstruct_table_constructors(body);
@@ -115,12 +123,18 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
     let mut i = 0;
     while i < stmts.len() {
         // Try to identify the local-empty-table seed at index i.
-        let local_name = match constructor_seed_name(&stmts[i]) {
-            Some(n) => n,
-            None => {
-                i += 1;
-                continue;
-            }
+        // A seed that already holds a positional run (the first SETLIST chunk
+        // of a longer array) may only be extended by the next consecutive
+        // integer keys; an empty seed absorbs any field as before.
+        let (local_name, seq_len) = match constructor_seed_name(&stmts[i]) {
+            Some(n) => (n, None),
+            None => match sequential_seed(&stmts[i]) {
+                Some((n, len)) => (n, Some(len)),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            },
         };
 
         // Greedily collect the contiguous prefix of statements starting at
@@ -144,10 +158,20 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
         while j < stmts.len() {
             // Try direct shape first — it's the common case and cheaper.
             if let Some(field) = field_assign_to_constructor_field(&stmts[j], &local_name) {
+                let field = match seq_len {
+                    None => field,
+                    Some(len) => match next_sequential_field(field, len + absorbed.len() + 1) {
+                        Some(f) => f,
+                        None => break,
+                    },
+                };
                 absorbed.push(field);
                 subtract_name_reads_in_stmt(&stmts[j], &mut remaining_reads);
                 j += 1;
                 continue;
+            }
+            if seq_len.is_some() {
+                break;
             }
 
             // Two-step shape: current must be a single-name Local with a pure
@@ -199,13 +223,39 @@ pub(super) fn reconstruct_table_constructors(stmts: &mut Vec<Stat>) {
     }
 }
 
+/// A `local N = { a, b, ... }` seed whose fields are all positional and
+/// non-empty: returns the name and the element count.
+fn sequential_seed(stmt: &Stat) -> Option<(String, usize)> {
+    let (name, fields) = match stmt {
+        Stat::Local { names, values } if names.len() == 1 && values.len() == 1 => {
+            match &values[0] {
+                Expr::Table { fields } => (names[0].clone(), fields),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let all_positional = fields
+        .iter()
+        .all(|f| matches!(f, TableField::Sequential(_)));
+    (all_positional && !fields.is_empty()).then(|| (name, fields.len()))
+}
+
+/// `t[expected] = v` as a positional field, or None for any other key.
+fn next_sequential_field(field: TableField, expected: usize) -> Option<TableField> {
+    match field {
+        TableField::Indexed(Expr::Number(k), v) if k == expected as f64 => {
+            Some(TableField::Sequential(v))
+        }
+        _ => None,
+    }
+}
+
 /// If `stmt` is an empty-table seed (`local N = {}` or `N = {}`), return the
 /// name N. Returns None for everything else.
 pub(super) fn constructor_seed_name(stmt: &Stat) -> Option<String> {
     match stmt {
-        Stat::Local { names, values }
-            if names.len() == 1 && values.len() == 1 =>
-        {
+        Stat::Local { names, values } if names.len() == 1 && values.len() == 1 => {
             if let Expr::Table { fields } = &values[0] {
                 if fields.is_empty() {
                     return Some(names[0].clone());
@@ -213,9 +263,7 @@ pub(super) fn constructor_seed_name(stmt: &Stat) -> Option<String> {
             }
             None
         }
-        Stat::Assign { targets, values }
-            if targets.len() == 1 && values.len() == 1 =>
-        {
+        Stat::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
             if let (Expr::Name(n), Expr::Table { fields }) = (&targets[0], &values[0]) {
                 if fields.is_empty() {
                     return Some(n.clone());
@@ -230,7 +278,10 @@ pub(super) fn constructor_seed_name(stmt: &Stat) -> Option<String> {
 /// If `stmt` is `Name(target).K = V` or `Name(target)[K] = V` AND
 /// V doesn't circularly read `target`, return the corresponding TableField.
 /// Returns None otherwise (terminates the contiguous run).
-pub(super) fn field_assign_to_constructor_field(stmt: &Stat, target_name: &str) -> Option<TableField> {
+pub(super) fn field_assign_to_constructor_field(
+    stmt: &Stat,
+    target_name: &str,
+) -> Option<TableField> {
     let (targets, values) = match stmt {
         Stat::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
             (targets, values)
@@ -242,7 +293,13 @@ pub(super) fn field_assign_to_constructor_field(stmt: &Stat, target_name: &str) 
 
     // Circular-reference guard: if the RHS reads back from target_name,
     // it would observe the table mid-construction. Stop folding.
-    if expr_references_name(value, target_name) {
+    //
+    // The scan DESCENDS INTO CLOSURE BODIES: a closure that names the table
+    // (`__index = tbl`, `return tbl.new(..)`) reads it as an upvalue. Inside a
+    // constructor `local tbl = { f = function() .. tbl .. end }` the local is
+    // not yet in scope, so that name would resolve to a GLOBAL `tbl`
+    // (PetSimulator99 Items/Container: `return { new = .. __index = tbl .. }`).
+    if expr_uses_name_deep(value, target_name) {
         return None;
     }
 
@@ -323,7 +380,7 @@ pub(super) fn two_step_field_absorb(
     // Guard: F must not reference target_name (weird shadowing/circular
     // construction) — expression-level check mirrors the direct-assign
     // circular-reference guard in `field_assign_to_constructor_field`.
-    if expr_references_name(&f_value, target_name) {
+    if expr_uses_name_deep(&f_value, target_name) {
         return None;
     }
 
@@ -442,10 +499,14 @@ pub(super) fn is_valid_luau_identifier(s: &str) -> bool {
 fn accumulate_name_reads_in_stmt(stmt: &Stat, counts: &mut HashMap<String, usize>) {
     match stmt {
         Stat::Local { values, .. } => {
-            for v in values { accumulate_name_reads_in_expr(v, counts); }
+            for v in values {
+                accumulate_name_reads_in_expr(v, counts);
+            }
         }
         Stat::Assign { targets, values } => {
-            for v in values { accumulate_name_reads_in_expr(v, counts); }
+            for v in values {
+                accumulate_name_reads_in_expr(v, counts);
+            }
             for t in targets {
                 match t {
                     Expr::Name(_) => {} // writing to name, not reading
@@ -455,39 +516,74 @@ fn accumulate_name_reads_in_stmt(stmt: &Stat, counts: &mut HashMap<String, usize
         }
         Stat::ExprStat(e) => accumulate_name_reads_in_expr(e, counts),
         Stat::Return { values } => {
-            for v in values { accumulate_name_reads_in_expr(v, counts); }
+            for v in values {
+                accumulate_name_reads_in_expr(v, counts);
+            }
         }
-        Stat::If { condition, then_body, elseif_clauses, else_body } => {
+        Stat::If {
+            condition,
+            then_body,
+            elseif_clauses,
+            else_body,
+        } => {
             accumulate_name_reads_in_expr(condition, counts);
-            for s in then_body { accumulate_name_reads_in_stmt(s, counts); }
+            for s in then_body {
+                accumulate_name_reads_in_stmt(s, counts);
+            }
             for (cond, body) in elseif_clauses {
                 accumulate_name_reads_in_expr(cond, counts);
-                for s in body { accumulate_name_reads_in_stmt(s, counts); }
+                for s in body {
+                    accumulate_name_reads_in_stmt(s, counts);
+                }
             }
             if let Some(eb) = else_body {
-                for s in eb { accumulate_name_reads_in_stmt(s, counts); }
+                for s in eb {
+                    accumulate_name_reads_in_stmt(s, counts);
+                }
             }
         }
         Stat::While { condition, body } => {
             accumulate_name_reads_in_expr(condition, counts);
-            for s in body { accumulate_name_reads_in_stmt(s, counts); }
+            for s in body {
+                accumulate_name_reads_in_stmt(s, counts);
+            }
         }
         Stat::Repeat { body, condition } => {
-            for s in body { accumulate_name_reads_in_stmt(s, counts); }
+            for s in body {
+                accumulate_name_reads_in_stmt(s, counts);
+            }
             accumulate_name_reads_in_expr(condition, counts);
         }
-        Stat::NumericFor { start, stop, step, body, .. } => {
+        Stat::NumericFor {
+            start,
+            stop,
+            step,
+            body,
+            ..
+        } => {
             accumulate_name_reads_in_expr(start, counts);
             accumulate_name_reads_in_expr(stop, counts);
-            if let Some(s) = step { accumulate_name_reads_in_expr(s, counts); }
-            for s in body { accumulate_name_reads_in_stmt(s, counts); }
+            if let Some(s) = step {
+                accumulate_name_reads_in_expr(s, counts);
+            }
+            for s in body {
+                accumulate_name_reads_in_stmt(s, counts);
+            }
         }
-        Stat::GenericFor { iterators, body, .. } => {
-            for it in iterators { accumulate_name_reads_in_expr(it, counts); }
-            for s in body { accumulate_name_reads_in_stmt(s, counts); }
+        Stat::GenericFor {
+            iterators, body, ..
+        } => {
+            for it in iterators {
+                accumulate_name_reads_in_expr(it, counts);
+            }
+            for s in body {
+                accumulate_name_reads_in_stmt(s, counts);
+            }
         }
         Stat::DoBlock { body } => {
-            for s in body { accumulate_name_reads_in_stmt(s, counts); }
+            for s in body {
+                accumulate_name_reads_in_stmt(s, counts);
+            }
         }
         Stat::LocalFunction { func, .. } | Stat::MethodFunction { func, .. } => {
             accumulate_name_reads_in_expr(func, counts);
@@ -499,7 +595,9 @@ fn accumulate_name_reads_in_stmt(stmt: &Stat, counts: &mut HashMap<String, usize
 /// Walk an expression and increment `counts[name]` for every `Expr::Name`.
 fn accumulate_name_reads_in_expr(expr: &Expr, counts: &mut HashMap<String, usize>) {
     match expr {
-        Expr::Name(n) => { *counts.entry(n.clone()).or_default() += 1; }
+        Expr::Name(n) => {
+            *counts.entry(n.clone()).or_default() += 1;
+        }
         Expr::Field { object, .. } => accumulate_name_reads_in_expr(object, counts),
         Expr::Index { object, key } => {
             accumulate_name_reads_in_expr(object, counts);
@@ -512,11 +610,15 @@ fn accumulate_name_reads_in_expr(expr: &Expr, counts: &mut HashMap<String, usize
         Expr::UnOp { operand, .. } => accumulate_name_reads_in_expr(operand, counts),
         Expr::Call { func, args } => {
             accumulate_name_reads_in_expr(func, counts);
-            for a in args { accumulate_name_reads_in_expr(a, counts); }
+            for a in args {
+                accumulate_name_reads_in_expr(a, counts);
+            }
         }
         Expr::MethodCall { object, args, .. } => {
             accumulate_name_reads_in_expr(object, counts);
-            for a in args { accumulate_name_reads_in_expr(a, counts); }
+            for a in args {
+                accumulate_name_reads_in_expr(a, counts);
+            }
         }
         Expr::Table { fields } => {
             for f in fields {
@@ -530,8 +632,21 @@ fn accumulate_name_reads_in_expr(expr: &Expr, counts: &mut HashMap<String, usize
                 }
             }
         }
-        Expr::Function { .. } => {} // closures capture by upvalue, not name
-        Expr::Ternary { cond, then_expr, else_expr } => {
+        // A closure body reads a captured local by the same name, so those
+        // reads count: folding `local F = {}; t.F = F` into a constructor
+        // while a later closure still reads `F` leaves that closure with an
+        // undeclared name. Over-counting (a shadowing param of the same
+        // name) only blocks the fold, the safe direction.
+        Expr::Function { body, .. } => {
+            for s in body {
+                accumulate_name_reads_in_stmt(s, counts);
+            }
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
             accumulate_name_reads_in_expr(cond, counts);
             accumulate_name_reads_in_expr(then_expr, counts);
             accumulate_name_reads_in_expr(else_expr, counts);
@@ -580,7 +695,12 @@ fn subtract_name_reads_in_stmt(stmt: &Stat, counts: &mut HashMap<String, usize>)
 pub(super) fn coalesce_setlist_sequential(stmts: &mut Vec<Stat>) {
     for stmt in stmts.iter_mut() {
         match stmt {
-            Stat::If { then_body, elseif_clauses, else_body, .. } => {
+            Stat::If {
+                then_body,
+                elseif_clauses,
+                else_body,
+                ..
+            } => {
                 coalesce_setlist_sequential(then_body);
                 for (_, body) in elseif_clauses.iter_mut() {
                     coalesce_setlist_sequential(body);
@@ -657,7 +777,11 @@ pub(super) fn coalesce_setlist_sequential_in_expr(expr: &mut Expr) {
                 coalesce_setlist_sequential_in_expr(a);
             }
         }
-        Expr::Ternary { cond, then_expr, else_expr } => {
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
             coalesce_setlist_sequential_in_expr(cond);
             coalesce_setlist_sequential_in_expr(then_expr);
             coalesce_setlist_sequential_in_expr(else_expr);
@@ -675,9 +799,13 @@ pub(super) fn promote_sequential_prefix(fields: &mut Vec<TableField>) {
     for i in 0..fields.len() {
         let k_val = match &fields[i] {
             TableField::Indexed(Expr::Number(n), _) => {
-                if !n.is_finite() { break; }
+                if !n.is_finite() {
+                    break;
+                }
                 let rounded = n.round();
-                if (*n - rounded).abs() > f64::EPSILON { break; }
+                if (*n - rounded).abs() > f64::EPSILON {
+                    break;
+                }
                 rounded as i64
             }
             _ => break,

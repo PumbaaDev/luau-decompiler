@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Regression: NAMECALL without a following CALL must not leak a
 //! `{ K = "K" }` table literal into emitted source.
 //!
@@ -68,7 +71,7 @@ fn namecall_without_call_does_not_leak_method_name_table() {
     // or any table literal carrying the method name.
     let code = vec![
         insn_ad(OP_GETGLOBAL, 0, 0),
-        0u32,                         // GETGLOBAL AUX = K0 = "game"
+        0u32, // GETGLOBAL AUX = K0 = "game"
         insn_abc(OP_NAMECALL, 1, 0, 0),
         0u32,                         // NAMECALL AUX = K0 = "Get"
         insn_abc(OP_RETURN, 0, 1, 0), // RETURN no values
@@ -97,11 +100,11 @@ fn newtable_settableks_emits_table_literal() {
     // into a return-table literal. Guards the pending-table inline path.
     let code = vec![
         insn_abc(OP_NEWTABLE, 0, 0, 0),
-        0u32,                            // NEWTABLE AUX (capacity)
-        insn_ad(OP_LOADN, 1, 0),         // R1 = 0
+        0u32,                    // NEWTABLE AUX (capacity)
+        insn_ad(OP_LOADN, 1, 0), // R1 = 0
         insn_abc(OP_SETTABLEKS, 1, 0, 0),
-        0u32,                            // SETTABLEKS AUX = K0 = "Get"
-        insn_abc(OP_RETURN, 0, 2, 0),    // RETURN R0
+        0u32,                         // SETTABLEKS AUX = K0 = "Get"
+        insn_abc(OP_RETURN, 0, 2, 0), // RETURN R0
     ];
     let chunk = make_chunk(make_proto(
         code,
@@ -109,7 +112,11 @@ fn newtable_settableks_emits_table_literal() {
         0,
     ));
     let out = decompile(&chunk);
-    assert!(out.contains("Get ="), "SETTABLEKS didn't emit key: {:?}", out);
+    assert!(
+        out.contains("Get ="),
+        "SETTABLEKS didn't emit key: {:?}",
+        out
+    );
     assert!(out.contains("return"), "no return in output: {:?}", out);
 }
 
@@ -120,12 +127,12 @@ fn newtable_at_pending_namecall_register_does_not_leak() {
     // leaking from the NAMECALL's method-name string through.
     let code = vec![
         insn_ad(OP_GETGLOBAL, 0, 0),
-        0u32,                            // GETGLOBAL AUX = K0 = "Get"
+        0u32, // GETGLOBAL AUX = K0 = "Get"
         insn_abc(OP_NAMECALL, 1, 0, 0),
-        0u32,                            // NAMECALL AUX = K0 = "Get"
-        insn_abc(OP_NEWTABLE, 1, 0, 0),  // NEWTABLE at R1 (same reg)
-        0u32,                            // NEWTABLE AUX
-        insn_abc(OP_RETURN, 1, 2, 0),    // RETURN R1
+        0u32,                           // NAMECALL AUX = K0 = "Get"
+        insn_abc(OP_NEWTABLE, 1, 0, 0), // NEWTABLE at R1 (same reg)
+        0u32,                           // NEWTABLE AUX
+        insn_abc(OP_RETURN, 1, 2, 0),   // RETURN R1
     ];
     let chunk = make_chunk(make_proto(
         code,
@@ -150,12 +157,12 @@ fn loadk_then_settableks_emits_matching_key_value() {
     // bytecode is being (mis)decoded to produce these two matching
     // strings). NOT a lifter bug at this level.
     let code = vec![
-        insn_ad(OP_LOADK, 1, 0),          // R1 = K0 = "Get"
+        insn_ad(OP_LOADK, 1, 0), // R1 = K0 = "Get"
         insn_abc(OP_NEWTABLE, 0, 0, 0),
-        0u32,                             // NEWTABLE AUX
+        0u32, // NEWTABLE AUX
         insn_abc(OP_SETTABLEKS, 1, 0, 0),
-        0u32,                             // SETTABLEKS AUX = K0 = "Get"
-        insn_abc(OP_RETURN, 0, 2, 0),     // RETURN R0
+        0u32,                         // SETTABLEKS AUX = K0 = "Get"
+        insn_abc(OP_RETURN, 0, 2, 0), // RETURN R0
     ];
     let chunk = make_chunk(make_proto(
         code,

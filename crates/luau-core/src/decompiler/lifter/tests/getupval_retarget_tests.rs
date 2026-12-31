@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! GETUPVAL must retarget a register even when that register is a declared,
 //! non-empty local.
 //!
@@ -29,13 +32,13 @@
 use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
 
-const OP_LOADB: u8      = 3;
-const OP_GETUPVAL: u8   = 9;
-const OP_SETUPVAL: u8   = 10;
+const OP_LOADB: u8 = 3;
+const OP_GETUPVAL: u8 = 9;
+const OP_SETUPVAL: u8 = 10;
 const OP_GETTABLEKS: u8 = 15;
-const OP_CALL: u8       = 21;
-const OP_RETURN: u8     = 22;
-const OP_JUMPIFLE: u8   = 28;
+const OP_CALL: u8 = 21;
+const OP_RETURN: u8 = 22;
+const OP_JUMPIFLE: u8 = 28;
 
 fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
     let du = d as u16 as u32;
@@ -114,11 +117,7 @@ fn make_repro_chunk() -> Chunk {
     Chunk {
         version: 6,
         types_version: 0,
-        strings: vec![
-            "ViewportSize".to_string(),
-            "X".to_string(),
-            "Y".to_string(),
-        ],
+        strings: vec!["ViewportSize".to_string(), "X".to_string(), "Y".to_string()],
         protos: vec![proto],
         main_proto: 0,
     }

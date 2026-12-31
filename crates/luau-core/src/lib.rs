@@ -1,8 +1,11 @@
-pub mod parser;
-pub mod disasm;
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 pub mod analysis;
-pub mod decompiler;
 pub mod ast;
+pub mod decompiler;
+pub mod disasm;
+pub mod parser;
 pub mod roundtrip;
 
 use anyhow::Result;
@@ -17,7 +20,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// forgetting to include it. Recovered source is derived work produced by
 /// this tool, and output that travels without provenance ends up with none.
 pub const ATTRIBUTION: &str =
-    "luau-decompiler — github.com/PumbaaDev/luau-decompiler";
+    "PumbaDecompiler | PumbaaDev - https://github.com/PumbaaDev/luau-decompiler";
 
 /// The standard two-line banner: attribution followed by version.
 pub fn banner() -> String {
@@ -26,7 +29,8 @@ pub fn banner() -> String {
 
 /// Install a ground-truth opmap (canonical shuffled-byte → opcode table)
 /// obtained from an external source such as the an executor probe script. Ground
-/// truth is applied with top priority in every subsequent `detect` call.
+/// truth is applied with top priority in every subsequent `detect` call on the
+/// calling thread (it is thread-scoped, not process-wide).
 /// Pass `None` to clear any previously-installed ground truth.
 pub fn set_ground_truth_opmap(map: Option<[u8; 256]>) {
     parser::opmap::set_ground_truth(map);
@@ -40,15 +44,11 @@ pub fn get_ground_truth_opmap() -> Option<[u8; 256]> {
 /// Install a ground-truth map for a scope and put back whatever was there when
 /// the guard drops.
 ///
-/// The installed map lives in a process-global, which is fine for the intended
-/// use (a caller installs one map and decodes with it) but wrong for a caller
-/// that decodes chunks from several different builds in sequence: without a
-/// restore, the first install would leak into every later decode.
-///
-/// This does NOT make concurrent decodes of different builds safe. Two threads
-/// installing different maps still race, because the global is shared. A server
-/// decoding for multiple builds must serialise, or the map must be threaded
-/// through `detect_with_prior` as a parameter instead of read from a global.
+/// The installed map is scoped to the installing thread, which is the thread
+/// the whole decode runs on, so concurrent decodes of different builds on
+/// different threads cannot see each other's map. The guard restores whatever
+/// was installed before, so a caller decoding chunks from several builds in
+/// sequence does not leak the first install into later decodes.
 pub struct GroundTruthGuard(Option<[u8; 256]>);
 
 impl GroundTruthGuard {
@@ -121,8 +121,8 @@ pub fn fresh_overrides_cache(cache_canon: u8, fresh_canon: u8) -> bool {
     // Allow override of JumpXEq family: small scripts can set 0x6F → JumpXEqKB via
     // permissive AUX heuristic, but Animate.lua's structural pair detection at
     // 0xC5 → ForGPrepINext + 0x6F → Deprecated61 must take precedence.
-    let cache_is_jumpxeq = cache_canon >= LuauOpcode::JumpXEqKNil as u8
-        && cache_canon <= LuauOpcode::JumpXEqKS as u8;
+    let cache_is_jumpxeq =
+        cache_canon >= LuauOpcode::JumpXEqKNil as u8 && cache_canon <= LuauOpcode::JumpXEqKS as u8;
     cache_is_jumpxeq
 }
 
@@ -146,13 +146,17 @@ fn merge_cache_first(fresh: &[u8; 256], cached: &[u8; 256]) -> [u8; 256] {
     let mut merged = *cached;
     let mut assigned_std = [false; 256];
     for &v in merged.iter() {
-        if v != 255 { assigned_std[v as usize] = true; }
+        if v != 255 {
+            assigned_std[v as usize] = true;
+        }
     }
     // Step 2: Layer fresh heuristic.
     //   - Fill gaps (cache has 255 at this index, fresh has a value not yet assigned).
     //   - Apply known-overridable conflicts (fresh_overrides_cache returns true).
     for (idx, &v) in fresh.iter().enumerate() {
-        if v == 255 { continue; }
+        if v == 255 {
+            continue;
+        }
         let cur = merged[idx];
         if cur == 255 {
             if !assigned_std[v as usize] {
@@ -197,11 +201,15 @@ fn merge_fresh_first(fresh: &[u8; 256], cached: &[u8; 256]) -> [u8; 256] {
     let mut merged = *fresh;
     let mut assigned_std = [false; 256];
     for &v in merged.iter() {
-        if v != 255 { assigned_std[v as usize] = true; }
+        if v != 255 {
+            assigned_std[v as usize] = true;
+        }
     }
     // Step 2: Cache fills only the gaps.
     for (idx, &v) in cached.iter().enumerate() {
-        if v == 255 { continue; }
+        if v == 255 {
+            continue;
+        }
         if merged[idx] == 255 && !assigned_std[v as usize] {
             merged[idx] = v;
             assigned_std[v as usize] = true;
@@ -225,7 +233,10 @@ mod merge_tests {
 
         let merged = merge_cache_first(&fresh, &cached);
         assert_eq!(merged[0x2B], 51, "cache's MINUS byte must be preserved");
-        assert_eq!(merged[0x0E], 255, "fresh's wrong MINUS byte must be dropped");
+        assert_eq!(
+            merged[0x0E], 255,
+            "fresh's wrong MINUS byte must be dropped"
+        );
     }
 
     #[test]
@@ -280,7 +291,10 @@ mod merge_tests {
         cached[0x35] = 79; // JumpXEqKB — wrong, from earlier small script
 
         let merged = merge_cache_first(&fresh, &cached);
-        assert_eq!(merged[0x35], 61, "fresh's Deprecated61 must override cache's JumpXEqKB");
+        assert_eq!(
+            merged[0x35], 61,
+            "fresh's Deprecated61 must override cache's JumpXEqKB"
+        );
         assert_eq!(merged[0x65], 60, "fresh's ForGPrepINext must fill gap");
     }
 
@@ -294,7 +308,10 @@ mod merge_tests {
         cached[0x40] = 78; // JumpXEqKNil — false positive
 
         let merged = merge_cache_first(&fresh, &cached);
-        assert_eq!(merged[0x40], 60, "fresh's ForGPrepINext must override cache's JumpXEqKNil");
+        assert_eq!(
+            merged[0x40], 60,
+            "fresh's ForGPrepINext must override cache's JumpXEqKNil"
+        );
     }
 
     /// Non-overridable conflict: cache MINUS at 0x2B vs fresh MINUS at 0x0E.
@@ -309,7 +326,10 @@ mod merge_tests {
 
         let merged = merge_cache_first(&fresh, &cached);
         assert_eq!(merged[0x2B], 51, "cache's MINUS byte must be preserved");
-        assert_eq!(merged[0x0E], 255, "fresh's wrong MINUS byte must be dropped");
+        assert_eq!(
+            merged[0x0E], 255,
+            "fresh's wrong MINUS byte must be dropped"
+        );
     }
 
     /// B0.74: select_best_variant picks the variant with highest solo-detection
@@ -321,7 +341,7 @@ mod merge_tests {
         va[0x07] = 4; // LOADN
         va[0x9F] = 21; // CALL
         va[0x82] = 22; // RETURN
-        // Variant B: maps 0x03 → LOADN (4), 0xA9 → CALL (21) — different shuffle
+                       // Variant B: maps 0x03 → LOADN (4), 0xA9 → CALL (21) — different shuffle
         let mut vb = [255u8; 256];
         vb[0x03] = 4; // LOADN
         vb[0xA9] = 21; // CALL
@@ -400,7 +420,10 @@ mod merge_tests {
         cached[0x10] = 79; // JumpXEqKB — cached, fresh has GETGLOBAL not Deprecated61
 
         let merged = merge_cache_first(&fresh, &cached);
-        assert_eq!(merged[0x10], 79, "non-targeted override pattern must not fire");
+        assert_eq!(
+            merged[0x10], 79,
+            "non-targeted override pattern must not fire"
+        );
     }
 }
 
@@ -423,10 +446,14 @@ pub fn select_best_variant(bytecode: &[u8], variants: &[[u8; 256]]) -> Option<us
     let chunk = match parser::parse(bytecode) {
         Ok(c) => c,
         Err(_) => {
-            return Some(variants.iter().enumerate()
-                .max_by_key(|(_, v)| v.iter().filter(|&&b| b != 255).count())
-                .map(|(i, _)| i)
-                .unwrap_or(0));
+            return Some(
+                variants
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, v)| v.iter().filter(|&&b| b != 255).count())
+                    .map(|(i, _)| i)
+                    .unwrap_or(0),
+            );
         }
     };
     if !parser::opmap::OpcodeMap::needs_remapping(&chunk) {
@@ -455,9 +482,10 @@ pub fn select_best_variant(bytecode: &[u8], variants: &[[u8; 256]]) -> Option<us
         // Score: agreements minus weighted conflicts. A conflict means
         // the variant definitely disagrees with this script's detection.
         let score = agreements - conflicts * 3;
-        if score > best_score || (score == best_score
-            && variant.iter().filter(|&&b| b != 255).count()
-                > variants[best_idx].iter().filter(|&&b| b != 255).count())
+        if score > best_score
+            || (score == best_score
+                && variant.iter().filter(|&&b| b != 255).count()
+                    > variants[best_idx].iter().filter(|&&b| b != 255).count())
         {
             best_score = score;
             best_idx = idx;
@@ -528,7 +556,11 @@ pub fn build_consensus_map(variants: &[[u8; 256]]) -> [u8; 256] {
             }
         }
     }
-    triples.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    triples.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     // Step 3: Greedy assignment — pick highest-voted pairs that don't conflict
     let mut byte_assigned = [false; 256];
@@ -572,6 +604,38 @@ pub fn build_consensus_map(variants: &[[u8; 256]]) -> [u8; 256] {
 /// clean structured error over streaming a multi-megabyte blob to the caller.
 pub const PROTO_SOURCE_BAIL_BYTES: usize = 20 * 1024 * 1024; // 20 MB
 
+/// Number of protos reachable from the main proto through the container's
+/// child lists (`Proto::child_protos`, the protos a function's NEWCLOSURE /
+/// DUPCLOSURE instructions may instantiate), counting main itself. A proto
+/// outside this set can never be instantiated, so it can never run.
+pub fn reachable_proto_count(chunk: &parser::types::Chunk) -> usize {
+    let n = chunk.protos.len();
+    let main = chunk.main_proto as usize;
+    if main >= n {
+        return n;
+    }
+    let mut seen = vec![false; n];
+    let mut stack = vec![main];
+    seen[main] = true;
+    let mut count = 0usize;
+    while let Some(p) = stack.pop() {
+        count += 1;
+        for &c in &chunk.protos[p].child_protos {
+            let c = c as usize;
+            // An out-of-range child index is malformed data: report the whole
+            // chunk as reachable rather than guess.
+            if c >= n {
+                return n;
+            }
+            if !seen[c] {
+                seen[c] = true;
+                stack.push(c);
+            }
+        }
+    }
+    count
+}
+
 /// Phase C1: returns `Err(...)` when `source_len` exceeds
 /// [`PROTO_SOURCE_BAIL_BYTES`]. Pulled out of `decompile_with_opmap` so it
 /// can be unit-tested without building a 20 MB bytecode fixture.
@@ -591,7 +655,7 @@ pub fn check_source_size_bail(source_len: usize) -> Result<()> {
 /// WHY THIS IS IN THE LIBRARY. The bundled-database default used to live only
 /// in the CLI (`bundled_db_path()`), which finds the JSON relative to the
 /// working directory or the executable. A library cannot rely on either, so
-/// library callers (an embedding, or the C API) - which call [`decompile`] - silently took the
+/// `luau-wasm` and `luau-server` - which call [`decompile`] - silently took the
 /// detector-only path and produced DIFFERENT, worse output than the binary for
 /// the same bytes. Measured on the 1,324-file union corpus:
 ///
@@ -601,78 +665,472 @@ pub fn check_source_size_bail(source_len: usize) -> Result<()> {
 /// ```
 ///
 /// A 31-point gap that every library consumer paid and nothing recorded. The
-/// file is ~3 KB, so compiling it in costs nothing and removes the filesystem
+/// file is ~8 KB, so compiling it in costs nothing and removes the filesystem
 /// dependency entirely - which is what makes it usable from WASM at all.
-fn bundled_db() -> Option<&'static parser::opmap_db::OpmapDb> {
-    static DB: std::sync::OnceLock<Option<parser::opmap_db::OpmapDb>> =
-        std::sync::OnceLock::new();
+pub fn bundled_opmap_db() -> Option<&'static parser::opmap_db::OpmapDb> {
+    static DB: std::sync::OnceLock<Option<parser::opmap_db::OpmapDb>> = std::sync::OnceLock::new();
     DB.get_or_init(|| {
         const JSON: &str = include_str!("../../../opmap_db/roblox_v9_live.json");
-        parser::opmap_db::OpmapDb::parse(JSON).ok().map(|(db, _warnings)| db)
+        parser::opmap_db::OpmapDb::parse(JSON)
+            .ok()
+            .map(|(db, _warnings)| db)
     })
     .as_ref()
 }
 
-/// High-level API: decompile raw bytecode into Luau source
+/// Which measured-permutation database [`decompile_with_options`] consults.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum OpmapDbChoice<'a> {
+    /// The database compiled into this crate ([`bundled_opmap_db`]) - the same
+    /// JSON the CLI loads by default. What [`decompile`] uses.
+    #[default]
+    Bundled,
+    /// A caller-supplied database, consulted BEFORE the bundled one: the
+    /// library twin of the CLI's `--opmap-db`, which also falls back to the
+    /// bundled database when its own has no entry for a chunk.
+    Custom(&'a parser::opmap_db::OpmapDb),
+    /// No database: detector-only decoding, the pre-bundling behaviour.
+    Disabled,
+}
+
+/// The databases a call consults, in order: the caller's, then the bundled one.
+#[derive(Clone, Copy)]
+struct DbChain<'a> {
+    custom: Option<&'a parser::opmap_db::OpmapDb>,
+    bundled: Option<&'a parser::opmap_db::OpmapDb>,
+}
+
+impl<'a> OpmapDbChoice<'a> {
+    fn chain(self) -> DbChain<'a> {
+        match self {
+            OpmapDbChoice::Bundled => DbChain {
+                custom: None,
+                bundled: bundled_opmap_db(),
+            },
+            OpmapDbChoice::Custom(db) => DbChain {
+                custom: Some(db),
+                bundled: bundled_opmap_db(),
+            },
+            OpmapDbChoice::Disabled => DbChain {
+                custom: None,
+                bundled: None,
+            },
+        }
+    }
+}
+
+/// What the library does with a v10-v14 chunk. Live Roblox ships v12; the
+/// parser on its own rejects v10+ unless `LUAU_ALLOW_V10PLUS` is exported.
 ///
-/// Consults the bundled measured permutation first. `lookup` returns `Hit`
-/// only after checking the chunk against the entry's fingerprint, so bytecode
-/// from any other build falls through to detection byte-for-byte as before -
-/// this can only replace INFERENCE with MEASUREMENT, never override a chunk
-/// the entry does not fit.
+/// An exported `LUAU_ALLOW_V10PLUS` (any value, including empty) means the host
+/// configured v10+ itself, and then EVERY entry point behaves exactly as it did
+/// before this setting existed, whatever the mode. The CLI exports it for a
+/// v10-v14 input, so its output does not depend on this setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum V10PlusMode {
+    /// Decode a v10-v14 chunk as Roblox client bytecode ONLY when a measured
+    /// database entry verifies against it, and refuse it otherwise with an
+    /// error that names the reason. Without a measured map a v10+ chunk can
+    /// only be decoded by opcode detection, which yields plausible-but-wrong
+    /// code: stock `luau-compile` v12 (call feedback is on by default) decodes
+    /// to `local c = c .. c` under the Roblox policy.
+    ///
+    /// What "verifies" guarantees, precisely: the chunk passed the database's
+    /// own lookup checks for that entry (anchor agreement and a clean walk of
+    /// every instruction under the entry's map). It is NOT a proof that the
+    /// chunk came from the build the entry was measured on. A build whose
+    /// shuffle differs from a measured one by only a few rotated opcode bytes
+    /// can pass those checks and is then decoded with the measured map, wrong
+    /// on exactly the rotated opcodes. Measured on 532 live v12 scripts with
+    /// k used opcode bytes rotated among themselves: 55 were still accepted
+    /// (46 at k=2, 9 at k=4); all 771 full random re-shuffles were refused. The
+    /// CLI's `--opmap-db` shares this limit, since it is the same lookup. So
+    /// MeasuredOnly means "decoded only when the database's verification
+    /// passes", which excludes upstream `luau-compile` output and unrelated
+    /// builds, but not a near-copy of a measured shuffle.
+    #[default]
+    MeasuredOnly,
+    /// The CLI's behaviour: decode EVERY v10-v14 chunk as Roblox client
+    /// bytecode, falling back to opcode detection when no entry verifies.
+    DetectorFallback,
+    /// No policy: the parser's environment gate alone decides.
+    Off,
+}
+
+/// Knobs for [`decompile_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecompileOptions<'a> {
+    /// Measured-permutation database(s) to consult before detection.
+    pub opmap_db: OpmapDbChoice<'a>,
+    /// What to do with a v10-v14 chunk; see [`V10PlusMode`].
+    pub v10plus: V10PlusMode,
+}
+
+/// Best-effort recovery after `decompile` failed with `err` (crash class
+/// p3e_w2: cut or corrupt containers).
+///
+/// Only a truncation-class failure (see [`parser::partial::is_truncation`]) is
+/// recovered; every other error -- unsupported version, refused v10+ chunk,
+/// compile-error chunk, structurally invalid proto -- is handed back unchanged
+/// so it keeps failing loudly. For a truncation failure `retry` is run once
+/// with tolerant container reading, which keeps every proto that was read
+/// completely and marks the output `-- [PARTIAL DECODE]`; if nothing at all is
+/// recoverable (e.g. the string table itself is unreadable) a marker-only stub
+/// is returned, which contains no invented code. `retry` must be the same
+/// decode that just failed, so database / store choices are not bypassed.
+pub fn recover_truncated(
+    bytecode: &[u8],
+    err: anyhow::Error,
+    retry: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    if !parser::partial::is_truncation(&err) {
+        return Err(err);
+    }
+    match parser::partial::with_tolerance(retry) {
+        Ok(source) => Ok(source),
+        Err(_) => Ok(format!(
+            "-- [PARTIAL DECODE] container unreadable, 0 functions recovered: {err:#}\n\
+             -- [PARTIAL DECODE] input is {} bytes (first bytes: {}); it is truncated, corrupt or \
+             encrypted, so no code could be decompiled and none was invented.\n",
+            bytecode.len(),
+            bytecode
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )),
+    }
+}
+
+/// High-level API: decompile raw bytecode into Luau source.
+///
+/// For v3-v9, and for every v10-v14 chunk the bundled measured database
+/// covers, this is exactly `luau-decompiler decompile <file>`. The one
+/// intended difference: a v10-v14 chunk NO entry verifies for (upstream
+/// `luau-compile` output, or a Roblox client build the database does not know)
+/// is refused here where the CLI decodes it by detection. See
+/// [`decompile_with_options`] to opt into the CLI's behaviour or to supply a
+/// database.
 pub fn decompile(bytecode: &[u8]) -> Result<String> {
-    if let Some(db) = bundled_db() {
-        if let Ok(chunk) = parser::parse(bytecode) {
-            if let parser::opmap_db::DbLookup::Hit { ref entry_id, .. } = db.lookup(&chunk) {
-                if let Some(entry) = db.get(entry_id) {
-                    // A plan failure is not fatal: fall through to detection
-                    // rather than turn a decodable chunk into an error.
-                    if let Ok((source, _)) = decompile_with_plan(
-                        bytecode,
-                        &DecodePlan { prior: None, exact: Some(entry) },
-                    ) {
-                        return Ok(source);
-                    }
+    decompile_with_options(bytecode, &DecompileOptions::default())
+}
+
+/// [`decompile`] with an explicit database choice and v10+ mode.
+///
+/// The database's `lookup` returns `Hit` only after checking the chunk against
+/// the entry's fingerprint, so bytecode from any other build falls through to
+/// detection byte-for-byte as before - a database can only replace INFERENCE
+/// with MEASUREMENT, never override a chunk the entry does not fit.
+pub fn decompile_with_options(bytecode: &[u8], opts: &DecompileOptions<'_>) -> Result<String> {
+    decompile_routed(bytecode, opts).map(|(source, _)| source)
+}
+
+/// The Roblox client policy (accept the v10+ container, pass its shuffled
+/// opcodes through raw for the opmap) applies to this chunk only through the
+/// library's own gate: it is v10-v14 and the environment has not configured
+/// v10+ itself.
+fn v10plus_gated(bytecode: &[u8]) -> bool {
+    parser::v10plus::roblox_policy_for(bytecode).is_some()
+        && !parser::v10plus::environment_configures_v10plus()
+}
+
+/// Is this an unshuffled UPSTREAM Luau v10-v14 / v100 chunk? True only when
+/// the caller has not declared the opcodes Roblox-shuffled (`LUAU_V10PLUS_RAW`
+/// / the Roblox client policy) and every instruction walks cleanly under the
+/// upstream table for the chunk's own version. v3-v9 never qualifies, so their
+/// decode path is untouched.
+fn is_upstream_v10plus(chunk: &parser::types::Chunk) -> bool {
+    chunk.version >= 10
+        && !parser::v10plus::raw_v10plus()
+        && parser::opmap::OpcodeMap::is_upstream_luau(chunk)
+}
+
+/// Decompile unshuffled UPSTREAM Luau bytecode (`luau-compile` output),
+/// including v10-v14 and the experimental classes version 100.
+///
+/// The default [`decompile`] refuses a v10+ chunk no measured Roblox entry
+/// verifies for, because decoding upstream numbering as a Roblox shuffle gives
+/// plausible-but-wrong code. This entry point states the opposite assumption
+/// for ONE call on this thread: the container is accepted and its opcodes are
+/// read with upstream numbering. An exported `LUAU_ALLOW_V10PLUS` /
+/// `LUAU_V10PLUS_RAW` still wins, as everywhere else. v3-v9 input decodes
+/// exactly as [`decompile`] does.
+pub fn decompile_upstream(bytecode: &[u8]) -> Result<String> {
+    let policy = parser::v10plus::V10PlusPolicy {
+        allow: true,
+        raw: false,
+    };
+    let opts = DecompileOptions {
+        v10plus: V10PlusMode::Off,
+        ..DecompileOptions::default()
+    };
+    parser::v10plus::with_policy(policy, || decompile_with_options(bytecode, &opts))
+}
+
+fn with_roblox_policy<R>(f: impl FnOnce() -> R) -> R {
+    parser::v10plus::with_policy(parser::v10plus::V10PlusPolicy::ROBLOX_CLIENT, f)
+}
+
+fn hit_entry<'d>(
+    db: &'d parser::opmap_db::OpmapDb,
+    chunk: &parser::types::Chunk,
+) -> Result<&'d parser::opmap_db::DbEntry, String> {
+    let found = db.lookup(chunk);
+    match found {
+        parser::opmap_db::DbLookup::Hit { ref entry_id, .. } => {
+            db.get(entry_id).ok_or_else(|| found.describe())
+        }
+        other => Err(other.describe()),
+    }
+}
+
+/// The measured entry that verifies for a gated v10-v14 chunk read under the
+/// Roblox client policy (the caller's database first, then the bundled one),
+/// or the refusal saying why there is none.
+fn v10plus_measured_entry<'d>(
+    bytecode: &[u8],
+    dbs: DbChain<'d>,
+) -> Result<&'d parser::opmap_db::DbEntry> {
+    let chunk = with_roblox_policy(|| parser::parse(bytecode)).map_err(|e| {
+        v10plus_refusal(
+            bytecode,
+            &format!("it does not parse as Roblox client bytecode: {e:#}"),
+        )
+    })?;
+    let mut misses = Vec::new();
+    for (label, db) in [
+        ("caller's database", dbs.custom),
+        ("bundled database", dbs.bundled),
+    ] {
+        if let Some(db) = db {
+            match hit_entry(db, &chunk) {
+                Ok(entry) => return Ok(entry),
+                Err(why) => misses.push(format!("{label}: {why}")),
+            }
+        }
+    }
+    let why = if misses.is_empty() {
+        "no opcode database is enabled".to_string()
+    } else {
+        format!(
+            "no measured opcode map verifies for it ({})",
+            misses.join("; ")
+        )
+    };
+    Err(v10plus_refusal(bytecode, &why))
+}
+
+fn v10plus_refusal(bytecode: &[u8], why: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "refusing Luau bytecode v{}: {why}. Without a measured map a v10+ chunk can only be \
+         decoded by opcode detection, which yields plausible-but-wrong code (stock luau-compile \
+         output built with call feedback, or a Roblox client build the database does not cover). \
+         To decode it anyway as Roblox client bytecode, as the luau-decompiler CLI does, use \
+         DecompileOptions {{ v10plus: V10PlusMode::DetectorFallback, .. }} (or export \
+         LUAU_ALLOW_V10PLUS=1 and LUAU_V10PLUS_RAW=1); to decode it exactly, supply that \
+         build's measured entry with OpmapDbChoice::Custom",
+        bytecode.first().copied().unwrap_or(0)
+    )
+}
+
+/// Does a caller-supplied entry verify for a gated chunk read under the Roblox
+/// client policy? Same checks as `--opmap-db-entry` (`lookup_by_id`).
+fn v10plus_entry_verifies(bytecode: &[u8], entry: &parser::opmap_db::DbEntry) -> bool {
+    let Ok(chunk) = with_roblox_policy(|| parser::parse(bytecode)) else {
+        return false;
+    };
+    let one = parser::opmap_db::OpmapDb {
+        entries: vec![entry.clone()],
+    };
+    one.lookup_by_id(&chunk, &entry.id).is_ok()
+}
+
+/// Which database in a [`DbChain`] supplied the entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DbSource {
+    Custom,
+    Bundled,
+}
+
+/// The first entry in the chain that verifies for `bytecode` (parsed under
+/// whatever v10+ policy is in force): the caller's database, then the bundled
+/// one. `None` means the decode falls back to detection. Decompile and the
+/// `--opmap` listings both route through this, so a listing cannot show a map
+/// the decode did not pick.
+fn db_entry_for<'d>(
+    bytecode: &[u8],
+    dbs: DbChain<'d>,
+) -> Option<(&'d parser::opmap_db::DbEntry, DbSource)> {
+    // A transcoded Lua 5.1 chunk is canonical by construction; no measured
+    // Roblox map applies to it.
+    if parser::lua51::is_lua_signature(bytecode) {
+        return None;
+    }
+    let chunk = parser::parse(bytecode).ok()?;
+    if let Some(entry) = dbs.custom.and_then(|db| hit_entry(db, &chunk).ok()) {
+        return Some((entry, DbSource::Custom));
+    }
+    dbs.bundled
+        .and_then(|db| hit_entry(db, &chunk).ok())
+        .map(|entry| (entry, DbSource::Bundled))
+}
+
+/// The CLI's single-file decode (`decompile_with_store` with no store): the
+/// caller's database first, whose plan result is final as with `--opmap-db`;
+/// then the bundled one, whose plan failure falls through (as in the CLI's
+/// fallback through [`decompile`]); then detection.
+fn decompile_via_dbs(bytecode: &[u8], dbs: DbChain<'_>) -> Result<(String, Option<[u8; 256]>)> {
+    if let Some((entry, source)) = db_entry_for(bytecode, dbs) {
+        let plan = DecodePlan {
+            prior: None,
+            exact: Some(entry),
+        };
+        match source {
+            DbSource::Custom => return decompile_with_plan_inner(bytecode, &plan),
+            // A plan failure is not fatal: fall through to detection rather
+            // than turn a decodable chunk into an error.
+            DbSource::Bundled => {
+                if let Ok(out) = decompile_with_plan_inner(bytecode, &plan) {
+                    return Ok(out);
                 }
             }
         }
     }
-    decompile_with_opmap(bytecode, None).map(|(source, _)| source)
+    decompile_with_plan_inner(bytecode, &DecodePlan::default())
+}
+
+/// The `--opmap` listing twin of [`decompile_via_dbs`]: through the entry the
+/// decode would use, else through the detector map it falls back to.
+///
+/// The one decode this cannot mirror without running it: a BUNDLED entry that
+/// verifies but whose decode then fails (a lifter error, or output over the
+/// size ceiling) makes the decompile retry by detection, while this lists the
+/// entry. The listing is still the map the decode tried first.
+fn disassemble_via_dbs(bytecode: &[u8], dbs: DbChain<'_>) -> Result<String> {
+    match db_entry_for(bytecode, dbs) {
+        Some((entry, _)) => disassemble_exact(bytecode, entry, true),
+        None => disassemble_with_opmap_inner(bytecode, None),
+    }
+}
+
+fn decompile_routed(
+    bytecode: &[u8],
+    opts: &DecompileOptions<'_>,
+) -> Result<(String, Option<[u8; 256]>)> {
+    let dbs = opts.opmap_db.chain();
+    if !v10plus_gated(bytecode) {
+        return decompile_via_dbs(bytecode, dbs);
+    }
+    match opts.v10plus {
+        V10PlusMode::Off => decompile_via_dbs(bytecode, dbs),
+        V10PlusMode::DetectorFallback => with_roblox_policy(|| decompile_via_dbs(bytecode, dbs)),
+        V10PlusMode::MeasuredOnly => {
+            let entry = v10plus_measured_entry(bytecode, dbs)?;
+            with_roblox_policy(|| {
+                decompile_with_plan_inner(
+                    bytecode,
+                    &DecodePlan {
+                        prior: None,
+                        exact: Some(entry),
+                    },
+                )
+            })
+        }
+    }
 }
 
 /// Decompile with optional cached opcode map. Returns (source, detected_opmap).
-/// If `cached_opmap` is provided and the bytecode uses shuffled opcodes, the cached
-/// map is tried first. If it produces fewer unknowns than fresh detection, it's used.
-/// The returned opmap is the HEURISTIC-only map (safe to cache, no speculative
-/// completion). The decompilation itself uses the full merged+completed map.
+///
+/// With `cached_opmap == None` this is [`decompile`] (bundled database, then
+/// detection; v10-v14 as described there), returning the detector's cacheable
+/// map when detection ran. With a prior, a v3-v9 chunk is detected with the
+/// prior folded in; the returned opmap is the HEURISTIC-only map (safe to
+/// cache, no speculative completion), while the decompilation itself uses the
+/// full merged+completed map. A v10-v14 chunk ignores the prior unless the
+/// environment configures v10+: it decodes only from a measured entry.
 pub fn decompile_with_opmap(
     bytecode: &[u8],
     cached_opmap: Option<&[u8; 256]>,
 ) -> Result<(String, Option<[u8; 256]>)> {
-    decompile_with_plan(
-        bytecode,
-        &DecodePlan {
-            prior: cached_opmap,
-            exact: None,
-        },
-    )
+    match cached_opmap {
+        Some(prior) if !v10plus_gated(bytecode) => decompile_with_plan_inner(
+            bytecode,
+            &DecodePlan {
+                prior: Some(prior),
+                exact: None,
+            },
+        ),
+        _ => decompile_routed(bytecode, &DecompileOptions::default()),
+    }
 }
 
 /// Decompile under an explicit [`DecodePlan`].
 ///
-/// With `plan.exact == None` this is byte-for-byte the behaviour
-/// [`decompile_with_opmap`] has always had. With an exact entry it takes a
-/// different path entirely: the entry's map is used verbatim, with no detection
-/// and no bijection completion, because completing a measured map would be
-/// filling in facts with guesses.
+/// With `plan.exact == None` this is byte-for-byte the detector path with the
+/// given prior (no database). With an exact entry it takes a different path
+/// entirely: the entry's map is used verbatim, with no detection and no
+/// bijection completion, because completing a measured map would be filling in
+/// facts with guesses.
+///
+/// A v10-v14 chunk is read as Roblox client bytecode when the supplied entry
+/// verifies against it (the `--opmap-db-entry` checks); otherwise the parser's
+/// environment gate decides, as before.
 pub fn decompile_with_plan(
+    bytecode: &[u8],
+    plan: &DecodePlan<'_>,
+) -> Result<(String, Option<[u8; 256]>)> {
+    if let Some(entry) = plan.exact {
+        if v10plus_gated(bytecode) && v10plus_entry_verifies(bytecode, entry) {
+            return with_roblox_policy(|| decompile_with_plan_inner(bytecode, plan));
+        }
+    }
+    decompile_with_plan_inner(bytecode, plan)
+}
+
+/// Environment switch that lets a caller take the output of a v10+ detector
+/// decode the library would otherwise refuse as untrustworthy.
+const ALLOW_UNTRUSTED_ENV: &str = "LUAU_ALLOW_UNTRUSTED_DECODE";
+
+fn allow_untrusted_decode() -> bool {
+    std::env::var_os(ALLOW_UNTRUSTED_ENV).is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// [`decompile_with_plan`] without the v10+ gate.
+///
+/// Wraps the decode so anything the parser had to salvage (a closure whose
+/// capture list runs past the code, a container cut short in tolerant mode)
+/// is announced by a `-- [PARTIAL DECODE]` comment block at the top of the
+/// output instead of passing as a clean decode.
+fn decompile_with_plan_inner(
+    bytecode: &[u8],
+    plan: &DecodePlan<'_>,
+) -> Result<(String, Option<[u8; 256]>)> {
+    parser::partial::clear_notes();
+    let (source, opmap) = decompile_with_plan_core(bytecode, plan)?;
+    let marker = parser::partial::marker_block(&parser::partial::take_notes());
+    Ok((format!("{marker}{source}"), opmap))
+}
+
+fn decompile_with_plan_core(
     bytecode: &[u8],
     plan: &DecodePlan<'_>,
 ) -> Result<(String, Option<[u8; 256]>)> {
     // Per-chunk counters. Without this the call-recovery totals accumulate
     // across a batch run and every file after the first reports the corpus.
     crate::decompiler::call_recovery::reset();
-    let cached_opmap = if plan.exact.is_some() { None } else { plan.prior };
+    // Lua 5.1 input is transcoded by the parser into canonical Luau numbering
+    // (parser::lua51). Route it down the canonical branch unconditionally: the
+    // shuffle heuristics below count AUX words as opcodes and could misfire,
+    // and no measured map or prior describes it.
+    let is_lua51 = parser::lua51::is_lua_signature(bytecode);
+    let no_plan = DecodePlan::default();
+    let plan = if is_lua51 { &no_plan } else { plan };
+    let cached_opmap = if plan.exact.is_some() {
+        None
+    } else {
+        plan.prior
+    };
     let mut chunk = parser::parse(bytecode)?;
 
     // A database-backed decode installs its map as ground truth for the
@@ -684,8 +1142,17 @@ pub fn decompile_with_plan(
     // with their real semantics rather than Roblox's passthrough behaviour.
     // Captured here because `is_canonical_luau` inspects the chunk before it
     // is remapped.
-    let is_canonical_luau = !parser::opmap::OpcodeMap::needs_remapping(&chunk)
-        && parser::opmap::OpcodeMap::is_canonical_luau(&chunk);
+    let is_canonical_luau = is_lua51
+        || (!parser::opmap::OpcodeMap::needs_remapping(&chunk)
+            && (parser::opmap::OpcodeMap::is_canonical_luau(&chunk)
+                || is_upstream_v10plus(&chunk)));
+
+    // Only the detector branch below decodes by inference. Lifter salvages that
+    // second-guess the bytecode (B0.127 leaked-global-string) consult this and
+    // stay off for a measured, canonical or unshuffled decode.
+    let _inferred_guard = decompiler::lifter::InferredDecodeGuard::install(
+        !is_lua51 && plan.exact.is_none() && parser::opmap::OpcodeMap::needs_remapping(&chunk),
+    );
 
     // Auto-detect and apply opcode remapping for Roblox-shuffled bytecode
     // No `needs_remapping` filter here. `OpcodeDb::lookup` has already
@@ -693,14 +1160,19 @@ pub fn decompile_with_plan(
     // must not overrule a verified measured map -- the previous filter discarded
     // one even when `--opmap-db-entry` named it explicitly. Genuine upstream
     // Luau is excluded by `is_canonical_luau` above, which is the real question.
-    let opmap_info = if let Some(entry) = plan.exact {
+    let opmap_info = if is_lua51 {
+        // Canonical by construction (see above): translate, never detect.
+        let _ = parser::opmap::OpcodeMap::canonical_luau().remap_chunk(&mut chunk);
+        None
+    } else if let Some(entry) = plan.exact {
         // Measured permutation. No detectors run, and nothing is completed:
         // every byte here was read off the client's own compiler, and the
         // lookup already verified that this chunk walks cleanly under it, so
         // there is no gap left for completion to fill.
         let exact = parser::opmap::OpcodeMap::from_exact_map(entry.map);
         let coverage = exact.coverage(&chunk);
-        let (remap_unknowns, unknown_byte_freq, unknown_byte_sample) = exact.remap_chunk(&mut chunk);
+        let (remap_unknowns, unknown_byte_freq, unknown_byte_sample) =
+            exact.remap_chunk(&mut chunk);
         // Returns `None` as the cacheable map on purpose: a chunk decoded from
         // a measurement has no honest contribution to make to a tally of
         // guesses, and feeding it in would let one entry outvote real readings.
@@ -740,7 +1212,7 @@ pub fn decompile_with_plan(
         // But "self-detects a lot" is not "self-detects correctly": a script can
         // map 83 bytes and still have its own detectors mis-assign a confusable
         // one — e.g. detect_arithmetic greedily claiming the true GETGLOBAL byte
-        // for MUL, which is exactly what left a corpus module emitting `(v0*v172)()`
+        // for MUL, which is exactly what left 282_Animate emitting `(v0*v172)()`
         // and failing to compile. Discarding the prior threw away the one piece
         // of evidence that had that byte right.
         //
@@ -755,11 +1227,10 @@ pub fn decompile_with_plan(
         // lost. `same_shuffle` is the same anchor predicate `resolve_for` already
         // uses to admit ballots, so this trusts exactly the priors the consensus
         // layer trusts.
-        let prior_is_same_shuffle = cached_opmap.is_some_and(|c| {
-            parser::consensus::same_shuffle(&solo_detected.heuristic_map, c)
-        });
-        let solo_is_authoritative = solo_detected.mapped_count >= SOLO_CONFIDENCE_THRESHOLD
-            && !prior_is_same_shuffle;
+        let prior_is_same_shuffle = cached_opmap
+            .is_some_and(|c| parser::consensus::same_shuffle(&solo_detected.heuristic_map, c));
+        let solo_is_authoritative =
+            solo_detected.mapped_count >= SOLO_CONFIDENCE_THRESHOLD && !prior_is_same_shuffle;
 
         let detected_opmap = if solo_is_authoritative {
             // Large script, and the prior is a different (or unrecognisable)
@@ -836,8 +1307,16 @@ pub fn decompile_with_plan(
         // rewrites the opcode bytes out from under the walk.
         let coverage = decompile_map.coverage(&chunk);
         // Return the heuristic-only map for safe caching (no speculative guesses).
-        let (remap_unknowns, unknown_byte_freq, unknown_byte_sample) = decompile_map.remap_chunk(&mut chunk);
-        Some((mapped, cache_return_map, remap_unknowns, unknown_byte_freq, unknown_byte_sample, coverage))
+        let (remap_unknowns, unknown_byte_freq, unknown_byte_sample) =
+            decompile_map.remap_chunk(&mut chunk);
+        Some((
+            mapped,
+            cache_return_map,
+            remap_unknowns,
+            unknown_byte_freq,
+            unknown_byte_sample,
+            coverage,
+        ))
     } else if parser::opmap::OpcodeMap::is_canonical_luau(&chunk) {
         // Standard/canonical open-source Luau bytecode (e.g. from `luau-compile`).
         // It carries no Roblox opcode shuffle, but its canonical opcode numbering
@@ -847,13 +1326,44 @@ pub fn decompile_with_plan(
         // Not cached: a canonical map must never pollute the Roblox per-shuffle cache.
         let _ = parser::opmap::OpcodeMap::canonical_luau().remap_chunk(&mut chunk);
         None
+    } else if is_upstream_v10plus(&chunk) {
+        // Unshuffled upstream Luau v10-v14 / v100 that uses an opcode above the
+        // canonical 0..=82 set (userdata-KS, CALLFB, CMPPROTO, FASTPCALL, class
+        // opcodes). Those byte values collide with Roblox's BAND / BNOT / ...,
+        // so translate with the table derived from upstream Bytecode.h.
+        let _ = parser::opmap::OpcodeMap::upstream_luau(chunk.version).remap_chunk(&mut chunk);
+        None
     } else {
         None
     };
 
+    // A v10+ chunk decoded by detectors alone (no measured entry) is the one case
+    // where a wrong map is routine: AUX-bearing streams desynchronise as soon as
+    // one AUX-carrying opcode is mis-assigned. Refuse rather than emit plausible
+    // but wrong code when the map left any byte this chunk uses unmapped.
+    let v10plus_inferred =
+        !is_lua51 && plan.exact.is_none() && bytecode.first().is_some_and(|&v| v >= 10);
+    if v10plus_inferred {
+        if let Some((_, _, unresolved, _, _, cov)) = opmap_info.as_ref() {
+            if (*unresolved > 0 || cov.present_unmapped > 0) && !allow_untrusted_decode() {
+                anyhow::bail!(
+                    "refusing Luau bytecode v{}: no measured opcode map applies and the detectors \
+                     left {} opcode bytes this chunk uses unmapped ({} unresolved instructions), so \
+                     the decode would be wrong. Add a measured entry with `probe`, or set \
+                     {}=1 to emit the untrusted output anyway.",
+                    bytecode[0], cov.present_unmapped, unresolved, ALLOW_UNTRUSTED_ENV,
+                );
+            }
+        }
+    }
+
     let main_idx = chunk.main_proto as usize;
     if main_idx >= chunk.protos.len() {
-        anyhow::bail!("invalid main_proto index {} (only {} protos)", main_idx, chunk.protos.len());
+        anyhow::bail!(
+            "invalid main_proto index {} (only {} protos)",
+            main_idx,
+            chunk.protos.len()
+        );
     }
     let main = &chunk.protos[main_idx];
     let mut ctx = decompiler::DecompileContext::new(&chunk);
@@ -867,7 +1377,30 @@ pub fn decompile_with_plan(
             ctx.set_unary_semantics(entry.semantics);
         }
     }
+    decompiler::p10t("lib_before_decompile_proto");
     let source = decompiler::decompile_proto(&mut ctx, main, main_idx, 0);
+    decompiler::p10t("lib_after_decompile_proto");
+    // Whole functions the lifter never entered (p6 family L). Read here,
+    // before anything else lifts, so the set reflects the emitted program.
+    let dropped_protos = crate::decompiler::call_recovery::dropped_protos(&chunk);
+    decompiler::p10t("dropped_protos");
+    let dropped_line = if crate::decompiler::call_recovery::dropped_gate_enabled() {
+        crate::decompiler::call_recovery::dropped_header_line(&chunk, &dropped_protos)
+    } else {
+        None
+    };
+    if std::env::var_os("LUAU_DROPPED_TRACE").is_some() {
+        for &p in &dropped_protos {
+            let pr = &chunk.protos[p];
+            eprintln!(
+                "DROPPED-PROTO  #{} {}@{}  calls={}",
+                p,
+                pr.debug_name.as_deref().unwrap_or("?"),
+                pr.line_defined,
+                crate::decompiler::call_recovery::bytecode_call_count(pr)
+            );
+        }
+    }
 
     // Safety: if the decompiled source is absurdly large, truncate it
     // to prevent memory issues. This typically means expression duplication.
@@ -898,14 +1431,19 @@ pub fn decompile_with_plan(
     let opmap_dump = if let Some((_, ref detected, _, _, _, _)) = opmap_info {
         let map = detected;
         let mut dump = String::from("-- SHUFFLE MAP: shuffled_byte -> standard_opcode (name)\n");
-        let mut mappings: Vec<(u8, u8)> = map.iter().enumerate()
+        let mut mappings: Vec<(u8, u8)> = map
+            .iter()
+            .enumerate()
             .filter(|(_, &v)| v != 255)
             .map(|(i, &v)| (i as u8, v))
             .collect();
         mappings.sort_by_key(|&(_, std)| std);
         for (shuffled, standard) in &mappings {
             let name = parser::opcodes::LuauOpcode::from_u8(*standard).name();
-            dump.push_str(&format!("--   0x{:02X} -> {:2} {}\n", shuffled, standard, name));
+            dump.push_str(&format!(
+                "--   0x{:02X} -> {:2} {}\n",
+                shuffled, standard, name
+            ));
         }
         Some(dump)
     } else {
@@ -913,18 +1451,44 @@ pub fn decompile_with_plan(
     };
 
     let mapped_count = opmap_info.as_ref().map(|(m, _, _, _, _, _)| *m);
-    let unknown_insn_count = opmap_info.as_ref().map(|(_, _, u, _, _, _)| *u).unwrap_or(0);
+    let unknown_insn_count = opmap_info
+        .as_ref()
+        .map(|(_, _, u, _, _, _)| *u)
+        .unwrap_or(0);
     let unknown_byte_freq: Option<[u32; 256]> = opmap_info.as_ref().map(|(_, _, _, f, _, _)| *f);
-    let unknown_byte_sample: Option<[Option<u32>; 256]> = opmap_info.as_ref().map(|(_, _, _, _, s, _)| *s);
+    let unknown_byte_sample: Option<[Option<u32>; 256]> =
+        opmap_info.as_ref().map(|(_, _, _, _, s, _)| *s);
     let opmap_coverage = opmap_info.as_ref().map(|(_, _, _, _, _, c)| *c);
     let returned_opmap = opmap_info.map(|(_, detected, _, _, _, _)| detected);
 
     // Add header with remap info
     if let Some(mapped) = mapped_count {
         let mut header = format!(
-            "{}-- Opcode remapping applied ({} opcodes detected)\n-- Protos: {} total, main={}\n",
-            banner(), mapped, chunk.protos.len(), chunk.main_proto
+            "{}-- Opcode remapping applied ({} opcodes detected)\n-- Protos: {} total, main={}",
+            banner(),
+            mapped,
+            chunk.protos.len(),
+            chunk.main_proto
         );
+        // REACHABLE PROTOS. The Luau compiler compiles every function literal in
+        // the AST, including ones inside code its constant folding then deletes,
+        // so a container can hold protos that no closure instruction ever
+        // instantiates. They cannot run, and the output rightly omits them - but
+        // `semantic_check`'s bodies_dropped check reads this header's proto
+        // count and flagged the omission (one live module: 13 protos, `<main>`
+        // is `DUPCLOSURE R0 proto(0); RETURN R0` and proto 0 is `return game`,
+        // so the complete program is exactly the one function emitted).
+        //
+        // Reachability walks the container's per-proto child lists, which are
+        // serialized structure and independent of the opcode map - a mis-decoded
+        // shuffle cannot shrink this number and hide a genuine drop. Emitted
+        // only when some proto is unreachable, so every other header is
+        // unchanged.
+        let reachable = reachable_proto_count(&chunk);
+        if reachable < chunk.protos.len() {
+            header.push_str(&format!(", reachable={}", reachable));
+        }
+        header.push('\n');
         // CALL RECOVERY. A dropped function body leaves no undefined name and
         // no bad call, so every other check scores it clean; the bytecode's own
         // call count is the only thing that contradicts it. Emitted into the
@@ -937,6 +1501,12 @@ pub fn decompile_with_plan(
 ",
                 short_protos, missing_calls
             ));
+        }
+        // DROPPED FUNCTIONS. Protos the lifter never entered at all (their
+        // creating code was discarded with them); the call-recovery count
+        // above cannot see them. Kill switch `LUAU_NO_DROPPED_PROTO`.
+        if let Some(line) = &dropped_line {
+            header.push_str(line);
         }
         // Evidence line. Deliberately unconditional: the failure mode this
         // guards against is a wholly mis-detected shuffle producing output that
@@ -977,6 +1547,19 @@ pub fn decompile_with_plan(
                     entry.semantics.length.as_str(),
                 ));
             }
+        } else if let Some(cov) = opmap_coverage.filter(|_| v10plus_inferred) {
+            // v10+ inferred decode: provenance only. No percentage, because a
+            // share of "pinned" words was read as confidence while the map
+            // mis-assigned core opcodes (r=+0.26 against ground truth).
+            header.push_str(&format!(
+                "-- UNTRUSTED DECODE: v10+ opcode map inferred by detectors, not measured; \
+                 output may be wrong with no error. {}/{} used opcode bytes detector-assigned \
+                 (provenance, NOT correctness), {} invented by bijection completion, {} unmapped\n",
+                cov.present_confident,
+                cov.present_bytes,
+                cov.present_invented,
+                cov.present_unmapped,
+            ));
         } else if let Some(cov) = opmap_coverage {
             header.push_str(&format!(
                 "-- opmap evidence: {}/{} opcode bytes used by this chunk were pinned by \
@@ -1005,15 +1588,21 @@ pub fn decompile_with_plan(
             }
         }
         if unknown_insn_count > 0 {
-            header.push_str(&format!("-- {} unresolved instructions (unmapped opcodes)\n", unknown_insn_count));
+            header.push_str(&format!(
+                "-- {} unresolved instructions (unmapped opcodes)\n",
+                unknown_insn_count
+            ));
             // Emit per-byte breakdown of unresolved bytes with instruction pattern samples
             if let Some(ref freq) = unknown_byte_freq {
-                let mut unresolved: Vec<(u8, u32)> = freq.iter().enumerate()
+                let mut unresolved: Vec<(u8, u32)> = freq
+                    .iter()
+                    .enumerate()
                     .filter(|(_, &c)| c > 0)
                     .map(|(b, &c)| (b as u8, c))
                     .collect();
                 unresolved.sort_by(|a, b| b.1.cmp(&a.1)); // descending by count
-                let parts: Vec<String> = unresolved.iter()
+                let parts: Vec<String> = unresolved
+                    .iter()
                     .map(|(b, c)| format!("0x{:02X}({})", b, c))
                     .collect();
                 header.push_str(&format!("-- Unresolved bytes: {}\n", parts.join(", ")));
@@ -1028,7 +1617,10 @@ pub fn decompile_with_plan(
                             let rb = (insn >> 16) & 0xFF;
                             let c = (insn >> 24) & 0xFF;
                             let d = ((insn >> 16) as i16) as i32; // signed D field
-                            header.push_str(&format!("--   0x{:02X}: A={} B={} C={} D={} raw=0x{:08X}\n", b, a, rb, c, d, insn));
+                            header.push_str(&format!(
+                                "--   0x{:02X}: A={} B={} C={} D={} raw=0x{:08X}\n",
+                                b, a, rb, c, d, insn
+                            ));
                         }
                     }
                 }
@@ -1046,7 +1638,12 @@ pub fn decompile_with_plan(
         header.push_str(&source);
         Ok((header, returned_opmap))
     } else {
-        let versioned = format!("{}{}", banner(), source);
+        let versioned = format!(
+            "{}{}{}",
+            banner(),
+            dropped_line.as_deref().unwrap_or(""),
+            source
+        );
         Ok((versioned, None))
     }
 }
@@ -1072,6 +1669,9 @@ pub fn decompile_with_plan(
 ///   it into a shared tally would propagate one file's inventions to every
 ///   later script — a strictly worse version of the bug being fixed.
 pub fn observe_ballot(bytecode: &[u8]) -> Option<parser::consensus::Ballot> {
+    if parser::lua51::is_lua_signature(bytecode) {
+        return None; // canonical by construction: no shuffle to vote on
+    }
     let chunk = parser::parse(bytecode).ok()?;
     if !parser::opmap::OpcodeMap::needs_remapping(&chunk) {
         return None;
@@ -1088,11 +1688,11 @@ pub fn observe_ballot(bytecode: &[u8]) -> Option<parser::consensus::Ballot> {
 /// Parses bytecode, runs opcode detection, merges with cached map, returns the
 /// HEURISTIC-only detected opmap (safe to cache, no speculative completion).
 /// Used for pre-scanning all scripts to build a complete cache before decompiling.
-pub fn scan_opmap(
-    bytecode: &[u8],
-    cached_opmap: Option<&[u8; 256]>,
-) -> Result<Option<[u8; 256]>> {
+pub fn scan_opmap(bytecode: &[u8], cached_opmap: Option<&[u8; 256]>) -> Result<Option<[u8; 256]>> {
     let chunk = parser::parse(bytecode)?;
+    if parser::lua51::is_lua_signature(bytecode) {
+        return Ok(None);
+    }
 
     if parser::opmap::OpcodeMap::needs_remapping(&chunk) {
         // Seed per-script detection with the cache (same architecture as decompile_with_opmap).
@@ -1121,23 +1721,112 @@ pub fn bytecode_version(bytecode: &[u8]) -> Option<u8> {
     bytecode.first().copied().filter(|&v| v >= 3 && v <= 8)
 }
 
-/// High-level API: disassemble raw bytecode into readable text
+/// High-level API: disassemble raw bytecode into readable text.
+///
+/// v3-v9 prints the raw instruction stream. A v10-v14 chunk (with no v10+
+/// configuration in the environment) is printed through the bundled database's
+/// measured map, as `disassemble --opmap --opmap-db` does, because its raw
+/// stream is Roblox-shuffled: read without the map the AUX-carrying opcodes are
+/// misassigned and the listing eats AUX words as instructions. A v10-v14 chunk
+/// no entry verifies for is refused (see [`V10PlusMode::MeasuredOnly`]).
+/// [`disassemble_with_options`] takes a caller's database.
 pub fn disassemble(bytecode: &[u8], show_debug: bool) -> Result<String> {
-    let chunk = parser::parse(bytecode)?;
-    Ok(disasm::disassemble(&chunk, show_debug))
+    disassemble_with_options(bytecode, show_debug, &DecompileOptions::default())
 }
 
-/// Disassemble with opmap applied — applies the same shuffle detection/remap
-/// as decompile_with_opmap, then disassembles the remapped chunk. This is the
-/// diagnostic view of what the lifter actually processes.
-pub fn disassemble_with_opmap(
+/// [`disassemble`] with an explicit database choice and v10+ mode.
+///
+/// A v3-v9 chunk (or any chunk when the environment configures v10+) is the
+/// raw instruction stream, whatever the options: this listing applies no map.
+/// A gated v10-v14 chunk is listed through the measured entry that
+/// [`decompile_with_options`] would decode it with (the caller's database
+/// first, then the bundled one). With no such entry it is refused under
+/// [`V10PlusMode::MeasuredOnly`], listed raw under the Roblox client policy
+/// with [`V10PlusMode::DetectorFallback`], and left to the parser's
+/// environment gate with [`V10PlusMode::Off`].
+pub fn disassemble_with_options(
+    bytecode: &[u8],
+    show_debug: bool,
+    opts: &DecompileOptions<'_>,
+) -> Result<String> {
+    let raw = || -> Result<String> {
+        let chunk = parser::parse(bytecode)?;
+        Ok(disasm::disassemble(&chunk, show_debug))
+    };
+    if !v10plus_gated(bytecode) {
+        return raw();
+    }
+    let dbs = opts.opmap_db.chain();
+    match opts.v10plus {
+        V10PlusMode::Off => raw(),
+        V10PlusMode::DetectorFallback => with_roblox_policy(|| match db_entry_for(bytecode, dbs) {
+            Some((entry, _)) => disassemble_exact(bytecode, entry, show_debug),
+            None => raw(),
+        }),
+        V10PlusMode::MeasuredOnly => {
+            let entry = v10plus_measured_entry(bytecode, dbs)?;
+            with_roblox_policy(|| disassemble_exact(bytecode, entry, show_debug))
+        }
+    }
+}
+
+/// Disassemble with opmap applied: the diagnostic view of what the lifter
+/// actually processes, listed through the map [`decompile_with_opmap`] uses
+/// for the same arguments.
+///
+/// With `cached_opmap == None` that is [`disassemble_with_opmap_options`] with
+/// the default options: through the measured entry the bundled database
+/// verifies for the chunk (v3-v9 included, e.g. `roblox_v9_live`), else
+/// through the detector map; a gated v10-v14 chunk no entry verifies for is
+/// refused, as [`decompile`] refuses it. With a prior, a v3-v9 chunk is
+/// detected with the prior folded in and no database, as
+/// [`decompile_with_opmap`] does; a gated v10-v14 chunk ignores the prior, as
+/// it does there too.
+pub fn disassemble_with_opmap(bytecode: &[u8], cached_opmap: Option<&[u8; 256]>) -> Result<String> {
+    match cached_opmap {
+        Some(prior) if !v10plus_gated(bytecode) => {
+            disassemble_with_opmap_inner(bytecode, Some(prior))
+        }
+        _ => disassemble_with_opmap_options(bytecode, &DecompileOptions::default()),
+    }
+}
+
+/// The `--opmap` listing of `bytecode` through exactly the map
+/// [`decompile_with_options`] decodes it with under `opts`: the caller's
+/// database, then the bundled one, then detection, with the same v10+ gate.
+/// Where that decompile refuses the chunk, so does this.
+pub fn disassemble_with_opmap_options(
+    bytecode: &[u8],
+    opts: &DecompileOptions<'_>,
+) -> Result<String> {
+    let dbs = opts.opmap_db.chain();
+    if !v10plus_gated(bytecode) {
+        return disassemble_via_dbs(bytecode, dbs);
+    }
+    match opts.v10plus {
+        V10PlusMode::Off => disassemble_via_dbs(bytecode, dbs),
+        V10PlusMode::DetectorFallback => with_roblox_policy(|| disassemble_via_dbs(bytecode, dbs)),
+        V10PlusMode::MeasuredOnly => {
+            let entry = v10plus_measured_entry(bytecode, dbs)?;
+            with_roblox_policy(|| disassemble_exact(bytecode, entry, true))
+        }
+    }
+}
+
+fn disassemble_with_opmap_inner(
     bytecode: &[u8],
     cached_opmap: Option<&[u8; 256]>,
 ) -> Result<String> {
     let mut chunk = parser::parse(bytecode)?;
 
     let mut header = String::new();
-    if parser::opmap::OpcodeMap::needs_remapping(&chunk) {
+    if parser::lua51::is_lua_signature(bytecode) {
+        let (_unknowns, _, _) = parser::opmap::OpcodeMap::canonical_luau().remap_chunk(&mut chunk);
+        header.push_str(
+            "; Lua 5.1 bytecode (\\x1bLuaQ) transcoded to the canonical Luau model \
+             (no shuffle)\n\n",
+        );
+    } else if parser::opmap::OpcodeMap::needs_remapping(&chunk) {
         let fresh_opmap = if let Some(cached) = cached_opmap {
             parser::opmap::OpcodeMap::detect_with_prior(&chunk, cached)
         } else {
@@ -1162,17 +1851,25 @@ pub fn disassemble_with_opmap(
             fresh_opmap
         };
 
-        header.push_str(&format!("; Luau bytecode v{} — remapped ({} opcodes)\n",
-            chunk.version, decompile_map.mapped_count));
+        header.push_str(&format!(
+            "; Luau bytecode v{} — remapped ({} opcodes)\n",
+            chunk.version, decompile_map.mapped_count
+        ));
         header.push_str("; SHUFFLE MAP: shuffled_byte -> standard_opcode (name)\n");
-        let mut mappings: Vec<(u8, u8)> = decompile_map.shuffled_to_standard.iter().enumerate()
+        let mut mappings: Vec<(u8, u8)> = decompile_map
+            .shuffled_to_standard
+            .iter()
+            .enumerate()
             .filter(|(_, &v)| v != 255)
             .map(|(i, &v)| (i as u8, v))
             .collect();
         mappings.sort_by_key(|&(_, std)| std);
         for (shuffled, standard) in &mappings {
             let name = parser::opcodes::LuauOpcode::from_u8(*standard).name();
-            header.push_str(&format!(";   0x{:02X} -> {:2} {}\n", shuffled, standard, name));
+            header.push_str(&format!(
+                ";   0x{:02X} -> {:2} {}\n",
+                shuffled, standard, name
+            ));
         }
         header.push('\n');
 
@@ -1185,8 +1882,18 @@ pub fn disassemble_with_opmap(
             "; Luau bytecode v{} — canonical (no shuffle; canonical opcode numbering translated)\n\n",
             chunk.version
         ));
+    } else if is_upstream_v10plus(&chunk) {
+        let (_unknowns, _, _) =
+            parser::opmap::OpcodeMap::upstream_luau(chunk.version).remap_chunk(&mut chunk);
+        header.push_str(&format!(
+            "; Luau bytecode v{} — upstream (no shuffle; upstream opcode numbering translated)\n\n",
+            chunk.version
+        ));
     } else {
-        header.push_str(&format!("; Luau bytecode v{} — no remapping needed\n\n", chunk.version));
+        header.push_str(&format!(
+            "; Luau bytecode v{} — no remapping needed\n\n",
+            chunk.version
+        ));
     }
 
     let body = disasm::disassemble(&chunk, true);
@@ -1203,14 +1910,37 @@ pub fn disassemble_with_opmap(
 /// exists -- the case where the disassembly is most likely to be trusted. It
 /// cost several investigations real time, one of which concluded a chunk was
 /// mis-decoded from a listing produced by a map the decompiler had not used.
+///
+/// With `plan.exact == None` this is the detector listing with the given prior
+/// and no database, the twin of [`decompile_with_plan`] (which consults no
+/// database either). A v10-v14 chunk is read as Roblox client bytecode when
+/// the supplied entry verifies against it, exactly as in
+/// [`decompile_with_plan`].
 pub fn disassemble_with_plan(bytecode: &[u8], plan: &DecodePlan<'_>) -> Result<String> {
-    let Some(entry) = plan.exact else {
-        return disassemble_with_opmap(bytecode, plan.prior);
-    };
-    let mut chunk = parser::parse(bytecode)?;
-    if !parser::opmap::OpcodeMap::needs_remapping(&chunk) {
-        return disassemble_with_opmap(bytecode, plan.prior);
+    if parser::lua51::is_lua_signature(bytecode) {
+        return disassemble_with_opmap_inner(bytecode, None);
     }
+    let Some(entry) = plan.exact else {
+        return disassemble_with_opmap_inner(bytecode, plan.prior);
+    };
+    if v10plus_gated(bytecode) && v10plus_entry_verifies(bytecode, entry) {
+        return with_roblox_policy(|| disassemble_exact(bytecode, entry, true));
+    }
+    disassemble_exact(bytecode, entry, true)
+}
+
+/// The listing of `bytecode` through a measured entry's map.
+///
+/// Applied whether or not the chunk looks shuffled, exactly as
+/// `decompile_with_plan_inner` applies an exact entry (it has no
+/// `needs_remapping` filter either): the listing must show the map the decode
+/// used.
+fn disassemble_exact(
+    bytecode: &[u8],
+    entry: &parser::opmap_db::DbEntry,
+    show_debug: bool,
+) -> Result<String> {
+    let mut chunk = parser::parse(bytecode)?;
 
     // Same ground-truth installation the decompile path performs, so anything
     // consulting the global sees the measured answer.
@@ -1219,9 +1949,7 @@ pub fn disassemble_with_plan(bytecode: &[u8], plan: &DecodePlan<'_>) -> Result<S
 
     let mut header = format!(
         "; Luau bytecode v{} — measured map \"{}\" ({} opcodes, no detectors run)\n",
-        chunk.version,
-        entry.id,
-        exact.mapped_count
+        chunk.version, entry.id, exact.mapped_count
     );
     header.push_str("; SHUFFLE MAP: shuffled_byte -> standard_opcode (name)\n");
     let mut mappings: Vec<(u8, u8)> = exact
@@ -1234,18 +1962,40 @@ pub fn disassemble_with_plan(bytecode: &[u8], plan: &DecodePlan<'_>) -> Result<S
     mappings.sort_by_key(|&(_, std)| std);
     for (shuffled, standard) in &mappings {
         let name = parser::opcodes::LuauOpcode::from_u8(*standard).name();
-        header.push_str(&format!(";   0x{:02X} -> {:2} {}\n", shuffled, standard, name));
+        header.push_str(&format!(
+            ";   0x{:02X} -> {:2} {}\n",
+            shuffled, standard, name
+        ));
     }
     header.push('\n');
 
     let (_unknowns, _, _) = exact.remap_chunk(&mut chunk);
-    Ok(format!("{}{}", header, disasm::disassemble(&chunk, true)))
+    Ok(format!(
+        "{}{}",
+        header,
+        disasm::disassemble(&chunk, show_debug)
+    ))
 }
 
-/// High-level API: parse and return structured info about the bytecode
+/// High-level API: parse and return structured info about the bytecode.
+///
+/// A v10-v14 chunk (with no v10+ configuration in the environment) is read as
+/// Roblox client bytecode when the bundled database verifies it, and refused
+/// otherwise, as in [`decompile`].
 pub fn info(bytecode: &[u8]) -> Result<BytecodeInfo> {
-    let chunk = parser::parse(bytecode)?;
+    let chunk = if v10plus_gated(bytecode) {
+        v10plus_measured_entry(bytecode, OpmapDbChoice::Bundled.chain())?;
+        with_roblox_policy(|| parser::parse(bytecode))?
+    } else {
+        parser::parse(bytecode)?
+    };
+    let format = if parser::lua51::is_lua51(bytecode) {
+        "lua51"
+    } else {
+        "luau"
+    };
     Ok(BytecodeInfo {
+        format: format.to_string(),
         version: chunk.version,
         types_version: chunk.types_version,
         num_protos: chunk.protos.len(),
@@ -1276,6 +2026,10 @@ pub fn info(bytecode: &[u8]) -> Result<BytecodeInfo> {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BytecodeInfo {
+    /// `"luau"`, or `"lua51"` for a PUC-Rio Lua 5.1 chunk (`\x1bLuaQ`) that
+    /// the parser transcoded into the Luau model; `version` is then the
+    /// canonical Luau container version of that model.
+    pub format: String,
     pub version: u8,
     pub types_version: u8,
     pub num_protos: usize,
@@ -1302,6 +2056,26 @@ pub struct ProtoInfo {
 }
 
 #[cfg(test)]
+mod db_choice_tests {
+    use super::*;
+
+    /// `Custom` mirrors the CLI's `--opmap-db`: the caller's database first,
+    /// then the bundled one (the CLI reaches it through `decompile` on a miss).
+    #[test]
+    fn custom_database_falls_back_to_the_bundled_one() {
+        let custom = parser::opmap_db::OpmapDb::default();
+        let bundled = bundled_opmap_db().expect("bundled database parses");
+        let chain = OpmapDbChoice::Custom(&custom).chain();
+        assert!(chain.custom.is_some_and(|c| std::ptr::eq(c, &custom)));
+        assert!(chain.bundled.is_some_and(|b| std::ptr::eq(b, bundled)));
+        let chain = OpmapDbChoice::Bundled.chain();
+        assert!(chain.custom.is_none() && chain.bundled.is_some_and(|b| std::ptr::eq(b, bundled)));
+        let chain = OpmapDbChoice::Disabled.chain();
+        assert!(chain.custom.is_none() && chain.bundled.is_none());
+    }
+}
+
+#[cfg(test)]
 mod phase_c1_stability_tests {
     //! Phase C1 stability guards: the 20 MB output-source ceiling and the
     //! proto-wide statement-budget sentinel added to the lifter.
@@ -1309,8 +2083,7 @@ mod phase_c1_stability_tests {
     use super::{check_source_size_bail, PROTO_SOURCE_BAIL_BYTES};
     use crate::ast::Stat;
     use crate::decompiler::lifter::{
-        note_stmts_pushed, reset_stmt_budget, stmt_budget_tripped,
-        MAX_STMTS_PER_PROTO,
+        note_stmts_pushed, reset_stmt_budget, stmt_budget_tripped, MAX_STMTS_PER_PROTO,
     };
 
     #[test]
@@ -1499,10 +2272,7 @@ mod db_decode_tests {
         let reported: usize = out
             .lines()
             .find(|l| l.contains("opcodes measured against"))
-            .and_then(|l| {
-                l.split_whitespace()
-                    .find_map(|w| w.parse::<usize>().ok())
-            })
+            .and_then(|l| l.split_whitespace().find_map(|w| w.parse::<usize>().ok()))
             .unwrap_or(0);
         assert!(
             reported < pinned_before,
@@ -1542,8 +2312,16 @@ mod db_decode_tests {
         let shuffled = fx::permuted_bytes(fx::P03_UNARY, fx::perm_a);
         let e = entry("build_a", fx::perm_a, UnarySemantics::canonical());
         let out = decode(&shuffled, Some(&e));
-        assert!(out.contains("return #"), "length operator missing:\n{}", out);
-        assert!(out.contains("return not "), "not operator missing:\n{}", out);
+        assert!(
+            out.contains("return #"),
+            "length operator missing:\n{}",
+            out
+        );
+        assert!(
+            out.contains("return not "),
+            "not operator missing:\n{}",
+            out
+        );
         assert!(out.contains("return -"), "minus operator missing:\n{}", out);
         assert!(out.contains("unary semantics:"), "header should record it");
     }
@@ -1559,7 +2337,11 @@ mod db_decode_tests {
         };
         let e = entry("build_a", fx::perm_a, only_length);
         let out = decode(&shuffled, Some(&e));
-        assert!(out.contains("return #"), "length should be an operator:\n{}", out);
+        assert!(
+            out.contains("return #"),
+            "length should be an operator:\n{}",
+            out
+        );
         assert!(
             !out.contains("return not "),
             "not should still be a passthrough:\n{}",
@@ -1627,7 +2409,10 @@ mod db_decode_tests {
         crate::set_ground_truth_opmap(Some(first));
         {
             let _g = crate::GroundTruthGuard::install(fx::exact_map(fx::perm_a));
-            assert_eq!(crate::get_ground_truth_opmap(), Some(fx::exact_map(fx::perm_a)));
+            assert_eq!(
+                crate::get_ground_truth_opmap(),
+                Some(fx::exact_map(fx::perm_a))
+            );
         }
         assert_eq!(crate::get_ground_truth_opmap(), Some(first));
         crate::set_ground_truth_opmap(None);
@@ -1638,8 +2423,196 @@ mod db_decode_tests {
     #[test]
     fn canonical_bytecode_still_lifts_its_operators() {
         let out = decode(fx::P03_UNARY, None);
-        assert!(out.contains("return #"), "canonical `#` regressed:\n{}", out);
-        assert!(out.contains("return not "), "canonical `not` regressed:\n{}", out);
-        assert!(out.contains("return -"), "canonical unary `-` regressed:\n{}", out);
+        assert!(
+            out.contains("return #"),
+            "canonical `#` regressed:\n{}",
+            out
+        );
+        assert!(
+            out.contains("return not "),
+            "canonical `not` regressed:\n{}",
+            out
+        );
+        assert!(
+            out.contains("return -"),
+            "canonical unary `-` regressed:\n{}",
+            out
+        );
+    }
+}
+
+/// The `--opmap` listings must go through the map the matching decompile uses.
+#[cfg(test)]
+mod listing_route_tests {
+    use crate::parser::opmap_db::{DbEntry, OpmapDb, Provenance, UnarySemantics};
+    use crate::parser::test_fixtures as fx;
+    use crate::{DecompileOptions, OpmapDbChoice};
+
+    fn entry(id: &str, perm: fn(u8) -> u8) -> DbEntry {
+        DbEntry {
+            id: id.to_string(),
+            bytecode_version: 6,
+            build_label: None,
+            provenance: Provenance {
+                method: "probe-align".to_string(),
+                producer: Some("test".to_string()),
+                probe_set_version: Some(1),
+                probe_programs: Some(19),
+                notes: None,
+            },
+            semantics: UnarySemantics::default(),
+            map: fx::exact_map(perm),
+        }
+    }
+
+    const DECODED_FROM_A: &str = "opmap source: database entry \"build_a\"";
+    const LISTED_FROM_A: &str = "measured map \"build_a\"";
+
+    #[test]
+    fn a_custom_database_hit_is_listed_through_the_entry_the_decode_used() {
+        let _lock = fx::ground_truth_lock();
+        let shuffled = fx::permuted_bytes(fx::M04_MIRROR_FLOW, fx::perm_a);
+        let db = OpmapDb {
+            entries: vec![entry("build_a", fx::perm_a)],
+        };
+        let opts = DecompileOptions {
+            opmap_db: OpmapDbChoice::Custom(&db),
+            ..Default::default()
+        };
+        let src = crate::decompile_with_options(&shuffled, &opts).expect("decodes");
+        assert!(
+            src.contains(DECODED_FROM_A),
+            "decode did not use the entry:\n{src}"
+        );
+        let listing = crate::disassemble_with_opmap_options(&shuffled, &opts).expect("lists");
+        assert!(
+            listing.contains(LISTED_FROM_A),
+            "listing did not use the entry"
+        );
+    }
+
+    #[test]
+    fn a_database_miss_is_listed_through_detection_like_the_decode() {
+        let _lock = fx::ground_truth_lock();
+        let shuffled = fx::permuted_bytes(fx::M04_MIRROR_FLOW, fx::perm_a);
+        // An entry for a different build: the lookup misses, the bundled
+        // database does not know this synthetic build either, so both the
+        // decode and the listing fall back to detection.
+        let db = OpmapDb {
+            entries: vec![entry("build_b", fx::perm_b)],
+        };
+        let opts = DecompileOptions {
+            opmap_db: OpmapDbChoice::Custom(&db),
+            ..Default::default()
+        };
+        let src = crate::decompile_with_options(&shuffled, &opts).expect("decodes");
+        assert!(!src.contains("opmap source: database entry"));
+        let listing = crate::disassemble_with_opmap_options(&shuffled, &opts).expect("lists");
+        assert!(!listing.contains("measured map"));
+        assert!(
+            listing.contains("remapped ("),
+            "expected the detector listing"
+        );
+        assert_eq!(
+            listing,
+            crate::disassemble_with_plan(&shuffled, &crate::DecodePlan::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn disassemble_with_opmap_none_is_the_default_options_listing() {
+        let _lock = fx::ground_truth_lock();
+        for bytes in [fx::P03_UNARY, fx::M04_MIRROR_FLOW, fx::M02_MIRROR_BRANCH] {
+            let shuffled = fx::permuted_bytes(bytes, fx::perm_a);
+            for b in [bytes.to_vec(), shuffled] {
+                assert_eq!(
+                    crate::disassemble_with_opmap(&b, None).unwrap(),
+                    crate::disassemble_with_opmap_options(&b, &DecompileOptions::default())
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    /// `disassemble_with_plan` with no entry is the prior-only detector listing,
+    /// the twin of `decompile_with_plan` with no entry: no database at all.
+    #[test]
+    fn a_plan_without_an_entry_consults_no_database() {
+        let _lock = fx::ground_truth_lock();
+        let shuffled = fx::permuted_bytes(fx::M04_MIRROR_FLOW, fx::perm_a);
+        let plan = crate::DecodePlan::default();
+        assert_eq!(
+            crate::disassemble_with_plan(&shuffled, &plan).unwrap(),
+            crate::disassemble_with_opmap_inner(&shuffled, None).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod truncated_container_tests {
+    use crate::parser::partial;
+    use crate::parser::test_fixtures as fx;
+
+    /// Crash shape p3e_w2 (f1c1985c): `07 03 <count> <varint length ~694749>`
+    /// then noise -- the string table cannot be read at all. The decompile
+    /// must stay a hard error (strict mode), and the best-effort path must
+    /// return a marker-only stub (rc 0) that contains no invented code.
+    #[test]
+    fn unreadable_string_table_degrades_to_a_marker_stub() {
+        let mut data = vec![0x07, 0x03, 0x64, 0xdd, 0xb3, 0x2a];
+        data.extend((0..300u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8));
+        let err = crate::decompile(&data).expect_err("strict decompile must fail");
+        assert!(partial::is_truncation(&err), "not classified as truncation: {err:#}");
+        let out = crate::recover_truncated(&data, err, || crate::decompile(&data))
+            .expect("best effort must not fail");
+        assert!(out.contains("[PARTIAL DECODE]"), "{out}");
+        assert!(out.contains("0 functions recovered"), "{out}");
+        assert!(out.lines().all(|l| l.starts_with("--")), "stub invented code:\n{out}");
+    }
+
+    /// A real container cut off mid-way: strict decompile errors, tolerant
+    /// decompile keeps the complete protos, marks the output, and returns real
+    /// code. Non-truncation errors must pass through `recover_truncated`.
+    #[test]
+    fn truncated_container_keeps_complete_protos_and_marks_the_output() {
+        let full = fx::M04_MIRROR_FLOW;
+        assert!(crate::decompile(full).is_ok(), "fixture must decompile intact");
+        let mut recovered = None;
+        for cut in (full.len() / 2..full.len()).rev() {
+            let data = &full[..cut];
+            let Err(err) = crate::decompile(data) else { continue };
+            if !partial::is_truncation(&err) {
+                continue;
+            }
+            let out = crate::recover_truncated(data, err, || crate::decompile(data)).unwrap();
+            if out.contains("recovered") && out.lines().any(|l| !l.starts_with("--")) {
+                recovered = Some((cut, out));
+                break;
+            }
+        }
+        let (cut, out) = recovered.expect("some cut must leave >= 1 complete proto");
+        assert!(out.starts_with("-- [PARTIAL DECODE]"), "cut {cut}:\n{out}");
+        assert!(out.contains("of "), "{out}");
+
+        // A refusal that is not truncation is returned untouched.
+        let bad_version = [0x63u8, 0, 0, 0];
+        let err = crate::decompile(&bad_version).unwrap_err();
+        assert!(!partial::is_truncation(&err));
+        assert!(crate::recover_truncated(&bad_version, err, || unreachable!()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::{banner, ATTRIBUTION, VERSION};
+
+    #[test]
+    fn attribution_banner_identifies_project_and_author() {
+        let header = banner();
+        assert!(ATTRIBUTION.contains("PumbaaDev"));
+        assert!(ATTRIBUTION.contains("github.com/PumbaaDev/luau-decompiler"));
+        assert!(header.starts_with("-- "));
+        assert!(header.contains(ATTRIBUTION));
+        assert!(header.contains(VERSION));
     }
 }

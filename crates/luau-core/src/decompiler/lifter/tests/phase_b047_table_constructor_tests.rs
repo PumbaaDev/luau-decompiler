@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -27,17 +30,30 @@
 //!  15. Preserves B0.46A `convert_while_true_break_to_repeat` chain
 //!      (the new pass is structurally orthogonal to repeat-until).
 
-use super::super::{reconstruct_table_constructors, inline_single_use_temps,
-    convert_while_true_break_to_repeat, is_valid_luau_identifier};
+use super::super::{
+    convert_while_true_break_to_repeat, inline_single_use_temps, is_valid_luau_identifier,
+    reconstruct_table_constructors,
+};
 use crate::ast::{BinOp, Expr, Stat, TableField, UnOp};
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
-fn num(n: f64) -> Expr { Expr::Number(n) }
-fn string(s: &str) -> Expr { Expr::String(s.to_string()) }
-fn empty_table() -> Expr { Expr::Table { fields: vec![] } }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
+fn num(n: f64) -> Expr {
+    Expr::Number(n)
+}
+fn string(s: &str) -> Expr {
+    Expr::String(s.to_string())
+}
+fn empty_table() -> Expr {
+    Expr::Table { fields: vec![] }
+}
 
 fn local_empty(n: &str) -> Stat {
-    Stat::Local { names: vec![n.to_string()], values: vec![empty_table()] }
+    Stat::Local {
+        names: vec![n.to_string()],
+        values: vec![empty_table()],
+    }
 }
 
 fn assign_empty(n: &str) -> Stat {
@@ -68,7 +84,9 @@ fn index_assign(target: &str, key: Expr, value: Expr) -> Stat {
 }
 
 fn ret_name(n: &str) -> Stat {
-    Stat::Return { values: vec![Expr::Name(n.to_string())] }
+    Stat::Return {
+        values: vec![Expr::Name(n.to_string())],
+    }
 }
 
 fn make_function(params: Vec<&str>, body: Vec<Stat>) -> Expr {
@@ -94,8 +112,12 @@ fn b047_basic_three_named_fields() {
     ];
     reconstruct_table_constructors(&mut stmts);
 
-    assert_eq!(stmts.len(), 2,
-        "expected seed + return after fold; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        2,
+        "expected seed + return after fold; got {:?}",
+        stmts
+    );
     match &stmts[0] {
         Stat::Local { names, values } => {
             assert_eq!(names, &["M"]);
@@ -186,8 +208,11 @@ fn b047_string_index_promoted_to_named() {
         if let Expr::Table { fields } = &values[0] {
             assert_eq!(fields.len(), 2);
             // First should be promoted to Named
-            assert!(matches!(&fields[0], TableField::Named(k, _) if k == "foo"),
-                "expected Named promotion; got {:?}", fields[0]);
+            assert!(
+                matches!(&fields[0], TableField::Named(k, _) if k == "foo"),
+                "expected Named promotion; got {:?}",
+                fields[0]
+            );
             // Second must stay Indexed
             match &fields[1] {
                 TableField::Indexed(k, _) => {
@@ -208,7 +233,9 @@ fn b047_string_index_promoted_to_named() {
 #[test]
 fn b047_function_valued_field_folds() {
     // local M = {}; M.foo = function(x) return x end; M.bar = 1
-    let body = vec![Stat::Return { values: vec![name("x")] }];
+    let body = vec![Stat::Return {
+        values: vec![name("x")],
+    }];
     let func = make_function(vec!["x"], body);
     let mut stmts = vec![
         local_empty("M"),
@@ -224,8 +251,11 @@ fn b047_function_valued_field_folds() {
             match &fields[0] {
                 TableField::Named(k, v) => {
                     assert_eq!(k, "foo");
-                    assert!(matches!(v, Expr::Function { .. }),
-                        "function should fold as field value; got {:?}", v);
+                    assert!(
+                        matches!(v, Expr::Function { .. }),
+                        "function should fold as field value; got {:?}",
+                        v
+                    );
                 }
                 other => panic!("expected Named(foo, fn); got {:?}", other),
             }
@@ -243,10 +273,7 @@ fn b047_method_style_function_folds() {
         args: vec![name("self"), name("msg")],
     })];
     let func = make_function(vec!["self", "msg"], body);
-    let mut stmts = vec![
-        local_empty("M"),
-        field_assign("M", "greet", func),
-    ];
+    let mut stmts = vec![local_empty("M"), field_assign("M", "greet", func)];
     reconstruct_table_constructors(&mut stmts);
 
     assert_eq!(stmts.len(), 1);
@@ -277,12 +304,10 @@ fn b047_nested_constructor_inside_closure() {
         ret_name("inner"),
     ];
     let outer_fn = make_function(vec![], inner_body);
-    let mut stmts = vec![
-        Stat::Local {
-            names: vec!["outer".to_string()],
-            values: vec![outer_fn],
-        },
-    ];
+    let mut stmts = vec![Stat::Local {
+        names: vec!["outer".to_string()],
+        values: vec![outer_fn],
+    }];
     reconstruct_table_constructors(&mut stmts);
 
     // Outer stmt should be unchanged at the top level; we drilled into
@@ -291,8 +316,12 @@ fn b047_nested_constructor_inside_closure() {
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Function { body, .. } = &values[0] {
             // body should now contain only seed + return (field assign absorbed)
-            assert_eq!(body.len(), 2,
-                "inner body should have folded inner constructor; got {:?}", body);
+            assert_eq!(
+                body.len(),
+                2,
+                "inner body should have folded inner constructor; got {:?}",
+                body
+            );
             if let Stat::Local { values: iv, .. } = &body[0] {
                 if let Expr::Table { fields } = &iv[0] {
                     assert_eq!(fields.len(), 1);
@@ -360,16 +389,26 @@ fn b047_reassignment_breaks_the_run() {
     // Expected: [local M={a=1}, M=somethingElse(), M.b=2]
     // The 2nd reassignment is a non-empty Table call → not a seed,
     // so M.b=2 is left as a post-init field assign.
-    assert_eq!(stmts.len(), 3,
-        "expected seed-with-a + reassign + M.b=2; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        3,
+        "expected seed-with-a + reassign + M.b=2; got {:?}",
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert_eq!(fields.len(), 1, "only M.a absorbed");
             assert!(matches!(&fields[0], TableField::Named(k, _) if k == "a"));
         }
     }
-    assert!(matches!(&stmts[1], Stat::Assign { .. }), "reassignment preserved");
-    assert!(matches!(&stmts[2], Stat::Assign { .. }), "post-reassign field preserved");
+    assert!(
+        matches!(&stmts[1], Stat::Assign { .. }),
+        "reassignment preserved"
+    );
+    assert!(
+        matches!(&stmts[2], Stat::Assign { .. }),
+        "post-reassign field preserved"
+    );
 }
 
 // ─── Negative 9: non-matching stmt interrupts the run ────────────
@@ -390,8 +429,12 @@ fn b047_non_matching_stmt_interrupts() {
     ];
     reconstruct_table_constructors(&mut stmts);
 
-    assert_eq!(stmts.len(), 3,
-        "expected seed-with-a + print + M.b; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        3,
+        "expected seed-with-a + print + M.b; got {:?}",
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert_eq!(fields.len(), 1);
@@ -430,8 +473,7 @@ fn b047_circular_rhs_terminates_fold() {
     reconstruct_table_constructors(&mut stmts);
 
     // Expected: 3 stmts — seed{a=1}, M.b = M.a + 1, M.c = 2
-    assert_eq!(stmts.len(), 3,
-        "expected partial fold; got {:?}", stmts);
+    assert_eq!(stmts.len(), 3, "expected partial fold; got {:?}", stmts);
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert_eq!(fields.len(), 1);
@@ -488,8 +530,12 @@ fn b047_nested_subfield_assign_left_alone() {
     reconstruct_table_constructors(&mut stmts);
 
     // Outer seed + nested-subfield assign survive (2 stmts).
-    assert_eq!(stmts.len(), 2,
-        "expected seed-with-a + nested-subfield; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        2,
+        "expected seed-with-a + nested-subfield; got {:?}",
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert_eq!(fields.len(), 1);
@@ -504,14 +550,12 @@ fn b047_nested_subfield_assign_left_alone() {
     }
     // M.a.b = 1 — Field-of-Field target, NOT a fold candidate.
     match &stmts[1] {
-        Stat::Assign { targets, .. } => {
-            match &targets[0] {
-                Expr::Field { object, field } if field == "b" => {
-                    assert!(matches!(object.as_ref(), Expr::Field { .. }));
-                }
-                other => panic!("expected Field-of-Field target; got {:?}", other),
+        Stat::Assign { targets, .. } => match &targets[0] {
+            Expr::Field { object, field } if field == "b" => {
+                assert!(matches!(object.as_ref(), Expr::Field { .. }));
             }
-        }
+            other => panic!("expected Field-of-Field target; got {:?}", other),
+        },
         _ => panic!("expected Assign for M.a.b = 1"),
     }
 }
@@ -529,7 +573,12 @@ fn b047_two_independent_constructors_both_fold() {
     ];
     reconstruct_table_constructors(&mut stmts);
 
-    assert_eq!(stmts.len(), 2, "both constructors collapsed; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        2,
+        "both constructors collapsed; got {:?}",
+        stmts
+    );
     for (idx, expected_field) in [("A", "x"), ("B", "y")].iter().enumerate() {
         if let Stat::Local { names, values } = &stmts[idx] {
             assert_eq!(names[0], expected_field.0);
@@ -559,7 +608,9 @@ fn b047_does_not_break_b045a_inline_pass() {
                 args: vec![],
             }],
         },
-        Stat::Return { values: vec![name("v1")] },
+        Stat::Return {
+            values: vec![name("v1")],
+        },
     ];
     // Run the full chain in production order.
     reconstruct_table_constructors(&mut stmts);
@@ -568,8 +619,11 @@ fn b047_does_not_break_b045a_inline_pass() {
     assert_eq!(stmts.len(), 1);
     match &stmts[0] {
         Stat::Return { values } => {
-            assert!(matches!(&values[0], Expr::Call { .. }),
-                "expected return Call; got {:?}", values[0]);
+            assert!(
+                matches!(&values[0], Expr::Call { .. }),
+                "expected return Call; got {:?}",
+                values[0]
+            );
         }
         other => panic!("expected Return; got {:?}", other),
     }
@@ -624,10 +678,10 @@ fn b047_is_valid_luau_identifier_classifies_correctly() {
 
     // Invalid
     assert!(!is_valid_luau_identifier(""));
-    assert!(!is_valid_luau_identifier("123foo"));     // starts with digit
-    assert!(!is_valid_luau_identifier("foo-bar"));    // hyphen
-    assert!(!is_valid_luau_identifier("foo bar"));    // space
-    assert!(!is_valid_luau_identifier("foo.bar"));    // dot
+    assert!(!is_valid_luau_identifier("123foo")); // starts with digit
+    assert!(!is_valid_luau_identifier("foo-bar")); // hyphen
+    assert!(!is_valid_luau_identifier("foo bar")); // space
+    assert!(!is_valid_luau_identifier("foo.bar")); // dot
     assert!(!is_valid_luau_identifier("$foo"));
 }
 
@@ -640,10 +694,7 @@ fn b047_circular_rhs_via_unop_terminates_fold() {
         op: UnOp::Length,
         operand: Box::new(name("M")),
     };
-    let mut stmts = vec![
-        local_empty("M"),
-        field_assign("M", "a", m_len),
-    ];
+    let mut stmts = vec![local_empty("M"), field_assign("M", "a", m_len)];
     reconstruct_table_constructors(&mut stmts);
 
     // The single field assign references M, so the fold must skip it.

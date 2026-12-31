@@ -1,5 +1,5 @@
 --!nonstrict
--- Reproduces a corpus module, proto #135: a range-dispatch chain where
+-- Reproduces `rc_0274 Packet_Types` proto #135: a range-dispatch chain where
 -- every arm ends in `return` and small `while` loops sit between the tests.
 -- Each arm carries a distinct marker, so a missing marker names the dropped arm.
 local P = {}

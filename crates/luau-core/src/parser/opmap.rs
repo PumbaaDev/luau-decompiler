@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
+use super::opcodes::LuauOpcode;
+use super::types::*;
 /// Automatic opcode mapping detection for Roblox-shuffled bytecode.
 ///
 /// Roblox shuffles opcode byte values in each client version. The bytecode format
@@ -5,35 +10,39 @@
 /// instruction word is mapped through a secret permutation table.
 ///
 /// This module detects that permutation by analyzing bytecode patterns.
-
 use std::collections::HashMap;
-use std::sync::Mutex;
-use super::types::*;
-use super::opcodes::LuauOpcode;
 
-/// Process-global ground-truth opcode mapping, supplied externally (e.g., by
+/// Thread-scoped ground-truth opcode mapping, supplied externally (e.g., by
 /// the server's `/api/opmap-probe` endpoint) and applied with top priority at
-/// the start of every detection run.
+/// the start of every detection run on the installing thread.
 ///
 /// Ground truth is a direct observation of the Roblox client's shuffle (via
 /// `lift_closure(loadstring(src))` round-trip), so it is strictly more
 /// authoritative than any heuristic detector or cached consensus. Entries
-/// here are LOCKED — validators must never unassign them, and per-script
+/// here are LOCKED: validators must never unassign them, and per-script
 /// detectors must never reassign their bytes.
-static GROUND_TRUTH: Mutex<Option<[u8; 256]>> = Mutex::new(None);
-
-/// Install ground-truth mappings for this process. Later calls fully replace
-/// any prior ground truth (so feeding a partially-populated table followed by
-/// a more complete one behaves as expected). Pass `None` to clear.
-pub fn set_ground_truth(map: Option<[u8; 256]>) {
-    let mut lock = GROUND_TRUTH.lock().unwrap_or_else(|p| p.into_inner());
-    *lock = map;
+///
+/// This is thread-local, not process-global, on purpose. A decode runs start
+/// to finish on one thread (the core spawns none), so install and read always
+/// happen on the same thread, and concurrent decodes of different builds (a
+/// server, or the parallel test harness) cannot read each other's map. A
+/// process-global here let one decode's installed map leak into an unrelated
+/// concurrent `detect`, which produced flaky wrong opcode assignments.
+thread_local! {
+    static GROUND_TRUTH: std::cell::Cell<Option<[u8; 256]>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// Read the currently-installed ground truth, if any.
+/// Install ground-truth mappings for the CURRENT THREAD. Later calls fully
+/// replace any prior ground truth (so feeding a partially-populated table
+/// followed by a more complete one behaves as expected). Pass `None` to clear.
+pub fn set_ground_truth(map: Option<[u8; 256]>) {
+    GROUND_TRUTH.with(|g| g.set(map));
+}
+
+/// Read the ground truth installed on the current thread, if any.
 pub fn get_ground_truth() -> Option<[u8; 256]> {
-    let lock = GROUND_TRUTH.lock().unwrap_or_else(|p| p.into_inner());
-    *lock
+    GROUND_TRUTH.with(|g| g.get())
 }
 
 /// Merge a ground-truth map into a prior map. Ground-truth entries override
@@ -133,7 +142,8 @@ impl DetectCtx {
 
     /// Check if a standard opcode is expected to be rare (should have very low frequency)
     fn is_rare_standard_opcode(standard: u8) -> bool {
-        matches!(LuauOpcode::from_u8(standard),
+        matches!(
+            LuauOpcode::from_u8(standard),
             LuauOpcode::Nop | LuauOpcode::Break | LuauOpcode::Coverage
             | LuauOpcode::NativeCall | LuauOpcode::IDiv | LuauOpcode::IDivK
             | LuauOpcode::SubRK | LuauOpcode::DivRK | LuauOpcode::LoadKX
@@ -149,10 +159,16 @@ impl DetectCtx {
 
     /// Check if a standard opcode is expected to be very common
     fn is_common_standard_opcode(standard: u8) -> bool {
-        matches!(LuauOpcode::from_u8(standard),
-            LuauOpcode::Call | LuauOpcode::Return | LuauOpcode::Move
-            | LuauOpcode::GetTableKS | LuauOpcode::LoadK | LuauOpcode::GetImport
-            | LuauOpcode::Jump | LuauOpcode::JumpIfNot
+        matches!(
+            LuauOpcode::from_u8(standard),
+            LuauOpcode::Call
+                | LuauOpcode::Return
+                | LuauOpcode::Move
+                | LuauOpcode::GetTableKS
+                | LuauOpcode::LoadK
+                | LuauOpcode::GetImport
+                | LuauOpcode::Jump
+                | LuauOpcode::JumpIfNot
         )
     }
 
@@ -173,7 +189,8 @@ impl DetectCtx {
     /// the structural signal is clear, and cache consensus (cache-as-prior)
     /// will propagate that mapping to this file on the next rejoin.
     fn is_structural_required_standard_opcode(standard: u8) -> bool {
-        matches!(LuauOpcode::from_u8(standard),
+        matches!(
+            LuauOpcode::from_u8(standard),
             LuauOpcode::NewTable
             | LuauOpcode::ForGLoop
             | LuauOpcode::ForGPrep
@@ -235,7 +252,8 @@ impl DetectCtx {
         if self.map[shuffled as usize] != 255 {
             // Already mapped — if it matches, count as additional evidence
             if self.map[shuffled as usize] == standard {
-                self.evidence[shuffled as usize] = self.evidence[shuffled as usize].saturating_add(1);
+                self.evidence[shuffled as usize] =
+                    self.evidence[shuffled as usize].saturating_add(1);
                 return true;
             }
             return false;
@@ -255,13 +273,21 @@ impl DetectCtx {
             // (less than 0.02% of total) — unless we have very few instructions.
             // Threshold is very low because data-heavy scripts have control flow opcodes
             // appearing very infrequently relative to data opcodes.
-            if Self::is_common_standard_opcode(standard) && self.total_insns > 500 && freq < self.total_insns / 5000 {
+            if Self::is_common_standard_opcode(standard)
+                && self.total_insns > 500
+                && freq < self.total_insns / 5000
+            {
                 return false;
             }
         }
         #[cfg(test)]
         if std::env::var("OPMAP_TRACE").is_ok() {
-            eprintln!("[try_assign] 0x{:02X} -> {} ({:?})", shuffled, standard, LuauOpcode::from_u8(standard));
+            eprintln!(
+                "[try_assign] 0x{:02X} -> {} ({:?})",
+                shuffled,
+                standard,
+                LuauOpcode::from_u8(standard)
+            );
         }
         self.map[shuffled as usize] = standard;
         self.assigned[standard as usize] = true;
@@ -277,7 +303,8 @@ impl DetectCtx {
         if self.map[shuffled as usize] != 255 {
             // Already mapped — if it matches, count as additional evidence
             if self.map[shuffled as usize] == standard {
-                self.evidence[shuffled as usize] = self.evidence[shuffled as usize].saturating_add(2);
+                self.evidence[shuffled as usize] =
+                    self.evidence[shuffled as usize].saturating_add(2);
                 return true;
             }
             return false;
@@ -287,7 +314,12 @@ impl DetectCtx {
         }
         #[cfg(test)]
         if std::env::var("OPMAP_TRACE").is_ok() {
-            eprintln!("[try_assign_force] 0x{:02X} -> {} ({:?})", shuffled, standard, LuauOpcode::from_u8(standard));
+            eprintln!(
+                "[try_assign_force] 0x{:02X} -> {} ({:?})",
+                shuffled,
+                standard,
+                LuauOpcode::from_u8(standard)
+            );
         }
         self.map[shuffled as usize] = standard;
         self.assigned[standard as usize] = true;
@@ -320,11 +352,15 @@ impl DetectCtx {
     /// only call this when its own discriminant is genuinely stronger than a
     /// structural coincidence — CALL's C-distribution test qualifies; a
     /// "these bytes look similar" heuristic does not.
-    fn try_assign_override(&mut self, shuffled: u8, standard: u8, min_evidence_to_beat: u16) -> bool {
+    fn try_assign_override(
+        &mut self,
+        shuffled: u8,
+        standard: u8,
+        min_evidence_to_beat: u16,
+    ) -> bool {
         let current = self.map[shuffled as usize];
         if current == standard {
-            self.evidence[shuffled as usize] =
-                self.evidence[shuffled as usize].saturating_add(2);
+            self.evidence[shuffled as usize] = self.evidence[shuffled as usize].saturating_add(2);
             return true;
         }
         if current != 255 {
@@ -362,7 +398,10 @@ impl DetectCtx {
     }
 
     fn find_shuffled(&self, standard: u8) -> Option<u8> {
-        self.map.iter().position(|&v| v == standard).map(|i| i as u8)
+        self.map
+            .iter()
+            .position(|&v| v == standard)
+            .map(|i| i as u8)
     }
 }
 
@@ -427,7 +466,9 @@ impl OpmapCoverage {
     /// Share of the program (weighted by instruction words, not by distinct
     /// bytes) that was decoded through an evidence-backed mapping.
     pub fn confidence_pct(&self) -> u32 {
-        if self.insn_words == 0 { return 100; }
+        if self.insn_words == 0 {
+            return 100;
+        }
         (self.insn_words_confident as u64 * 100 / self.insn_words as u64) as u32
     }
 }
@@ -439,10 +480,16 @@ impl OpmapCoverage {
 pub enum WalkVerdict {
     Clean,
     /// The map has no entry for a byte the chunk actually executes.
-    UnmappedByte { byte: u8, proto: usize, pc: usize },
+    UnmappedByte {
+        byte: u8,
+        proto: usize,
+        pc: usize,
+    },
     /// AUX skipping stepped past the end of a prototype, so the map disagrees
     /// with this chunk about which instructions carry an AUX word.
-    OverranProto { proto: usize },
+    OverranProto {
+        proto: usize,
+    },
 }
 
 impl WalkVerdict {
@@ -557,24 +604,107 @@ impl OpcodeMap {
         match op {
             // Identical numbering in both layouts.
             0..=57 => op,
-            58 => 59,  // FORGLOOP        -> ForGLoop
-            59 => 60,  // FORGPREP_INEXT  -> ForGPrepINext
-            60 => 83,  // FASTCALL3       -> FastCall3
-            61 => 62,  // FORGPREP_NEXT   -> ForGPrepNext
-            62 => 63,  // NATIVECALL      -> NativeCall
-            63 => 64,  // GETVARARGS      -> GetVarargs
-            64 => 82,  // DUPCLOSURE      -> DupClosure
+            58 => 59, // FORGLOOP        -> ForGLoop
+            59 => 60, // FORGPREP_INEXT  -> ForGPrepINext
+            60 => 83, // FASTCALL3       -> FastCall3
+            61 => 62, // FORGPREP_NEXT   -> ForGPrepNext
+            62 => 63, // NATIVECALL      -> NativeCall
+            63 => 64, // GETVARARGS      -> GetVarargs
+            64 => 82, // DUPCLOSURE      -> DupClosure
             // Identical numbering in both layouts.
             65..=75 => op,
-            76 => 58,  // FORGPREP        -> ForGPrep
-            77 => 78,  // JUMPXEQKNIL     -> JumpXEqKNil
-            78 => 79,  // JUMPXEQKB       -> JumpXEqKB
-            79 => 80,  // JUMPXEQKN       -> JumpXEqKN
-            80 => 81,  // JUMPXEQKS       -> JumpXEqKS
-            81 => 76,  // IDIV            -> IDiv
-            82 => 77,  // IDIVK           -> IDivK
-            _ => 255,  // 83+ has no canonical meaning this build decodes.
+            76 => 58, // FORGPREP        -> ForGPrep
+            77 => 78, // JUMPXEQKNIL     -> JumpXEqKNil
+            78 => 79, // JUMPXEQKB       -> JumpXEqKB
+            79 => 80, // JUMPXEQKN       -> JumpXEqKN
+            80 => 81, // JUMPXEQKS       -> JumpXEqKS
+            81 => 76, // IDIV            -> IDiv
+            82 => 77, // IDIVK           -> IDivK
+            _ => 255, // 83+ has no canonical meaning this build decodes.
         }
+    }
+
+    /// Translate an UPSTREAM Luau opcode number, exactly as numbered by
+    /// `enum LuauOpcode` in `docs/upstream_luau/Bytecode.h`, into this
+    /// decompiler's internal number (255 = not an upstream opcode).
+    ///
+    /// 0..=82 is [`Self::canonical_luau_to_internal`] unchanged. 83..=94 are the
+    /// opcodes upstream added from bytecode v9 on. In the Roblox layout those
+    /// same byte values mean FASTCALL3 / BAND / BOR / BXOR / BNOT / SHL / SHR /
+    /// BANDK / BORK / RBX_EXT_92..94, which is why an upstream v10+ chunk must
+    /// go through this table and never through the Roblox one.
+    pub(crate) const fn upstream_luau_to_internal(op: u8) -> u8 {
+        match op {
+            0..=82 => Self::canonical_luau_to_internal(op),
+            83 => LuauOpcode::GetUdataKS as u8,      // LOP_GETUDATAKS      (v9)
+            84 => LuauOpcode::SetUdataKS as u8,      // LOP_SETUDATAKS      (v9)
+            85 => LuauOpcode::NameCallUdata as u8,   // LOP_NAMECALLUDATA   (v9)
+            86 => LuauOpcode::NewClassMember as u8,  // LOP_NEWCLASSMEMBER  (v10)
+            87 => LuauOpcode::CallFb as u8,          // LOP_CALLFB          (v11)
+            88 => LuauOpcode::CmpProto as u8,        // LOP_CMPPROTO        (v11)
+            89 => LuauOpcode::FastPCall as u8,       // LOP_FASTPCALL       (v14)
+            90 => LuauOpcode::NewClass as u8,        // LOP_NEWCLASS        (v100)
+            91 => LuauOpcode::Construct as u8,       // LOP_CONSTRUCT       (v100)
+            92 => LuauOpcode::FinConstruct as u8,    // LOP_FINCONSTRUCT    (v100)
+            93 => LuauOpcode::GetPrivateField as u8, // LOP_GETPRIVATEFIELD (v100)
+            94 => LuauOpcode::SetPrivateField as u8, // LOP_SETPRIVATEFIELD (v100)
+            _ => 255,                                // LOP__COUNT == 95
+        }
+    }
+
+    /// The bytecode version that introduced an upstream opcode (Bytecode.h
+    /// "Bytecode version history"). 100 is the experimental classes version
+    /// (`LBC_VERSION_CLASSES`); it also accepts everything older.
+    pub(crate) const fn upstream_opcode_since(op: u8) -> u8 {
+        match op {
+            83..=85 => 9,
+            86 => 10,
+            87 | 88 => 11,
+            89 => 14,
+            90..=94 => 100,
+            _ => 3,
+        }
+    }
+
+    /// Is upstream opcode `op` part of bytecode `version`?
+    pub(crate) const fn upstream_opcode_in_version(op: u8, version: u8) -> bool {
+        let since = Self::upstream_opcode_since(op);
+        if since == 100 {
+            version == 100
+        } else {
+            version >= since
+        }
+    }
+
+    /// [`OpcodeMap`] for unshuffled upstream Luau bytecode of `version`: the
+    /// canonical 0..=82 translation plus every newer opcode that version
+    /// defines. An opcode the version does not define stays unmapped, so it
+    /// surfaces as an unresolved instruction instead of being guessed. Exact by
+    /// construction, like [`Self::canonical_luau`].
+    pub fn upstream_luau(version: u8) -> Self {
+        let mut map = [255u8; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let internal = Self::upstream_luau_to_internal(i as u8);
+            if internal != 255 && Self::upstream_opcode_in_version(i as u8, version) {
+                map[i] = internal;
+            }
+            i += 1;
+        }
+        Self::from_exact_map(map)
+    }
+
+    /// Does `chunk` walk cleanly as unshuffled upstream Luau of its own
+    /// version? The v10+ counterpart of [`Self::is_canonical_luau`]: every
+    /// instruction word must be an opcode that version defines, with AUX words
+    /// skipped per `BytecodeUtils.h getOpLength`. Only meaningful for
+    /// version >= 10 (v3-v9 keep the canonical 0..=82 check, unchanged).
+    pub fn is_upstream_luau(chunk: &Chunk) -> bool {
+        if chunk.protos.is_empty() || chunk.version < 10 {
+            return false;
+        }
+        let map = Self::upstream_luau(chunk.version).shuffled_to_standard;
+        matches!(Self::walk_verify(chunk, &map).verdict, WalkVerdict::Clean)
     }
 
     /// Build an [`OpcodeMap`] that translates canonical (upstream) Luau opcode
@@ -639,7 +769,10 @@ impl OpcodeMap {
     /// Must be called BEFORE `remap_chunk`, which rewrites the opcode bytes.
     pub fn coverage(&self, chunk: &Chunk) -> OpmapCoverage {
         let (freq, insn_words) = walk_instruction_positions(chunk, &self.shuffled_to_standard);
-        let mut cov = OpmapCoverage { insn_words, ..OpmapCoverage::default() };
+        let mut cov = OpmapCoverage {
+            insn_words,
+            ..OpmapCoverage::default()
+        };
         for b in 0..256usize {
             if freq[b] == 0 {
                 if self.shuffled_to_standard[b] != 255 {
@@ -1021,7 +1154,9 @@ impl OpcodeMap {
         if ctx.find_shuffled(LuauOpcode::Move as u8).is_none() {
             detect_move(chunk, &mut ctx);
         }
-        if ctx.find_shuffled(LuauOpcode::GetTableKS as u8).is_none() || ctx.find_shuffled(LuauOpcode::SetTableKS as u8).is_none() {
+        if ctx.find_shuffled(LuauOpcode::GetTableKS as u8).is_none()
+            || ctx.find_shuffled(LuauOpcode::SetTableKS as u8).is_none()
+        {
             detect_table_ops(chunk, &mut ctx);
         }
         if ctx.find_shuffled(LuauOpcode::GetUpval as u8).is_none() {
@@ -1038,13 +1173,13 @@ impl OpcodeMap {
         }
         if ctx.find_shuffled(LuauOpcode::NewClosure as u8).is_none() {
             // Runs first: the census pins CAPTURE from metadata alone, so
-        // detect_closure_capture cannot propagate a wrong NEWCLOSURE guess into
-        // the capture byte.
-        detect_capture_by_upvalue_census(chunk, &mut ctx);
-        // Must precede detect_move, which force-claims on frequency and will
-        // otherwise take GETUPVAL's byte for MOVE.
-        detect_getupval_by_upvalue_bound(chunk, &mut ctx);
-        detect_closure_capture(chunk, &mut ctx);
+            // detect_closure_capture cannot propagate a wrong NEWCLOSURE guess into
+            // the capture byte.
+            detect_capture_by_upvalue_census(chunk, &mut ctx);
+            // Must precede detect_move, which force-claims on frequency and will
+            // otherwise take GETUPVAL's byte for MOVE.
+            detect_getupval_by_upvalue_bound(chunk, &mut ctx);
+            detect_closure_capture(chunk, &mut ctx);
         }
         if ctx.find_shuffled(LuauOpcode::LoadK as u8).is_none() {
             detect_loadk(chunk, &mut ctx);
@@ -1231,7 +1366,9 @@ impl OpcodeMap {
                             let mut format_ok_count = 0u32;
                             'format_scan: for proto in &chunk.protos {
                                 for &insn in &proto.code {
-                                    if insn_op(insn) != shuffled_byte { continue; }
+                                    if insn_op(insn) != shuffled_byte {
+                                        continue;
+                                    }
                                     total_count += 1;
                                     if total_count > max_unary_freq {
                                         // Too frequent — abort scan, do not keep.
@@ -1240,7 +1377,8 @@ impl OpcodeMap {
                                     let a = insn_a(insn);
                                     let b = insn_b(insn);
                                     let c = insn_c(insn);
-                                    if c == 0 && a != b
+                                    if c == 0
+                                        && a != b
                                         && a < proto.max_stack_size
                                         && b < proto.max_stack_size
                                     {
@@ -1374,8 +1512,56 @@ impl OpcodeMap {
                     // feedback word into a NOP: instruction count and every jump
                     // offset stay identical, and the lifter sees ordinary CALL
                     // semantics with no CALLFB-specific handling required.
+                    proto.code[i] = (insn & 0xFFFFFF00) | (super::opcodes::LuauOpcode::Call as u32);
+                    if i + 1 < proto.code.len() {
+                        proto.code[i + 1] = 0; // NOP
+                    }
+                    i += 2;
+                    continue;
+                }
+                if new_op == super::opcodes::LuauOpcode::FastPCall as u8 {
+                    // FASTPCALL (v14+) has FASTCALL's operand layout and no aux
+                    // word, and is a speculative mirror of the following CALL.
+                    // Rewrite it to a plain FASTCALL so the lifter treats it the
+                    // same way (A is an id, C the jump over the CALL).
                     proto.code[i] =
-                        (insn & 0xFFFFFF00) | (super::opcodes::LuauOpcode::Call as u32);
+                        (insn & 0xFFFFFF00) | (super::opcodes::LuauOpcode::FastCall as u32);
+                    i += 1;
+                    continue;
+                }
+                // Upstream v9+ userdata accessors (GETUDATAKS / SETUDATAKS /
+                // NAMECALLUDATA) are their GETTABLEKS / SETTABLEKS / NAMECALL
+                // counterparts, except that only the LOW 16 BITS of AUX are the
+                // constant index (the rest is a runtime cache). Normalise to the
+                // table form with a clean AUX, so every analysis that knows the
+                // table opcodes handles them with no special case.
+                let udata_as = if new_op == super::opcodes::LuauOpcode::GetUdataKS as u8 {
+                    Some(super::opcodes::LuauOpcode::GetTableKS)
+                } else if new_op == super::opcodes::LuauOpcode::SetUdataKS as u8 {
+                    Some(super::opcodes::LuauOpcode::SetTableKS)
+                } else if new_op == super::opcodes::LuauOpcode::NameCallUdata as u8 {
+                    Some(super::opcodes::LuauOpcode::NameCall)
+                } else {
+                    None
+                };
+                if let Some(table_op) = udata_as {
+                    proto.code[i] = (insn & 0xFFFFFF00) | (table_op as u32);
+                    if i + 1 < proto.code.len() {
+                        proto.code[i + 1] &= 0xFFFF;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if new_op == super::opcodes::LuauOpcode::CmpProto as u8 {
+                    // CMPPROTO (v11+) jumps by D when the closure in R(A) is NOT
+                    // the expected proto, and falls through to a speculative
+                    // fast path when it is. The jump target is the generic path,
+                    // which is correct for ANY callee, so taking it always is
+                    // sound: rewrite to an unconditional JUMP with the same D
+                    // (both are relative to pc + 1) and neutralise the proto-id
+                    // AUX word to a NOP. Instruction count and offsets are kept.
+                    proto.code[i] =
+                        (insn & 0xFFFF0000) | (super::opcodes::LuauOpcode::Jump as u32);
                     if i + 1 < proto.code.len() {
                         proto.code[i + 1] = 0; // NOP
                     }
@@ -1394,10 +1580,10 @@ impl OpcodeMap {
                         let needs_string_aux = matches!(
                             standard_op,
                             super::opcodes::LuauOpcode::GetGlobal
-                            | super::opcodes::LuauOpcode::SetGlobal
-                            | super::opcodes::LuauOpcode::GetTableKS
-                            | super::opcodes::LuauOpcode::SetTableKS
-                            | super::opcodes::LuauOpcode::NameCall
+                                | super::opcodes::LuauOpcode::SetGlobal
+                                | super::opcodes::LuauOpcode::GetTableKS
+                                | super::opcodes::LuauOpcode::SetTableKS
+                                | super::opcodes::LuauOpcode::NameCall
                         );
                         if needs_string_aux {
                             // In the Luau VM, GETGLOBAL/SETGLOBAL/GETTABLEKS/
@@ -1434,14 +1620,16 @@ impl OpcodeMap {
                                 // a preceding unknown opcode's AUX data was treated
                                 // as an instruction, shifting the stream by 1 word.
                                 // Revert regardless of heuristic evidence.
-                                let aux_wildly_out_of_range =
-                                    (aux as usize) > proto.constants.len().saturating_mul(2).max(100);
+                                let aux_wildly_out_of_range = (aux as usize)
+                                    > proto.constants.len().saturating_mul(2).max(100);
                                 let aux_low = (aux & 0xFF) as u8;
                                 let aux_looks_like_instruction =
                                     self.shuffled_to_standard[aux_low as usize] != 255;
 
-                                if !chunk_valid && (self.heuristic_evidence[new_op as usize] < 2
-                                    || (aux_wildly_out_of_range && aux_looks_like_instruction)) {
+                                if !chunk_valid
+                                    && (self.heuristic_evidence[new_op as usize] < 2
+                                        || (aux_wildly_out_of_range && aux_looks_like_instruction))
+                                {
                                     // AUX doesn't resolve and either:
                                     // (a) Low evidence — mapping is likely wrong, OR
                                     // (b) AUX looks like an instruction word — the
@@ -1496,7 +1684,8 @@ impl OpcodeMap {
                             let next_op = super::opcodes::LuauOpcode::from_u8(next_std);
                             let word_after = proto.code[i + 2];
                             let after_low = (word_after & 0xFF) as u8;
-                            let after_maps_known = self.shuffled_to_standard[after_low as usize] != 255;
+                            let after_maps_known =
+                                self.shuffled_to_standard[after_low as usize] != 255;
 
                             // Extra validation: if the next word maps to a string-keyed
                             // opcode (GETTABLEKS, SETTABLEKS, NAMECALL, GETGLOBAL, SETGLOBAL),
@@ -1507,10 +1696,10 @@ impl OpcodeMap {
                             let next_needs_string_aux = matches!(
                                 next_op,
                                 super::opcodes::LuauOpcode::GetTableKS
-                                | super::opcodes::LuauOpcode::SetTableKS
-                                | super::opcodes::LuauOpcode::NameCall
-                                | super::opcodes::LuauOpcode::GetGlobal
-                                | super::opcodes::LuauOpcode::SetGlobal
+                                    | super::opcodes::LuauOpcode::SetTableKS
+                                    | super::opcodes::LuauOpcode::NameCall
+                                    | super::opcodes::LuauOpcode::GetGlobal
+                                    | super::opcodes::LuauOpcode::SetGlobal
                             );
                             if next_needs_string_aux {
                                 // The word_after would be the AUX of this fake instruction.
@@ -1521,7 +1710,8 @@ impl OpcodeMap {
                                         Some(crate::parser::types::Constant::String(_))
                                     );
                                 let aux_chunk_valid = (word_after as usize) < chunk.strings.len()
-                                    || (word_after > 0 && ((word_after - 1) as usize) < chunk.strings.len());
+                                    || (word_after > 0
+                                        && ((word_after - 1) as usize) < chunk.strings.len());
                                 if !aux_valid && !aux_chunk_valid {
                                     // AUX doesn't resolve — this "instruction" is likely
                                     // AUX data from the unknown opcode, not a real instruction.
@@ -1577,7 +1767,9 @@ fn detect_return(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut last_candidates: HashMap<u8, usize> = HashMap::new();
     let mut penultimate_candidates: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
-        if proto.code.is_empty() { continue; }
+        if proto.code.is_empty() {
+            continue;
+        }
         let last_op = insn_op(*proto.code.last().unwrap());
         *last_candidates.entry(last_op).or_insert(0) += 1;
 
@@ -1595,7 +1787,8 @@ fn detect_return(chunk: &Chunk, ctx: &mut DetectCtx) {
         if ctx.find_shuffled(LuauOpcode::Return as u8).is_some() {
             return;
         }
-        if let Some((&op, &count)) = candidates.iter()
+        if let Some((&op, &count)) = candidates
+            .iter()
             .filter(|(&op, _)| !ctx.is_mapped(op))
             .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
         {
@@ -1619,7 +1812,8 @@ fn detect_prepvarargs(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
         // PrepVarargs is always the first instruction of vararg protos.
@@ -1649,11 +1843,14 @@ fn detect_getimport(chunk: &Chunk, ctx: &mut DetectCtx) {
                 // Import IDs are indices into chunk.strings (global string table)
                 let valid = match count {
                     1 => (id0 as usize) < chunk.strings.len(),
-                    2 => (id0 as usize) < chunk.strings.len()
-                        && (id1 as usize) < chunk.strings.len(),
-                    3 => (id0 as usize) < chunk.strings.len()
-                        && (id1 as usize) < chunk.strings.len()
-                        && (id2 as usize) < chunk.strings.len(),
+                    2 => {
+                        (id0 as usize) < chunk.strings.len() && (id1 as usize) < chunk.strings.len()
+                    }
+                    3 => {
+                        (id0 as usize) < chunk.strings.len()
+                            && (id1 as usize) < chunk.strings.len()
+                            && (id2 as usize) < chunk.strings.len()
+                    }
                     _ => false,
                 };
                 let d = insn_d(insn);
@@ -1665,7 +1862,8 @@ fn detect_getimport(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
         // GETIMPORT has an extremely specific structural signature:
@@ -1783,13 +1981,15 @@ fn detect_getupval_by_upvalue_bound(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     if let Some((op, w)) = best {
         let out = outside.get(&op).copied().unwrap_or(0);
-        eprintln!(
-            "  GETUPVAL bound: pinning 0x{:02X} ({}/{} occurrences have B < num_upvalues, {} in upvalue-free protos)",
-            op,
-            w,
-            w + out,
-            in_zero.get(&op).copied().unwrap_or(0)
-        );
+        if std::env::var("LUAU_CENSUS_TRACE").is_ok() {
+            eprintln!(
+                "  GETUPVAL bound: pinning 0x{:02X} ({}/{} occurrences have B < num_upvalues, {} in upvalue-free protos)",
+                op,
+                w,
+                w + out,
+                in_zero.get(&op).copied().unwrap_or(0)
+            );
+        }
         ctx.try_assign_force(op, LuauOpcode::GetUpval as u8);
     }
 }
@@ -1884,10 +2084,12 @@ fn detect_capture_by_upvalue_census(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     let violations = viol.get(&best).copied().unwrap_or(0);
-    eprintln!(
-        "  CAPTURE census: pinning 0x{:02X} ({} protos fit, {} violate, {}/{} shape-conform)",
-        best, best_fit, violations, shape_ok, shape_total
-    );
+    if std::env::var("LUAU_CENSUS_TRACE").is_ok() {
+        eprintln!(
+            "  CAPTURE census: pinning 0x{:02X} ({} protos fit, {} violate, {}/{} shape-conform)",
+            best, best_fit, violations, shape_ok, shape_total
+        );
+    }
     ctx.try_assign_force(best, LuauOpcode::Capture as u8);
 }
 
@@ -1896,36 +2098,67 @@ fn detect_closure_capture(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut capture_candidates: HashMap<u8, usize> = HashMap::new();
 
     for proto in &chunk.protos {
-        if proto.child_protos.is_empty() { continue; }
-        for i in 0..proto.code.len() {
+        if proto.child_protos.is_empty() {
+            continue;
+        }
+        // Luau instantiates a proto's children in order, so closure instructions
+        // carry strictly increasing D (DUPCLOSURE children can leave gaps).
+        // Requiring D to be past the last claimed child, and stepping over the
+        // CAPTURE run each closure owns, stops a run of CAPTURE words
+        // ABC(type, id, 0) from voting as closures: each reads as `D = id`,
+        // which is in range of a populated `child_protos`.
+        let mut next_child = 0usize;
+        let mut i = 0usize;
+        while i < proto.code.len() {
             let insn = proto.code[i];
             let op = insn_op(insn);
             let d = insn_d(insn) as i32;
-            if d >= 0 && (d as usize) < proto.child_protos.len() {
-                let expected_captures = chunk.protos
-                    .get(proto.child_protos[d as usize] as usize)
-                    .map(|p| p.num_upvalues as usize)
-                    .unwrap_or(0);
-                if expected_captures > 0 && i + expected_captures < proto.code.len() {
-                    let mut ok = true;
-                    let mut cap_op = None;
-                    for j in 1..=expected_captures {
-                        let ci = proto.code[i + j];
-                        let ca = insn_a(ci);
-                        let co = insn_op(ci);
-                        if ca > 2 { ok = false; break; }
-                        match cap_op {
-                            Some(prev) if prev != co => { ok = false; break; }
-                            None => cap_op = Some(co),
-                            _ => {}
-                        }
+            i += 1;
+            if d < 0 {
+                continue;
+            }
+            let d = d as usize;
+            if d < next_child || d >= proto.child_protos.len() {
+                continue;
+            }
+            let expected_captures = chunk
+                .protos
+                .get(proto.child_protos[d] as usize)
+                .map(|p| p.num_upvalues as usize)
+                .unwrap_or(0);
+            let at = i - 1;
+            if expected_captures == 0 || at + expected_captures >= proto.code.len() {
+                continue;
+            }
+            let mut ok = true;
+            let mut cap_op = None;
+            for j in 1..=expected_captures {
+                let ci = proto.code[at + j];
+                // Identical capture words would capture the same slot twice.
+                if j > 1 && ci == proto.code[at + j - 1] {
+                    ok = false;
+                    break;
+                }
+                let co = insn_op(ci);
+                if insn_a(ci) > 2 || insn_c(ci) != 0 {
+                    ok = false;
+                    break;
+                }
+                match cap_op {
+                    Some(prev) if prev != co => {
+                        ok = false;
+                        break;
                     }
-                    if ok {
-                        if let Some(cap) = cap_op {
-                            *closure_candidates.entry(op).or_insert(0) += 1;
-                            *capture_candidates.entry(cap).or_insert(0) += 1;
-                        }
-                    }
+                    None => cap_op = Some(co),
+                    _ => {}
+                }
+            }
+            if ok {
+                if let Some(cap) = cap_op {
+                    *closure_candidates.entry(op).or_insert(0) += 1;
+                    *capture_candidates.entry(cap).or_insert(0) += 1;
+                    next_child = d + 1;
+                    i = at + expected_captures + 1;
                 }
             }
         }
@@ -1960,7 +2193,9 @@ fn detect_closure_capture(chunk: &Chunk, ctx: &mut DetectCtx) {
             let Some(Constant::Closure(child_idx)) = proto.constants.get(d as usize) else {
                 continue;
             };
-            let Some(child) = chunk.protos.get(*child_idx as usize) else { continue };
+            let Some(child) = chunk.protos.get(*child_idx as usize) else {
+                continue;
+            };
             let expected = child.num_upvalues as usize;
             if expected == 0 || i + expected >= proto.code.len() {
                 continue;
@@ -1995,24 +2230,54 @@ fn detect_closure_capture(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
 
-    if let Some((&op, &count)) = closure_candidates.iter()
+    if let Some((&op, &count)) = closure_candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 2 { ctx.try_assign(op, LuauOpcode::NewClosure as u8); }
+        if count >= 2 {
+            ctx.try_assign(op, LuauOpcode::NewClosure as u8);
+        }
     }
     // CAPTURE has very strong structural evidence (A ≤ 2, always follows NEWCLOSURE,
     // same opcode byte for all captures). Use force-assign with threshold of 1.
-    if let Some((&op, &count)) = capture_candidates.iter()
+    if let Some((&op, &count)) = capture_candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 1 { ctx.try_assign_force(op, LuauOpcode::Capture as u8); }
+        if count >= 1 {
+            ctx.try_assign_force(op, LuauOpcode::Capture as u8);
+        }
     }
 }
 
 fn detect_dupclosure(chunk: &Chunk, ctx: &mut DetectCtx) {
+    // A byte that TERMINATES a proto cannot be DUPCLOSURE. The compiler ends
+    // every proto with RETURN (the premise `detect_return` rests on), and a
+    // DUPCLOSURE defines a register, so it is never the final word.
+    //
+    // Without this exclusion RETURN itself passes the test below: `RETURN 0 1`
+    // is ABC(0, 1, 0), whose D field reads as 1, so in any proto whose K[1]
+    // happens to be a Constant::Closure every RETURN "points at a closure".
+    // Two such hits reach the override bar, and `try_assign_override` evicts
+    // the RETURN that `detect_return` pinned from 12/12 proto tails.
+    //
+    // Measured on PetSim99 ProximityPrettifier (v12): 0x82 (RETURN) was
+    // re-assigned to DUPCLOSURE, frequency ranking then handed RETURN to 0x2B
+    // (the true JUMPIF), and the fingerprint's Tier-A RETURN reading
+    // contradicted the measured v12 entry. The DB refused the entry that walks
+    // the chunk cleanly and the file was decoded by detector guesswork.
+    let mut terminators: std::collections::HashSet<u8> = std::collections::HashSet::new();
+    for proto in &chunk.protos {
+        if let Some(&last) = proto.code.last() {
+            terminators.insert(insn_op(last));
+        }
+    }
     let mut candidates: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
         for &insn in &proto.code {
+            if terminators.contains(&insn_op(insn)) {
+                continue;
+            }
             let d = insn_d(insn);
             if d >= 0 {
                 if let Some(Constant::Closure(_)) = proto.constants.get(d as usize) {
@@ -2021,7 +2286,8 @@ fn detect_dupclosure(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
         // The discriminant above is STRONG: D must index an entry that really is
@@ -2061,7 +2327,9 @@ fn detect_duptable(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let d = insn_d(insn);
             // DUPTABLE: A = target register, D = constant index pointing to Table template
@@ -2075,11 +2343,14 @@ fn detect_duptable(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Filter out DupClosure which also points to constants (but Closure, not Table)
     // DupTable is rare in many scripts (only used for table templates like {x=1, y=2}).
     // Accept even a single instance since pointing to a Table constant is very specific.
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 1 { ctx.try_assign(op, LuauOpcode::DupTable as u8); }
+        if count >= 1 {
+            ctx.try_assign(op, LuauOpcode::DupTable as u8);
+        }
     }
 }
 
@@ -2117,12 +2388,73 @@ fn detect_newtable_setlist_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
         return;
     }
 
-    // (creator_byte, filler_byte) → number of distinct creator sites that matched.
+    let pair_cand = newtable_setlist_pair_counts(chunk, ctx);
+
+    // Accept only a clearly dominant pair: either nothing else matched at all,
+    // or the winner has at least twice the runner-up's evidence. A wrong early
+    // assignment costs two slots and NewTable is structural-required, so
+    // permutation_complete would not clean up after it.
+    let mut ranked: Vec<((u8, u8), usize)> = pair_cand.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let ((create_byte, fill_byte), best) = match ranked.first() {
+        Some(&(pair, n)) => (pair, n),
+        None => return,
+    };
+    let runner_up = ranked.get(1).map(|e| e.1).unwrap_or(0);
+    if best == 0 || (runner_up > 0 && best < runner_up * 2) {
+        return;
+    }
+
+    // try_assign_force: the evidence is structural rather than frequency-based,
+    // and NEWTABLE in a table-heavy module can otherwise trip try_assign's
+    // rare-opcode frequency cap.
+    ctx.try_assign_force(create_byte, LuauOpcode::NewTable as u8);
+    ctx.try_assign_force(fill_byte, LuauOpcode::SetList as u8);
+}
+
+/// `(creator_byte, filler_byte)` -> number of distinct creator sites that
+/// matched, for [`detect_newtable_setlist_pair`].
+fn newtable_setlist_pair_counts(chunk: &Chunk, ctx: &DetectCtx) -> HashMap<(u8, u8), usize> {
     let mut pair_cand: HashMap<(u8, u8), usize> = HashMap::new();
 
     for proto in &chunk.protos {
         let code = &proto.code;
         let ms = proto.max_stack_size;
+        // Every word `j` (with `j + 1 < len`) that is a SETLIST-shaped fill of
+        // R(a) for SOME creator, i.e. the creator-independent part of the
+        // forward scan's test. Kept as the LAST such position per
+        // `(a, fop)` when C == 0 and per `(a, fop, C - 1)` otherwise: a creator
+        // at `i` with AUX `k` sees fill byte `fop` iff one of those positions is
+        // `>= i + 2` (and `fop` is not its own byte). This yields exactly the
+        // distinct-`fop` set the old per-creator scan to the end of the proto
+        // collected, without the O(n^2) rescan (`is_mapped` does not change
+        // inside this loop).
+        let mut last_c0: HashMap<(u8, u8), usize> = HashMap::new();
+        let mut last_ck: HashMap<(u8, u8, u32), usize> = HashMap::new();
+        let mut fops_by_a: HashMap<u8, Vec<u8>> = HashMap::new();
+        for j in 0..code.len().saturating_sub(1) {
+            let fill = code[j];
+            let fop = insn_op(fill);
+            if ctx.is_mapped(fop) || code[j + 1] != 1 {
+                continue;
+            }
+            let fa = insn_a(fill);
+            let fb = insn_b(fill);
+            let fc = insn_c(fill);
+            if !(fb > fa && fb <= fa.saturating_add(2) && fb < ms) {
+                continue;
+            }
+            if fc == 0 {
+                last_c0.insert((fa, fop), j);
+            } else {
+                last_ck.insert((fa, fop, (fc - 1) as u32), j);
+            }
+            let v = fops_by_a.entry(fa).or_default();
+            if !v.contains(&fop) {
+                v.push(fop);
+            }
+        }
+
         let mut i = 0usize;
         while i < code.len() {
             let insn = code[i];
@@ -2130,7 +2462,11 @@ fn detect_newtable_setlist_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
             if ctx.is_mapped(op) {
                 // AUX-aware walk over the part of the map we already trust.
                 let std_op = LuauOpcode::from_u8(ctx.map[op as usize]);
-                if std_op.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                if std_op.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
 
@@ -2147,9 +2483,63 @@ fn detect_newtable_setlist_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
                 continue;
             }
 
-            // Forward-scan this proto for a SETLIST-shaped fill of R(a).
+            // A SETLIST-shaped fill of R(a) anywhere after our AUX word.
             // At most one site is counted per (creator_byte, filler_byte) pair
             // per creator position, so one long proto cannot outvote the rest.
+            if let Some(fops) = fops_by_a.get(&a) {
+                for &fop in fops {
+                    if fop == op {
+                        continue;
+                    }
+                    let after = |p: Option<&usize>| p.is_some_and(|&j| j >= i + 2);
+                    if after(last_c0.get(&(a, fop)))
+                        || after(last_ck.get(&(a, fop, aux_create)))
+                    {
+                        *pair_cand.entry((op, fop)).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            i += 2; // step past our own AUX word
+        }
+    }
+    pair_cand
+}
+
+/// The original per-creator forward scan (O(n^2)), kept as the oracle for
+/// [`newtable_setlist_pair_counts`].
+#[cfg(test)]
+fn newtable_setlist_pair_counts_reference(
+    chunk: &Chunk,
+    ctx: &DetectCtx,
+) -> HashMap<(u8, u8), usize> {
+    let mut pair_cand: HashMap<(u8, u8), usize> = HashMap::new();
+    for proto in &chunk.protos {
+        let code = &proto.code;
+        let ms = proto.max_stack_size;
+        let mut i = 0usize;
+        while i < code.len() {
+            let insn = code[i];
+            let op = insn_op(insn);
+            if ctx.is_mapped(op) {
+                let std_op = LuauOpcode::from_u8(ctx.map[op as usize]);
+                if std_op.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let a = insn_a(insn);
+            if insn_c(insn) != 0 || insn_b(insn) > 15 || a >= ms || i + 1 >= code.len() {
+                i += 1;
+                continue;
+            }
+            let aux_create = code[i + 1];
+            if aux_create > 65535 {
+                i += 1;
+                continue;
+            }
             let mut seen: Vec<u8> = Vec::new();
             let mut j = i + 2;
             while j + 1 < code.len() {
@@ -2174,31 +2564,10 @@ fn detect_newtable_setlist_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
                 }
                 j += 1;
             }
-
-            i += 2; // step past our own AUX word
+            i += 2;
         }
     }
-
-    // Accept only a clearly dominant pair: either nothing else matched at all,
-    // or the winner has at least twice the runner-up's evidence. A wrong early
-    // assignment costs two slots and NewTable is structural-required, so
-    // permutation_complete would not clean up after it.
-    let mut ranked: Vec<((u8, u8), usize)> = pair_cand.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let ((create_byte, fill_byte), best) = match ranked.first() {
-        Some(&(pair, n)) => (pair, n),
-        None => return,
-    };
-    let runner_up = ranked.get(1).map(|e| e.1).unwrap_or(0);
-    if best == 0 || (runner_up > 0 && best < runner_up * 2) {
-        return;
-    }
-
-    // try_assign_force: the evidence is structural rather than frequency-based,
-    // and NEWTABLE in a table-heavy module can otherwise trip try_assign's
-    // rare-opcode frequency cap.
-    ctx.try_assign_force(create_byte, LuauOpcode::NewTable as u8);
-    ctx.try_assign_force(fill_byte, LuauOpcode::SetList as u8);
+    pair_cand
 }
 
 fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
@@ -2222,10 +2591,14 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
             let insn = proto.code[i];
             let op = insn_op(insn);
             // Skip if already mapped (could be FORGPREP or other AD instruction)
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let d = insn_d(insn) as i32;
             let a = insn_a(insn);
-            if d <= 0 || a >= proto.max_stack_size { continue; }
+            if d <= 0 || a >= proto.max_stack_size {
+                continue;
+            }
 
             // Jump target: FORNPREP's D offset skips PAST the FORNLOOP on the
             // "skip the loop entirely" branch. VM: `pc++; if skip { pc += D; }`.
@@ -2240,23 +2613,33 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
             //   pc=6: FORNLOOP A=2 D=-2  →  back to 6+1-2=5 (body start) ✓
             //   pc=7: RETURN              →  FORNPREP skip lands here (4+1+2=7)
             let target = (i as i32 + d) as usize;
-            if target >= proto.code.len() { continue; }
+            if target >= proto.code.len() {
+                continue;
+            }
 
             let ti = proto.code[target];
             let target_op = insn_op(ti);
             let td = insn_d(ti) as i32;
 
             // Loop instruction must jump backward and share same A register
-            if insn_a(ti) != a || td >= 0 { continue; }
+            if insn_a(ti) != a || td >= 0 {
+                continue;
+            }
             // FORNLOOP jumps back to body start = prep_pc + 1 (first insn after FORNPREP).
             // back_target = loop_pc + 1 + td (VM `pc++; if continue { pc += D' }`).
             let back = (target as i32) + td + 1;
-            if (back - (i as i32 + 1)).abs() > 1 { continue; }
+            if (back - (i as i32 + 1)).abs() > 1 {
+                continue;
+            }
 
             // Exclude if target is already mapped as FORGLOOP
-            if Some(target_op) == forgloop_shuffled { continue; }
+            if Some(target_op) == forgloop_shuffled {
+                continue;
+            }
             // Exclude if this prep is already mapped as FORGPREP
-            if Some(op) == forgprep_shuffled { continue; }
+            if Some(op) == forgprep_shuffled {
+                continue;
+            }
 
             // If FORGLOOP not yet mapped, use AUX heuristic:
             // FORGLOOP has AUX word after it in format (count | (is_ipairs << 31))
@@ -2277,7 +2660,9 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
                 } else {
                     false
                 };
-                if has_aux_hint { continue; }
+                if has_aux_hint {
+                    continue;
+                }
             }
 
             // Atomic pair counter — target_op must also be unmapped to be a
@@ -2318,20 +2703,18 @@ fn detect_numeric_for(chunk: &Chunk, ctx: &mut DetectCtx) {
     // contribute FORNPREP/FORNLOOP evidence, the cache never fills these
     // bytes, and downstream structured-control-flow collapses to raw jumps.
     let mut pair_sorted: Vec<((u8, u8), usize)> = pair_cand.into_iter().collect();
-    pair_sorted.sort_by(|a, b| b.1.cmp(&a.1)
-        .then_with(|| a.0.0.cmp(&b.0.0))
-        .then_with(|| a.0.1.cmp(&b.0.1)));
+    pair_sorted.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0 .0.cmp(&b.0 .0))
+            .then_with(|| a.0 .1.cmp(&b.0 .1))
+    });
     if let Some(&((prep_op, loop_op), pair_count)) = pair_sorted.first() {
         let multi_hit = pair_count >= 2;
         // Lone surviving candidate after structural filters — safe to commit.
         let single_sole_candidate = pair_count >= 1 && pair_sorted.len() == 1;
         let accept = multi_hit || single_sole_candidate;
 
-        if accept
-            && prep_op != loop_op
-            && !ctx.is_mapped(prep_op)
-            && !ctx.is_mapped(loop_op)
-        {
+        if accept && prep_op != loop_op && !ctx.is_mapped(prep_op) && !ctx.is_mapped(loop_op) {
             // Atomic assign: both succeed or both are reverted.
             let prep_ok = ctx.try_assign(prep_op, LuauOpcode::ForNPrep as u8);
             if prep_ok {
@@ -2400,7 +2783,8 @@ fn detect_generic_for(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = prep_cand.iter()
+    if let Some((&op, &count)) = prep_cand
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
@@ -2430,11 +2814,14 @@ fn detect_generic_for(chunk: &Chunk, ctx: &mut DetectCtx) {
             ctx.try_assign(op, variant as u8);
         }
     }
-    if let Some((&op, &count)) = loop_cand.iter()
+    if let Some((&op, &count)) = loop_cand
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 1 { ctx.try_assign(op, LuauOpcode::ForGLoop as u8); }
+        if count >= 1 {
+            ctx.try_assign(op, LuauOpcode::ForGLoop as u8);
+        }
     }
 }
 
@@ -2460,19 +2847,23 @@ fn detect_forgprep_variants(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len() {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let d = insn_d(insn) as i32;
-            if d <= 0 || a >= proto.max_stack_size { continue; }
+            if d <= 0 || a >= proto.max_stack_size {
+                continue;
+            }
 
             // Jump target: VM semantics = i + d + 1 (PC advances past current insn then adds d)
             let target = (i as i32 + d + 1) as usize;
-            if target >= proto.code.len() { continue; }
+            if target >= proto.code.len() {
+                continue;
+            }
 
             // Check if target instruction is FORGLOOP
-            if insn_op(proto.code[target]) == forgloop_shuffled
-                && insn_a(proto.code[target]) == a
-            {
+            if insn_op(proto.code[target]) == forgloop_shuffled && insn_a(proto.code[target]) == a {
                 *prep_cand.entry(op).or_insert(0) += 1;
 
                 // Classify by the FORGLOOP's AUX ipairs flag (bit 31), NOT by the
@@ -2495,7 +2886,8 @@ fn detect_forgprep_variants(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Sort candidates by frequency — the most common is likely the general FORGPREP.
     // Secondary key: byte value (ascending) for deterministic tiebreak.
-    let mut sorted: Vec<_> = prep_cand.iter()
+    let mut sorted: Vec<_> = prep_cand
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .map(|(&op, &count)| (op, count))
         .collect();
@@ -2508,7 +2900,9 @@ fn detect_forgprep_variants(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Use detect_forgprep_inext_pair() instead, which finds the
     // ForGPrepINext ↔ ForGLoopINext structural pair without knowing either byte.
     for &(op, count) in &sorted {
-        if count < 1 { continue; }
+        if count < 1 {
+            continue;
+        }
 
         // Unambiguous AUX evidence wins over frequency order.
         //
@@ -2592,39 +2986,54 @@ fn detect_forgloopinext(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len() {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if op != forgprep_inext_shuffled { continue; }
+            if op != forgprep_inext_shuffled {
+                continue;
+            }
 
             let a = insn_a(insn);
             let d = insn_d(insn) as i32;
-            if d <= 0 || a >= proto.max_stack_size { continue; }
+            if d <= 0 || a >= proto.max_stack_size {
+                continue;
+            }
 
             // FORGPREP_INEXT jump target: i + d + 1
             let target = (i as i32 + d + 1) as usize;
-            if target >= proto.code.len() { continue; }
+            if target >= proto.code.len() {
+                continue;
+            }
 
             let target_insn = proto.code[target];
             let target_op = insn_op(target_insn);
-            if ctx.is_mapped(target_op) { continue; }
+            if ctx.is_mapped(target_op) {
+                continue;
+            }
 
             let target_a = insn_a(target_insn);
 
             // ForGLoopINext must share A with its ForGPrepINext
-            if target_a != a { continue; }
+            if target_a != a {
+                continue;
+            }
 
             // Phase B0.15: ForGLoopINext uses UNSIGNED D as a forward exit jump.
             // D_signed (i16) is negative when D_unsigned > 32767 (large loop exit).
             // Validate: exit_target = target + D_u16 + 1 must be within proto bounds
             // AND at least 1 instruction ahead (body must exist).
             let target_d_u = insn_d(target_insn) as u16 as usize;
-            if target_d_u == 0 { continue; } // degenerate: no body
+            if target_d_u == 0 {
+                continue;
+            } // degenerate: no body
             let exit_target = target + target_d_u + 1;
-            if exit_target > proto.code.len() { continue; } // exit must be in-range
+            if exit_target > proto.code.len() {
+                continue;
+            } // exit must be in-range
 
             *candidates.entry(target_op).or_insert(0) += 1;
         }
     }
 
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
@@ -2732,10 +3141,7 @@ fn detect_forgprep_inext_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
             // that we can plausibly be near the loop header, A < max_stack.
             // Allow D_signed in [0, 500] — covers LOOP AT TOP (D=0..5) and moderate-gap
             // layouts. Large-gap layouts (D > 500) are uncommon for the INEXT setup.
-            if d_s >= 0
-                && d_s < 500
-                && (a as usize) < proto.max_stack_size as usize
-            {
+            if d_s >= 0 && d_s < 500 && (a as usize) < proto.max_stack_size as usize {
                 let target_pc = (i as i32 + d_s + 1) as usize;
                 if target_pc >= proto.code.len() {
                     i += 1;
@@ -2806,7 +3212,8 @@ fn detect_forgprep_inext_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
     // scatter across many target opcodes.
     // loop_byte can be unmapped OR mapped to JumpXEq (confusable false positive).
     // Secondary tiebreak: lower loop_byte wins (prefer rare bytes).
-    if let Some((&(prep_byte, loop_byte), &count)) = pair_cand.iter()
+    if let Some((&(prep_byte, loop_byte), &count)) = pair_cand
+        .iter()
         .filter(|(&(pb, lb), &cnt)| {
             if ctx.is_mapped(pb) {
                 // Allow if pb is already correctly assigned to ForGPrepINext.
@@ -2823,7 +3230,7 @@ fn detect_forgprep_inext_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
             let total = *prep_total.get(&pb).unwrap_or(&0);
             total == 0 || cnt * 10 >= total * 8
         })
-        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.1.cmp(&a.0.1)))
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0 .1.cmp(&a.0 .1)))
     {
         // Reject a pair whose loop byte is far too frequent to be explained by the
         // handful of matches found. See `loop_byte_frequency_is_plausible`: a single
@@ -2890,7 +3297,9 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
             //
             // Strongly-held bytes are still skipped, so this cannot disturb a
             // mapping that several passes agree on.
-            if ctx.is_mapped(op) && ctx.evidence_for(op) > 2 { continue; }
+            if ctx.is_mapped(op) && ctx.evidence_for(op) > 2 {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -2914,17 +3323,26 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
     // CALL should be very frequent AND have C concentrated in 0-2 AND have
     // a meaningful fraction of C>0 instances (to distinguish from C-always-0 formats).
     // Deterministic selection: collect viable candidates, sort by count desc then byte asc.
-    let mut strict: Vec<(u8, usize)> = candidates.iter()
+    let mut strict: Vec<(u8, usize)> = candidates
+        .iter()
         .filter(|(&op, &count)| {
-            if count < 10 { return false; }
+            if count < 10 {
+                return false;
+            }
             match call_bc_pattern.get(&op) {
                 Some(pattern) => {
                     let total = pattern[1];
-                    if total == 0 { return false; }
+                    if total == 0 {
+                        return false;
+                    }
                     // c <= 2 ratio >= 60%
-                    if pattern[0] * 100 / total < 60 { return false; }
+                    if pattern[0] * 100 / total < 60 {
+                        return false;
+                    }
                     // c > 0 ratio >= 15% — rejects GETUPVAL (always C=0)
-                    if pattern[2] * 100 / total < 15 { return false; }
+                    if pattern[2] * 100 / total < 15 {
+                        return false;
+                    }
                     true
                 }
                 None => false,
@@ -2935,17 +3353,26 @@ fn detect_call(chunk: &Chunk, ctx: &mut DetectCtx) {
     strict.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let pick = strict.first().copied().or_else(|| {
-        let mut loose: Vec<(u8, usize)> = candidates.iter()
+        let mut loose: Vec<(u8, usize)> = candidates
+            .iter()
             .filter(|(&op, &count)| {
-                if count < 3 { return false; }
+                if count < 3 {
+                    return false;
+                }
                 match call_bc_pattern.get(&op) {
                     Some(pattern) => {
                         let total = pattern[1];
-                        if total == 0 { return false; }
+                        if total == 0 {
+                            return false;
+                        }
                         // c <= 2 ratio >= 50%
-                        if pattern[0] * 100 / total < 50 { return false; }
+                        if pattern[0] * 100 / total < 50 {
+                            return false;
+                        }
                         // c > 0 ratio >= 15% — rejects GETUPVAL (always C=0)
-                        if pattern[2] * 100 / total < 15 { return false; }
+                        if pattern[2] * 100 / total < 15 {
+                            return false;
+                        }
                         true
                     }
                     None => false,
@@ -3021,13 +3448,16 @@ fn detect_namecall(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len().saturating_sub(2) {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let aux = proto.code[i + 1];
 
             // NAMECALL A B AUX: A+1=B(self), A=method. AUX=string constant index.
-            if a < proto.max_stack_size && b < proto.max_stack_size
+            if a < proto.max_stack_size
+                && b < proto.max_stack_size
                 && ((aux as usize) < proto.constants.len() || (aux as usize) < chunk.strings.len())
             {
                 // Check AUX points to a string constant (method name)
@@ -3037,12 +3467,18 @@ fn detect_namecall(chunk: &Chunk, ctx: &mut DetectCtx) {
                     (aux as usize) < chunk.strings.len()
                 };
 
-                if !aux_is_string { continue; }
+                if !aux_is_string {
+                    continue;
+                }
 
                 *candidates.entry(op).or_insert(0) += 1;
                 let next_insn = proto.code[i + 2];
                 if insn_a(next_insn) == a {
-                    *successors.entry(op).or_default().entry(insn_op(next_insn)).or_insert(0) += 1;
+                    *successors
+                        .entry(op)
+                        .or_default()
+                        .entry(insn_op(next_insn))
+                        .or_insert(0) += 1;
                 }
             }
         }
@@ -3055,22 +3491,32 @@ fn detect_namecall(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Deterministic: collect viable, sort by count desc then byte asc.
     let mut viable: Vec<(u8, usize)> = Vec::new();
     for (&op, &count) in &candidates {
-        if count < require_count { continue; }
+        if count < require_count {
+            continue;
+        }
 
         // THE VETO. A single successor byte must account for EVERY occurrence
         // of this byte, with a matching A each time. One exception is enough to
         // prove the byte is not NAMECALL.
-        let Some(by_successor) = successors.get(&op) else { continue };
+        let Some(by_successor) = successors.get(&op) else {
+            continue;
+        };
         let Some((&successor, &hits)) = by_successor
             .iter()
             .max_by(|x, y| x.1.cmp(y.1).then_with(|| y.0.cmp(x.0)))
-        else { continue };
-        if hits != count { continue; }
+        else {
+            continue;
+        };
+        if hits != count {
+            continue;
+        }
         // When CALL is already named, the successor must BE it. When it is not,
         // the byte is still whatever CALL turns out to be — we cannot name it,
         // but we can and do require that it never varies.
         if let Some(call) = call_op {
-            if successor != call { continue; }
+            if successor != call {
+                continue;
+            }
         }
 
         // Verify string AUX ratio
@@ -3104,18 +3550,20 @@ fn detect_namecall(chunk: &Chunk, ctx: &mut DetectCtx) {
 
 fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut candidates: HashMap<u8, (usize, usize)> = HashMap::new(); // (valid_count, total_count)
-    // Purity bookkeeping, kept separate so the selection logic below is untouched.
-    //   seen     — EVERY occurrence of the byte, including ones the window test
-    //              rejects. The pair above only counts in-window occurrences, so
-    //              on its own it can never expose impurity: the disqualifying
-    //              evidence is discarded before it is counted.
-    //   loadable — in-range constants whose type LOADK can actually load.
+                                                                      // Purity bookkeeping, kept separate so the selection logic below is untouched.
+                                                                      //   seen     — EVERY occurrence of the byte, including ones the window test
+                                                                      //              rejects. The pair above only counts in-window occurrences, so
+                                                                      //              on its own it can never expose impurity: the disqualifying
+                                                                      //              evidence is discarded before it is counted.
+                                                                      //   loadable — in-range constants whose type LOADK can actually load.
     let mut seen: HashMap<u8, usize> = HashMap::new();
     let mut loadable: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let d = insn_d(insn);
             *seen.entry(op).or_insert(0) += 1;
@@ -3127,16 +3575,18 @@ fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
                 entry.1 += 1; // total instances of this opcode
                 if d_idx < proto.constants.len() {
                     entry.0 += 1; // valid constant index
-                    // Which constant types does LOADK actually load? Not "any":
-                    // the compiler emits LOADNIL for nil, LOADB for booleans,
-                    // GETIMPORT for imports, DUPTABLE for table templates and
-                    // DUPCLOSURE/NEWCLOSURE for closures. That leaves numbers,
-                    // strings and vectors. Measured over a 47-program corpus and
-                    // over a 314-proto Roblox module, the true LOADK byte scored
-                    // 427/427 and 934/934 on this test — exactly 100% both times.
+                                  // Which constant types does LOADK actually load? Not "any":
+                                  // the compiler emits LOADNIL for nil, LOADB for booleans,
+                                  // GETIMPORT for imports, DUPTABLE for table templates and
+                                  // DUPCLOSURE/NEWCLOSURE for closures. That leaves numbers,
+                                  // strings and vectors. Measured over a 47-program corpus and
+                                  // over a 314-proto Roblox module, the true LOADK byte scored
+                                  // 427/427 and 934/934 on this test — exactly 100% both times.
                     if matches!(
                         proto.constants.get(d_idx),
-                        Some(Constant::Number(_)) | Some(Constant::String(_)) | Some(Constant::Vector(..))
+                        Some(Constant::Number(_))
+                            | Some(Constant::String(_))
+                            | Some(Constant::Vector(..))
                     ) {
                         *loadable.entry(op).or_insert(0) += 1;
                     }
@@ -3171,7 +3621,8 @@ fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
     // of the shuffled byte resolves to a valid constant index. This is strict
     // enough to avoid stealing from other AD-format opcodes (LOADN, JUMP, ADD)
     // which typically have some d-fields out of const range.
-    let mut primary: Vec<_> = candidates.iter()
+    let mut primary: Vec<_> = candidates
+        .iter()
         .filter(|(_, &(valid, _total))| valid >= 5)
         .map(|(&op, &(valid, total))| (op, valid, total))
         .collect();
@@ -3198,7 +3649,8 @@ fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Fallback for small protos: only run if primary path didn't assign.
     if !assigned_something {
         // Tier A: 2+ hits with 100% consistency (all d in const range)
-        let strict: Vec<_> = candidates.iter()
+        let strict: Vec<_> = candidates
+            .iter()
             .filter(|(_, &(valid, total))| valid >= 2 && valid == total)
             .map(|(&op, &(valid, total))| (op, valid, total))
             .collect();
@@ -3211,11 +3663,13 @@ fn detect_loadk(chunk: &Chunk, ctx: &mut DetectCtx) {
 fn detect_jump(chunk: &Chunk, ctx: &mut DetectCtx) {
     // JUMP: A=0, D=forward offset. A is always 0 for unconditional JUMP.
     let mut strict_candidates: HashMap<u8, usize> = HashMap::new(); // A==0
-    let mut loose_candidates: HashMap<u8, usize> = HashMap::new();  // A can be non-zero
+    let mut loose_candidates: HashMap<u8, usize> = HashMap::new(); // A can be non-zero
     for proto in &chunk.protos {
         for (i, &insn) in proto.code.iter().enumerate() {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let d = insn_d(insn) as i32;
             let target = (i as i32 + d) as usize;
@@ -3228,7 +3682,8 @@ fn detect_jump(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
     // Prefer strict (A==0) candidates — the REAL Jump always has A=0
-    if let Some((&op, &count)) = strict_candidates.iter()
+    if let Some((&op, &count)) = strict_candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
@@ -3254,20 +3709,24 @@ fn detect_jump(chunk: &Chunk, ctx: &mut DetectCtx) {
         for proto in &chunk.protos {
             for (i, &insn) in proto.code.iter().enumerate() {
                 let op = insn_op(insn);
-                if ctx.is_mapped(op) { continue; }
+                if ctx.is_mapped(op) {
+                    continue;
+                }
                 // E = (insn >> 8) as i24 (signed)
                 let e = (insn >> 8) as i32;
                 let e_signed = if e >= (1 << 23) { e - (1 << 24) } else { e };
                 let target = i as i32 + e_signed;
-                if target >= 0 && (target as usize) < proto.code.len()
-                    && e_signed.abs() > 127 // JUMPX is for long jumps
+                if target >= 0 && (target as usize) < proto.code.len() && e_signed.abs() > 127
+                // JUMPX is for long jumps
                 {
                     *jumpx_cand.entry(op).or_insert(0) += 1;
                     // Check if i+1 has a valid string constant (AUX pattern = table op)
                     if i + 1 < proto.code.len() {
                         let aux = proto.code[i + 1];
                         if (aux as usize) < proto.constants.len() {
-                            if let Some(super::types::Constant::String(_)) = proto.constants.get(aux as usize) {
+                            if let Some(super::types::Constant::String(_)) =
+                                proto.constants.get(aux as usize)
+                            {
                                 *tableks_like.entry(op).or_insert(0) += 1;
                             }
                         }
@@ -3320,14 +3779,17 @@ fn detect_jump(chunk: &Chunk, ctx: &mut DetectCtx) {
             let noise = ctx.freq[*op as usize].saturating_sub(*count as u32);
             (*count as u32) <= jx_max && noise <= jx_max
         });
-        if let Some((&op, &count)) = jumpx_cand.iter()
+        if let Some((&op, &count)) = jumpx_cand
+            .iter()
             .filter(|(&op, _)| !ctx.is_mapped(op))
             .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
         {
             // count >= 1: a single structural match (valid JumpX target + |e|>127)
             // is sufficient given the low-count filter above. try_assign_force
             // bypasses the 2% rare-opcode cap which would block JumpX in small scripts.
-            if count >= 1 { ctx.try_assign_force(op, LuauOpcode::JumpX as u8); }
+            if count >= 1 {
+                ctx.try_assign_force(op, LuauOpcode::JumpX as u8);
+            }
         }
     }
 }
@@ -3349,11 +3811,17 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Pre-scan: find shuffled bytes for DUPCLOSURE, NEWCLOSURE, MOVE, LOADK, LOADN, LOADB,
     // GETUPVAL. These are the "value producers" we watch for.
     let value_producers: Vec<u8> = [
-        LuauOpcode::DupClosure, LuauOpcode::NewClosure, LuauOpcode::Move,
-        LuauOpcode::LoadK, LuauOpcode::LoadN, LuauOpcode::LoadB, LuauOpcode::GetUpval,
-    ].iter()
-        .filter_map(|o| ctx.find_shuffled(*o as u8))
-        .collect();
+        LuauOpcode::DupClosure,
+        LuauOpcode::NewClosure,
+        LuauOpcode::Move,
+        LuauOpcode::LoadK,
+        LuauOpcode::LoadN,
+        LuauOpcode::LoadB,
+        LuauOpcode::GetUpval,
+    ]
+    .iter()
+    .filter_map(|o| ctx.find_shuffled(*o as u8))
+    .collect();
 
     // Bytes we know are AUX-using (so we can detect whether a prev instruction was AUX).
     // For now we just look at direct pc-1 precursors; if that position is an AUX word from
@@ -3365,12 +3833,15 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len().saturating_sub(1) {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let aux = proto.code[i + 1]; // AUX word holds the constant string index
-            // Validate: A and B should be valid registers, AUX should point to a string constant
-            if a < proto.max_stack_size && b < proto.max_stack_size
+                                         // Validate: A and B should be valid registers, AUX should point to a string constant
+            if a < proto.max_stack_size
+                && b < proto.max_stack_size
                 && (aux as usize) < proto.constants.len()
             {
                 if let Some(Constant::String(_)) = proto.constants.get(aux as usize) {
@@ -3392,15 +3863,20 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
     // Score: SETTABLEKS-indicator ratio (0..100). High ratio means the byte is SETTABLEKS.
     let settableks_ratio = |(total, set_hits): (usize, usize)| -> usize {
-        if total == 0 { 0 } else { set_hits * 100 / total }
+        if total == 0 {
+            0
+        } else {
+            set_hits * 100 / total
+        }
     };
 
     // Sort candidates by total frequency, descending (byte value ascending as tiebreak)
-    let mut sorted: Vec<_> = candidates.iter()
+    let mut sorted: Vec<_> = candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .map(|(&op, &counts)| (op, counts))
         .collect();
-    sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    sorted.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
 
     let gettableks_done = ctx.assigned[LuauOpcode::GetTableKS as u8 as usize];
     let settableks_done = ctx.assigned[LuauOpcode::SetTableKS as u8 as usize];
@@ -3408,18 +3884,22 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     if gettableks_done && !settableks_done {
         // GETTABLEKS already detected — remaining top candidate is SETTABLEKS
         if let Some(&(op, counts)) = sorted.first() {
-            if counts.0 >= 2 { ctx.try_assign(op, LuauOpcode::SetTableKS as u8); }
+            if counts.0 >= 2 {
+                ctx.try_assign(op, LuauOpcode::SetTableKS as u8);
+            }
         }
     } else if !gettableks_done && settableks_done {
         // SETTABLEKS already detected — remaining top candidate is GETTABLEKS
         if let Some(&(op, counts)) = sorted.first() {
-            if counts.0 >= 3 { ctx.try_assign(op, LuauOpcode::GetTableKS as u8); }
+            if counts.0 >= 3 {
+                ctx.try_assign(op, LuauOpcode::GetTableKS as u8);
+            }
         }
     } else if !gettableks_done && !settableks_done {
         // Neither detected — use settableks-ratio to pick. The candidate with the
         // HIGHER settableks-ratio is SETTABLEKS; the other is GETTABLEKS.
         // We consider only the top 2 candidates by frequency (both must meet minimum).
-        if sorted.len() >= 2 && sorted[0].1.0 >= 3 && sorted[1].1.0 >= 2 {
+        if sorted.len() >= 2 && sorted[0].1 .0 >= 3 && sorted[1].1 .0 >= 2 {
             let r0 = settableks_ratio(sorted[0].1);
             let r1 = settableks_ratio(sorted[1].1);
             let (setks_op, getks_op) = if r0 > r1 {
@@ -3439,14 +3919,14 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
         } else if sorted.len() == 1 {
             // Single candidate: use settableks-ratio to decide
             let r = settableks_ratio(sorted[0].1);
-            if sorted[0].1.0 >= 3 {
+            if sorted[0].1 .0 >= 3 {
                 // High SET-indicator ratio (>20%) → SETTABLEKS
                 if r >= 20 {
                     ctx.try_assign(sorted[0].0, LuauOpcode::SetTableKS as u8);
                 } else if !ctx.try_assign(sorted[0].0, LuauOpcode::GetTableKS as u8) {
                     ctx.try_assign(sorted[0].0, LuauOpcode::SetTableKS as u8);
                 }
-            } else if sorted[0].1.0 >= 2 {
+            } else if sorted[0].1 .0 >= 2 {
                 ctx.try_assign(sorted[0].0, LuauOpcode::SetTableKS as u8);
             }
         }
@@ -3461,7 +3941,9 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
             for i in 0..proto.code.len().saturating_sub(2) {
                 let insn = proto.code[i];
                 let op = insn_op(insn);
-                if ctx.is_mapped(op) { continue; }
+                if ctx.is_mapped(op) {
+                    continue;
+                }
                 let a = insn_a(insn);
                 let d = insn_d(insn);
                 if d >= 0 && a < proto.max_stack_size {
@@ -3478,10 +3960,13 @@ fn detect_table_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
                 }
             }
         }
-        if let Some((&op, &count)) = dt_cand.iter()
+        if let Some((&op, &count)) = dt_cand
+            .iter()
             .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
         {
-            if count >= 2 { ctx.try_assign(op, LuauOpcode::DupTable as u8); }
+            if count >= 2 {
+                ctx.try_assign(op, LuauOpcode::DupTable as u8);
+            }
         }
     }
 }
@@ -3497,12 +3982,19 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for (i, &insn) in proto.code.iter().enumerate() {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let d = insn_d(insn) as i32;
             let target = i as i32 + d;
             // A > 0 distinguishes JumpIf/JumpIfNot from JUMP (which has A=0)
-            if a > 0 && a < proto.max_stack_size && d > 0 && target >= 0 && (target as usize) < proto.code.len() {
+            if a > 0
+                && a < proto.max_stack_size
+                && d > 0
+                && target >= 0
+                && (target as usize) < proto.code.len()
+            {
                 *candidates.entry(op).or_insert(0) += 1;
             }
 
@@ -3562,15 +4054,20 @@ fn detect_conditional_jumps(chunk: &Chunk, ctx: &mut DetectCtx) {
     // MUST live inside `detect_conditional_jumps` itself.
     let cj_freq_cap: u32 = std::cmp::max(20u32, ctx.total_insns / 20);
     candidates.retain(|op, _| ctx.freq[*op as usize] <= cj_freq_cap);
-    let mut sorted: Vec<_> = candidates.iter()
+    let mut sorted: Vec<_> = candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .collect();
     // Deterministic: byte ascending when counts tie (sorted holds &(&u8, &usize)).
     sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     if sorted.len() >= 2 {
         // Force — conditional jump pattern (A>0, forward target) is reliable
-        if *sorted[0].1 >= 5 { ctx.try_assign_force(*sorted[0].0, LuauOpcode::JumpIfNot as u8); }
-        if *sorted[1].1 >= 3 { ctx.try_assign_force(*sorted[1].0, LuauOpcode::JumpIf as u8); }
+        if *sorted[0].1 >= 5 {
+            ctx.try_assign_force(*sorted[0].0, LuauOpcode::JumpIfNot as u8);
+        }
+        if *sorted[1].1 >= 3 {
+            ctx.try_assign_force(*sorted[1].0, LuauOpcode::JumpIf as u8);
+        }
     } else if sorted.len() == 1 {
         // Only one candidate — try as JumpIfNot first (more common), fallback to JumpIf
         if *sorted[0].1 >= 3 {
@@ -3595,7 +4092,9 @@ fn detect_upvalue_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let b = insn_b(insn);
             let c = insn_c(insn);
             if c == 0 && insn_a(insn) < proto.max_stack_size {
@@ -3610,11 +4109,16 @@ fn detect_upvalue_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // The real GETUPVAL/SETUPVAL should have HIGH upval_hits and LOW non_upval_hits
     // Unary ops have hits in BOTH upval and non-upval protos
-    let mut candidates: Vec<(u8, usize, f64)> = upval_hits.iter()
+    let mut candidates: Vec<(u8, usize, f64)> = upval_hits
+        .iter()
         .filter(|(&op, &count)| !ctx.is_mapped(op) && count >= 3)
         .map(|(&op, &count)| {
             let non_hits = *non_upval_hits.get(&op).unwrap_or(&0);
-            let ratio = if non_hits == 0 { count as f64 } else { count as f64 / non_hits as f64 };
+            let ratio = if non_hits == 0 {
+                count as f64
+            } else {
+                count as f64 / non_hits as f64
+            };
             (op, count, ratio)
         })
         .filter(|(_, _, ratio)| *ratio >= 2.0) // Must be at least 2x more common in upval protos
@@ -3622,10 +4126,52 @@ fn detect_upvalue_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Sort by total hits, byte ascending as deterministic tiebreak.
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if candidates.len() >= 2 {
-        if candidates[0].1 >= 5 { ctx.try_assign(candidates[0].0, LuauOpcode::GetUpval as u8); }
-        if candidates[1].1 >= 3 { ctx.try_assign(candidates[1].0, LuauOpcode::SetUpval as u8); }
-    } else if candidates.len() == 1 && candidates[0].1 >= 5 {
+    if candidates.len() >= 2 && candidates[0].1 >= 5 && candidates[1].1 >= 3 {
+        // GETUPVAL and SETUPVAL are operand-identical (A=reg, B=upval, C=0), so
+        // frequency alone cannot tell a read from a write. Pooling the frequency
+        // guess across a corpus can land backwards for a byte (rc_0098: an
+        // upvalue READ decoded as SETUPVAL, so the register was never assigned
+        // and `v4`/`v5` came out undefined). Disambiguate by DATA FLOW instead:
+        // GETUPVAL DEFINES its A register (some later instruction reads it),
+        // while SETUPVAL USES its A register (some earlier instruction defined
+        // it). Score each candidate used-after minus defined-before; the higher
+        // score is GETUPVAL. This is ground truth, not a heuristic.
+        let get_score = |op: u8| -> i64 {
+            let mut score: i64 = 0;
+            for proto in &chunk.protos {
+                let code = &proto.code;
+                for i in 0..code.len() {
+                    if insn_op(code[i]) != op {
+                        continue;
+                    }
+                    let ra = insn_a(code[i]);
+                    let hi = (i + 3).min(code.len().saturating_sub(1));
+                    for j in (i + 1)..=hi {
+                        let n = code[j];
+                        if insn_a(n) == ra || insn_b(n) == ra || insn_c(n) == ra {
+                            score += 1;
+                            break;
+                        }
+                    }
+                    for j in i.saturating_sub(3)..i {
+                        if insn_a(code[j]) == ra {
+                            score -= 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            score
+        };
+        let (a, b) = (candidates[0].0, candidates[1].0);
+        let (get_byte, set_byte) = if get_score(a) >= get_score(b) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        ctx.try_assign(get_byte, LuauOpcode::GetUpval as u8);
+        ctx.try_assign(set_byte, LuauOpcode::SetUpval as u8);
+    } else if !candidates.is_empty() && candidates[0].1 >= 5 {
         ctx.try_assign(candidates[0].0, LuauOpcode::GetUpval as u8);
     }
 }
@@ -3667,7 +4213,11 @@ fn detect_global_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
             let mapped = ctx.map[op as usize];
             if mapped != 255 {
                 let standard_op = LuauOpcode::from_u8(mapped);
-                if standard_op.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                if standard_op.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             let aux = code[i + 1];
@@ -3734,15 +4284,20 @@ fn detect_global_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
                 }
                 let entry = candidates.entry(op).or_insert((0, 0, 0));
                 entry.0 += 1;
-                if newtable_like { entry.1 += 1; }
-                if call_like { entry.2 += 1; }
+                if newtable_like {
+                    entry.1 += 1;
+                }
+                if call_like {
+                    entry.2 += 1;
+                }
             }
             i += 1;
         }
     }
     // If NEWTABLE is already assigned, exclude that byte explicitly.
     // Score each candidate: prefer those with HIGH call-like hits and LOW newtable-like hits.
-    let mut sorted: Vec<_> = candidates.iter()
+    let mut sorted: Vec<_> = candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .filter(|(&op, _)| Some(op) != newtable_op)
         .filter(|(_, (_total, newtable_like, call_like))| {
@@ -3754,14 +4309,18 @@ fn detect_global_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     sorted.sort_by(|a, b| {
         let ((_ia, (_ta, _na, ca)), (_ib, (_tb, _nb, cb))) = (a, b);
         cb.cmp(ca)
-            .then_with(|| b.1.0.cmp(&a.1.0))
+            .then_with(|| b.1 .0.cmp(&a.1 .0))
             .then_with(|| a.0.cmp(b.0))
     });
     // The two most frequent are likely GETGLOBAL (more common) and SETGLOBAL
     if sorted.len() >= 2 {
-        if sorted[0].1.0 >= 5 { ctx.try_assign(*sorted[0].0, LuauOpcode::GetGlobal as u8); }
-        if sorted[1].1.0 >= 3 { ctx.try_assign(*sorted[1].0, LuauOpcode::SetGlobal as u8); }
-    } else if sorted.len() == 1 && sorted[0].1.0 >= 5 {
+        if sorted[0].1 .0 >= 5 {
+            ctx.try_assign(*sorted[0].0, LuauOpcode::GetGlobal as u8);
+        }
+        if sorted[1].1 .0 >= 3 {
+            ctx.try_assign(*sorted[1].0, LuauOpcode::SetGlobal as u8);
+        }
+    } else if sorted.len() == 1 && sorted[0].1 .0 >= 5 {
         ctx.try_assign(*sorted[0].0, LuauOpcode::GetGlobal as u8);
     }
 }
@@ -3781,25 +4340,30 @@ fn detect_fastcall1(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len() {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize; // builtin id
-            let b = insn_b(insn);           // arg register
+            let b = insn_b(insn); // arg register
             let c = insn_c(insn) as usize; // jump offset to skip to CALL
-            // FASTCALL1: A=builtin (0-112), B=arg register (<maxstack), C=jump offset>0
+                                           // FASTCALL1: A=builtin (0-112), B=arg register (<maxstack), C=jump offset>0
             if a <= 112 && c > 0 && (b as u8) < proto.max_stack_size {
                 // The CALL should be at pc + c + 1
                 let call_pc = i + c + 1;
                 if call_pc < proto.code.len() && insn_op(proto.code[call_pc]) == call_shuffled {
                     let entry = candidates.entry(op).or_insert((0, 0));
                     entry.0 += 1;
-                    if b > 0 { entry.1 += 1; }
+                    if b > 0 {
+                        entry.1 += 1;
+                    }
                 }
             }
         }
     }
     // Prefer the candidate that has the most B>0 instances (distinguishes from FASTCALL
     // which always has B=0). Fall back to total count if B>0 counts are tied.
-    if let Some((&op, &(total, b_nonzero))) = candidates.iter()
+    if let Some((&op, &(total, b_nonzero))) = candidates
+        .iter()
         .filter(|(_, &(total, _))| total >= 2)
         .max_by(|a, b| {
             let (at, ab) = a.1;
@@ -3827,7 +4391,9 @@ fn detect_fastcall2(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len().saturating_sub(1) {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
@@ -3835,9 +4401,8 @@ fn detect_fastcall2(chunk: &Chunk, ctx: &mut DetectCtx) {
             // FASTCALL2: A=builtin (<=127), B=arg1 reg (<maxstack), C=jump>0
             // AUX = arg2 register (low byte < maxstack, and the full AUX should be small
             // since high bytes should be 0 for a simple register index)
-            if a <= 127 && b < ms && c > 0
-                && (aux & 0xFF) < (ms as u32)
-                && (aux >> 8) == 0  // AUX should be just a register index, no high bits
+            if a <= 127 && b < ms && c > 0 && (aux & 0xFF) < (ms as u32) && (aux >> 8) == 0
+            // AUX should be just a register index, no high bits
             {
                 // CALL should be at pc + c + 1
                 let call_pc = i + c + 1;
@@ -3847,10 +4412,13 @@ fn detect_fastcall2(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 2 { ctx.try_assign(op, LuauOpcode::FastCall2 as u8); }
+        if count >= 2 {
+            ctx.try_assign(op, LuauOpcode::FastCall2 as u8);
+        }
     }
 }
 
@@ -3920,7 +4488,11 @@ fn detect_jump_unconditional_forward(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(insn);
             if ctx.is_mapped(op) {
                 let std_op = LuauOpcode::from_u8(ctx.map[op as usize]);
-                if std_op.has_aux() && i + 1 < n { i += 2; } else { i += 1; }
+                if std_op.has_aux() && i + 1 < n {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             seen[op as usize] = true;
@@ -3988,10 +4560,18 @@ fn detect_closeupvals_ref_scope(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Which protos create a closure that captures something by reference?
-    let has_capturing_child: Vec<bool> = chunk.protos.iter()
-        .map(|p| p.child_protos.iter().any(|&c| {
-            chunk.protos.get(c as usize).map(|cp| cp.num_upvalues > 0).unwrap_or(false)
-        }))
+    let has_capturing_child: Vec<bool> = chunk
+        .protos
+        .iter()
+        .map(|p| {
+            p.child_protos.iter().any(|&c| {
+                chunk
+                    .protos
+                    .get(c as usize)
+                    .map(|cp| cp.num_upvalues > 0)
+                    .unwrap_or(false)
+            })
+        })
         .collect();
 
     // byte -> (all occurrences pass encoding+scope purity, has an anchored site)
@@ -4009,7 +4589,11 @@ fn detect_closeupvals_ref_scope(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(insn);
             if ctx.is_mapped(op) {
                 let std_op = LuauOpcode::from_u8(ctx.map[op as usize]);
-                if std_op.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                if std_op.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             seen[op as usize] = true;
@@ -4055,12 +4639,12 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     #[derive(Default)]
     struct Cand {
-        total: usize,              // raw count of instructions matching shape
-        with_fills: usize,         // number of candidate sites with ≥1 fill
-        total_fills: usize,        // sum of fills across all sites
-        nonempty_hints: usize,     // sites where b>0 or aux>0
-        strict_hint_sites: usize,  // sites where b>0 (b=log2 hash hint — "real" hint)
-        proto_start: usize,        // sites where pc<=1 (proto-start module pattern)
+        total: usize,                // raw count of instructions matching shape
+        with_fills: usize,           // number of candidate sites with ≥1 fill
+        total_fills: usize,          // sum of fills across all sites
+        nonempty_hints: usize,       // sites where b>0 or aux>0
+        strict_hint_sites: usize,    // sites where b>0 (b=log2 hash hint — "real" hint)
+        proto_start: usize,          // sites where pc<=1 (proto-start module pattern)
         first_in_proto_sites: usize, // sites that are the first unmapped candidate in their proto
         distinct_protos: std::collections::HashSet<usize>,
     }
@@ -4082,7 +4666,11 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
             if mapped != 255 {
                 // Skip AUX for mapped ops (AUX-aware walk).
                 let std_op = LuauOpcode::from_u8(mapped);
-                if std_op.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                if std_op.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             let a = insn_a(insn);
@@ -4107,9 +4695,15 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
             let entry = candidates.entry(op).or_default();
             entry.total += 1;
             entry.distinct_protos.insert(pi);
-            if b > 0 || aux > 0 { entry.nonempty_hints += 1; }
-            if b > 0 { entry.strict_hint_sites += 1; }
-            if i <= 1 { entry.proto_start += 1; }
+            if b > 0 || aux > 0 {
+                entry.nonempty_hints += 1;
+            }
+            if b > 0 {
+                entry.strict_hint_sites += 1;
+            }
+            if i <= 1 {
+                entry.proto_start += 1;
+            }
             if !first_candidate_seen {
                 entry.first_in_proto_sites += 1;
                 first_candidate_seen = true;
@@ -4140,11 +4734,17 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
                 };
                 if table_reg_matches {
                     fills_here += 1;
-                    if fills_here >= 32 { break; }
+                    if fills_here >= 32 {
+                        break;
+                    }
                 }
                 if fmapped != 255 {
                     let s = LuauOpcode::from_u8(fmapped);
-                    if s.has_aux() && j + 1 < code.len() { j += 2; } else { j += 1; }
+                    if s.has_aux() && j + 1 < code.len() {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
                 } else {
                     j += 1;
                 }
@@ -4181,7 +4781,8 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
             + c.proto_start * 5
     };
 
-    let mut ranked: Vec<(u8, usize, &Cand)> = candidates.iter()
+    let mut ranked: Vec<(u8, usize, &Cand)> = candidates
+        .iter()
         .filter(|(&op, c)| !ctx.is_mapped(op) && c.with_fills >= 1)
         .map(|(&op, c)| (op, score_fn(c), c))
         .collect();
@@ -4225,18 +4826,24 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
         let distinct = c.distinct_protos.len();
         let path_a = c.with_fills >= 1 && distinct >= 3;
         let path_b = distinct >= 8 && c.total >= 10 && c.with_fills >= 1;
-        let path_c = c.first_in_proto_sites >= 1 && c.strict_hint_sites >= 1
-            && c.with_fills >= 1 && c.total_fills >= 3;
+        let path_c = c.first_in_proto_sites >= 1
+            && c.strict_hint_sites >= 1
+            && c.with_fills >= 1
+            && c.total_fills >= 3;
         path_a || path_b || path_c
     };
 
-    let passers: Vec<(u8, usize, &Cand)> = ranked.iter()
+    let passers: Vec<(u8, usize, &Cand)> = ranked
+        .iter()
         .filter(|&&(_, _, c)| passes_any_path(c))
         .copied()
         .collect();
 
     if let Some(&(op, score, _cand)) = passers.first() {
-        let clear_margin = passers.get(1).map(|&(_, s, _)| score >= s * 2).unwrap_or(true);
+        let clear_margin = passers
+            .get(1)
+            .map(|&(_, s, _)| score >= s * 2)
+            .unwrap_or(true);
 
         // Cross-check: verify this byte never appears as an AD backward jump
         // (signature of JumpBack/ForGLoop/ForNLoop). A real NEWTABLE always has
@@ -4262,7 +4869,11 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
                 let mapped = ctx.map[insn_op(insn) as usize];
                 if mapped != 255 {
                     let s = LuauOpcode::from_u8(mapped);
-                    if s.has_aux() && i + 1 < proto.code.len() { i += 2; } else { i += 1; }
+                    if s.has_aux() && i + 1 < proto.code.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
                 if insn_op(insn) == op {
@@ -4274,7 +4885,9 @@ fn detect_newtable(chunk: &Chunk, ctx: &mut DetectCtx) {
                     // are excluded. Real NEWTABLE candidates have D = b*256 ≥ 0.
                     if c == 0 && b <= 15 && (a as usize) < proto.max_stack_size as usize {
                         let d = insn_d(insn) as i32;
-                        if d < 0 { backward_jumps += 1; }
+                        if d < 0 {
+                            backward_jumps += 1;
+                        }
                     }
                 }
                 i += 1;
@@ -4298,7 +4911,9 @@ fn detect_setlist(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len().saturating_sub(1) {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let aux = proto.code[i + 1];
@@ -4322,10 +4937,13 @@ fn detect_setlist(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 2 { ctx.try_assign(op, LuauOpcode::SetList as u8); }
+        if count >= 2 {
+            ctx.try_assign(op, LuauOpcode::SetList as u8);
+        }
     }
 }
 
@@ -4374,8 +4992,12 @@ fn detect_gettablen_read_run(chunk: &Chunk, ctx: &mut DetectCtx) {
             let insn = proto.code[i];
             let next = proto.code[i + 1];
             let op = insn_op(insn);
-            if insn_op(next) != op { continue; }
-            if insn_b(insn) != insn_b(next) || insn_c(insn) == insn_c(next) { continue; }
+            if insn_op(next) != op {
+                continue;
+            }
+            if insn_b(insn) != insn_b(next) || insn_c(insn) == insn_c(next) {
+                continue;
+            }
             if insn_a(insn) >= proto.max_stack_size
                 || insn_b(insn) >= proto.max_stack_size
                 || insn_a(next) >= proto.max_stack_size
@@ -4410,7 +5032,9 @@ fn detect_gettablen_settablen(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -4425,7 +5049,9 @@ fn detect_gettablen_settablen(chunk: &Chunk, ctx: &mut DetectCtx) {
     // in the small range. Calculate how concentrated C values are.
     let mut filtered: Vec<(u8, usize)> = Vec::new();
     for (&op, &count) in &candidates {
-        if ctx.is_mapped(op) || count < 5 { continue; }
+        if ctx.is_mapped(op) || count < 5 {
+            continue;
+        }
         let mut small_c = 0usize;
         let mut total = 0usize;
         // Reduction-chain detection: if many instances of this op form a pattern
@@ -4487,7 +5113,9 @@ fn detect_gettable_settable(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Need GETTABLEKS/SETTABLEKS already mapped to distinguish
     let gettableks = ctx.find_shuffled(LuauOpcode::GetTableKS as u8);
     let settableks = ctx.find_shuffled(LuauOpcode::SetTableKS as u8);
-    if gettableks.is_none() && settableks.is_none() { return; }
+    if gettableks.is_none() && settableks.is_none() {
+        return;
+    }
 
     // Track (total, c_zero_count) per candidate so we can exclude LENGTH-shaped
     // candidates whose 100%-c==0 distribution gives them away. GETTABLE/SETTABLE
@@ -4498,7 +5126,9 @@ fn detect_gettable_settable(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -4510,7 +5140,9 @@ fn detect_gettable_settable(chunk: &Chunk, ctx: &mut DetectCtx) {
                 if a != b && b != c {
                     let entry = candidates.entry(op).or_insert((0, 0));
                     entry.0 += 1;
-                    if c == 0 { entry.1 += 1; }
+                    if c == 0 {
+                        entry.1 += 1;
+                    }
                 }
             }
         }
@@ -4518,8 +5150,13 @@ fn detect_gettable_settable(chunk: &Chunk, ctx: &mut DetectCtx) {
     // GETTABLE/SETTABLE are less common than GETTABLEKS/SETTABLEKS — cap frequency.
     // EXCLUDE candidates with 100% c==0 (LENGTH signature) and also candidates
     // where c==0 is ≥ 80% of hits (likely LENGTH / NOT / MINUS).
-    let max_table_freq = if ctx.total_insns > 100 { (ctx.total_insns / 10) as usize } else { usize::MAX };
-    let mut sorted: Vec<_> = candidates.iter()
+    let max_table_freq = if ctx.total_insns > 100 {
+        (ctx.total_insns / 10) as usize
+    } else {
+        usize::MAX
+    };
+    let mut sorted: Vec<_> = candidates
+        .iter()
         .filter(|(&op, &(total, c_zero))| {
             !ctx.is_mapped(op)
                 && total >= 5
@@ -4601,9 +5238,12 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
             // This rules out the case where "AUX" is actually the next instruction
             // (whose upper bits would be nonzero almost always).
             let target_pc = i as i32 + d + 1;
-            if a < proto.max_stack_size && d != 0
-                && target_pc >= 0 && (target_pc as usize) < proto.code.len()
-                && aux < ms  // full word < max_stack → upper bits zero AND value is a register
+            if a < proto.max_stack_size
+                && d != 0
+                && target_pc >= 0
+                && (target_pc as usize) < proto.code.len()
+                && aux < ms
+            // full word < max_stack → upper bits zero AND value is a register
             {
                 if aux == a as u32 {
                     *self_cmp.entry(op).or_insert(0) += 1;
@@ -4631,8 +5271,10 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
                     let w3 = proto.code[i + 3];
                     if insn_op(w2) == insn_op(w3)
                         && insn_a(w2) == insn_a(w3)
-                        && insn_b(w2) == 0 && insn_c(w2) == 1
-                        && insn_b(w3) == 1 && insn_c(w3) == 0
+                        && insn_b(w2) == 0
+                        && insn_c(w2) == 1
+                        && insn_b(w3) == 1
+                        && insn_c(w3) == 0
                     {
                         *bool_mat.entry(op).or_insert(0) += 1;
                     }
@@ -4674,7 +5316,11 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
     // Comparison jumps are individually uncommon — cap at 5% of total instructions each
-    let max_cmp_freq = if ctx.total_insns > 100 { (ctx.total_insns / 20) as usize } else { usize::MAX };
+    let max_cmp_freq = if ctx.total_insns > 100 {
+        (ctx.total_insns / 20) as usize
+    } else {
+        usize::MAX
+    };
     // count >= 1 (not 2): the strict AUX filter above is strong enough that even a single
     // hit is meaningful. Comparison jumps like `<=` may legitimately appear only once or
     // twice in a small chunk, and the previous threshold was losing them.
@@ -4687,9 +5333,12 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     // matches beat the real JumpIfEq byte's 1 real match on tiebreak. Require
     // ≥50% purity, but only when the byte has ≥4 occurrences (small-corpus
     // single-hit bytes can legitimately be 100%-pure comparison jumps).
-    let mut sorted: Vec<_> = candidates.iter()
+    let mut sorted: Vec<_> = candidates
+        .iter()
         .filter(|(&op, &count)| {
-            if ctx.is_mapped(op) || count < 1 || count > max_cmp_freq { return false; }
+            if ctx.is_mapped(op) || count < 1 || count > max_cmp_freq {
+                return false;
+            }
             let freq = ctx.freq[op as usize] as usize;
             freq < 4 || count * 2 >= freq
         })
@@ -4712,17 +5361,22 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Bytes with such a site are jump-if-TRUE forms; bytes without are, on this
     // corpus and on real bytecode, dominated by the NOT forms the compiler emits
     // for `if` / `while` guards.
-    let (true_forms, not_forms): (Vec<u8>, Vec<u8>) = sorted.iter()
+    let (true_forms, not_forms): (Vec<u8>, Vec<u8>) = sorted
+        .iter()
         .map(|&(op, _)| op)
         .partition(|op| bool_mat.get(op).copied().unwrap_or(0) > 0);
 
     const TRUE_FORM_ORDER: [LuauOpcode; 4] = [
-        LuauOpcode::JumpIfLT, LuauOpcode::JumpIfLE,
-        LuauOpcode::JumpIfEq, LuauOpcode::JumpIfNotEq,
+        LuauOpcode::JumpIfLT,
+        LuauOpcode::JumpIfLE,
+        LuauOpcode::JumpIfEq,
+        LuauOpcode::JumpIfNotEq,
     ];
     const NOT_FORM_ORDER: [LuauOpcode; 4] = [
-        LuauOpcode::JumpIfNotLT, LuauOpcode::JumpIfNotEq,
-        LuauOpcode::JumpIfNotLE, LuauOpcode::JumpIfEq,
+        LuauOpcode::JumpIfNotLT,
+        LuauOpcode::JumpIfNotEq,
+        LuauOpcode::JumpIfNotLE,
+        LuauOpcode::JumpIfEq,
     ];
     // Combined order for anything the split could not place. This pass is NOT
     // optional: the two lists hold four entries each, so one class can run dry
@@ -4731,9 +5385,12 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
     // branch for a NEWTABLE candidate. Consuming the same number of candidate
     // bytes as the old single list keeps that input unchanged.
     const FALLBACK_ORDER: [LuauOpcode; 6] = [
-        LuauOpcode::JumpIfNotLT, LuauOpcode::JumpIfLT,
-        LuauOpcode::JumpIfNotEq, LuauOpcode::JumpIfNotLE,
-        LuauOpcode::JumpIfEq, LuauOpcode::JumpIfLE,
+        LuauOpcode::JumpIfNotLT,
+        LuauOpcode::JumpIfLT,
+        LuauOpcode::JumpIfNotEq,
+        LuauOpcode::JumpIfNotLE,
+        LuauOpcode::JumpIfEq,
+        LuauOpcode::JumpIfLE,
     ];
 
     let mut leftovers: Vec<u8> = Vec::new();
@@ -4756,12 +5413,12 @@ fn detect_comparison_jumps_aux(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     let mut std_idx = 0usize;
     for &op in leftovers.iter() {
-        while std_idx < FALLBACK_ORDER.len()
-            && ctx.assigned[FALLBACK_ORDER[std_idx] as usize]
-        {
+        while std_idx < FALLBACK_ORDER.len() && ctx.assigned[FALLBACK_ORDER[std_idx] as usize] {
             std_idx += 1;
         }
-        if std_idx >= FALLBACK_ORDER.len() { break; }
+        if std_idx >= FALLBACK_ORDER.len() {
+            break;
+        }
         if ctx.try_assign(op, FALLBACK_ORDER[std_idx] as u8) {
             std_idx += 1;
         }
@@ -4821,7 +5478,8 @@ fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
             // VM jump target is `pc + d + 1` (pc advances past the current AD insn
             // before adding the signed D offset). Must be strictly in-bounds.
             let target_pc = i as i32 + d + 1;
-            if a >= proto.max_stack_size || d <= 0
+            if a >= proto.max_stack_size
+                || d <= 0
                 || target_pc < 0
                 || (target_pc as usize) >= proto.code.len()
             {
@@ -4844,42 +5502,57 @@ fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
             let is_num = kidx < proto.constants.len()
                 && matches!(proto.constants.get(kidx), Some(Constant::Number(_)));
             let is_bool = aux_low31 <= 1; // 0 or 1 (fits boolean)
-            let is_nil = aux_low31 == 0;   // only 0 (nil)
+            let is_nil = aux_low31 == 0; // only 0 (nil)
 
             if is_str {
                 let e = str_cand.entry(op).or_insert((0, 0));
-                e.0 += 1; e.1 += 1;
+                e.0 += 1;
+                e.1 += 1;
                 // Still count this op as a candidate in other maps (total only)
                 // so that ratio scoring works -- but do NOT add matching hits.
                 num_cand.entry(op).or_insert((0, 0)).1 += 1;
-                if is_bool { bool_cand.entry(op).or_insert((0, 0)).1 += 1; }
-                if is_nil  { nil_cand.entry(op).or_insert((0, 0)).1 += 1; }
+                if is_bool {
+                    bool_cand.entry(op).or_insert((0, 0)).1 += 1;
+                }
+                if is_nil {
+                    nil_cand.entry(op).or_insert((0, 0)).1 += 1;
+                }
             } else if is_num {
                 let e = num_cand.entry(op).or_insert((0, 0));
-                e.0 += 1; e.1 += 1;
+                e.0 += 1;
+                e.1 += 1;
                 str_cand.entry(op).or_insert((0, 0)).1 += 1;
-                if is_bool { bool_cand.entry(op).or_insert((0, 0)).1 += 1; }
-                if is_nil  { nil_cand.entry(op).or_insert((0, 0)).1 += 1; }
+                if is_bool {
+                    bool_cand.entry(op).or_insert((0, 0)).1 += 1;
+                }
+                if is_nil {
+                    nil_cand.entry(op).or_insert((0, 0)).1 += 1;
+                }
             } else if is_bool && !is_nil {
                 // aux_low31 == 1 -- only a boolean candidate, not nil
                 let e = bool_cand.entry(op).or_insert((0, 0));
-                e.0 += 1; e.1 += 1;
+                e.0 += 1;
+                e.1 += 1;
                 str_cand.entry(op).or_insert((0, 0)).1 += 1;
                 num_cand.entry(op).or_insert((0, 0)).1 += 1;
             } else if is_nil {
                 // aux_low31 == 0 -- could be nil OR bool(false)
                 // Count as both nil and bool matching hits
                 let en = nil_cand.entry(op).or_insert((0, 0));
-                en.0 += 1; en.1 += 1;
+                en.0 += 1;
+                en.1 += 1;
                 let eb = bool_cand.entry(op).or_insert((0, 0));
-                eb.0 += 1; eb.1 += 1;
+                eb.0 += 1;
+                eb.1 += 1;
                 str_cand.entry(op).or_insert((0, 0)).1 += 1;
                 num_cand.entry(op).or_insert((0, 0)).1 += 1;
             } else {
                 // AUX doesn't match any JumpXEqK* pattern -- count as total only
                 str_cand.entry(op).or_insert((0, 0)).1 += 1;
                 num_cand.entry(op).or_insert((0, 0)).1 += 1;
-                if is_bool { bool_cand.entry(op).or_insert((0, 0)).1 += 1; }
+                if is_bool {
+                    bool_cand.entry(op).or_insert((0, 0)).1 += 1;
+                }
             }
             i += 1;
         }
@@ -4887,9 +5560,13 @@ fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Score: consistency ratio weighted by volume.
     let score = |hits: usize, total: usize| -> usize {
-        if hits < 1 || total == 0 { return 0; }
+        if hits < 1 || total == 0 {
+            return 0;
+        }
         let ratio = hits * 1000 / total;
-        if ratio < 400 { return 0; } // below 40% consistency -- likely noise
+        if ratio < 400 {
+            return 0;
+        } // below 40% consistency -- likely noise
         ratio * hits // weight by both consistency and volume
     };
     // Minimum score guards against single-hit false positives: accept
@@ -4898,22 +5575,28 @@ fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
     let strong_score = |hits: usize, total: usize| -> bool { score(hits, total) >= 800 };
 
     // JumpXEqKS -- strong AUX validation (String constant): single-hit OK if score ≥ 800
-    if let Some((&op, _)) = str_cand.iter()
-        .filter(|(&op, &(hits, total))| !ctx.is_mapped(op) && hits >= 1 && strong_score(hits, total))
+    if let Some((&op, _)) = str_cand
+        .iter()
+        .filter(|(&op, &(hits, total))| {
+            !ctx.is_mapped(op) && hits >= 1 && strong_score(hits, total)
+        })
         .max_by(|a, b| {
-            let sa = score(a.1.0, a.1.1);
-            let sb = score(b.1.0, b.1.1);
+            let sa = score(a.1 .0, a.1 .1);
+            let sb = score(b.1 .0, b.1 .1);
             sa.cmp(&sb).then_with(|| b.0.cmp(a.0))
         })
     {
         ctx.try_assign(op, LuauOpcode::JumpXEqKS as u8);
     }
     // JumpXEqKN -- strong AUX validation (Number constant): single-hit OK if score ≥ 800
-    if let Some((&op, _)) = num_cand.iter()
-        .filter(|(&op, &(hits, total))| !ctx.is_mapped(op) && hits >= 1 && strong_score(hits, total))
+    if let Some((&op, _)) = num_cand
+        .iter()
+        .filter(|(&op, &(hits, total))| {
+            !ctx.is_mapped(op) && hits >= 1 && strong_score(hits, total)
+        })
         .max_by(|a, b| {
-            let sa = score(a.1.0, a.1.1);
-            let sb = score(b.1.0, b.1.1);
+            let sa = score(a.1 .0, a.1 .1);
+            let sb = score(b.1 .0, b.1 .1);
             sa.cmp(&sb).then_with(|| b.0.cmp(a.0))
         })
     {
@@ -4921,22 +5604,24 @@ fn detect_jumpxeq(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
     // JumpXEqKB -- weak AUX validation (aux_low31 <= 1 matches MANY instructions);
     // require hits >= 2 to avoid stealing common AD-format bytes.
-    if let Some((&op, _)) = bool_cand.iter()
+    if let Some((&op, _)) = bool_cand
+        .iter()
         .filter(|(&op, &(hits, _))| !ctx.is_mapped(op) && hits >= 2)
         .max_by(|a, b| {
-            let sa = score(a.1.0, a.1.1);
-            let sb = score(b.1.0, b.1.1);
+            let sa = score(a.1 .0, a.1 .1);
+            let sb = score(b.1 .0, b.1 .1);
             sa.cmp(&sb).then_with(|| b.0.cmp(a.0))
         })
     {
         ctx.try_assign(op, LuauOpcode::JumpXEqKB as u8);
     }
     // JumpXEqKNil -- weak AUX validation (aux_low31 == 0); require hits >= 2.
-    if let Some((&op, _)) = nil_cand.iter()
+    if let Some((&op, _)) = nil_cand
+        .iter()
         .filter(|(&op, &(hits, _))| !ctx.is_mapped(op) && hits >= 2)
         .max_by(|a, b| {
-            let sa = score(a.1.0, a.1.1);
-            let sb = score(b.1.0, b.1.1);
+            let sa = score(a.1 .0, a.1 .1);
+            let sb = score(b.1 .0, b.1 .1);
             sa.cmp(&sb).then_with(|| b.0.cmp(a.0))
         })
     {
@@ -4981,7 +5666,9 @@ fn detect_jumpback(chunk: &Chunk, ctx: &mut DetectCtx) {
         let code_len = proto.code.len() as i32;
         for (i, &insn) in proto.code.iter().enumerate() {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let d = insn_d(insn) as i32;
             let target = i as i32 + d + 1;
             if d < 0 && target >= 0 && target < code_len {
@@ -4993,7 +5680,9 @@ fn detect_jumpback(chunk: &Chunk, ctx: &mut DetectCtx) {
                     let count = aux & 0xFF;
                     let mid = aux & 0x7FFF_FF00;
                     count >= 1 && count <= 15 && mid == 0
-                } else { false };
+                } else {
+                    false
+                };
                 if looks_like_forgloop_aux {
                     *fg_shape.entry(op).or_insert(0) += 1;
                 } else if a == 0 {
@@ -5010,7 +5699,9 @@ fn detect_jumpback(chunk: &Chunk, ctx: &mut DetectCtx) {
     // jb-shape than fg-shape (so purely-FORGLOOP bytes are excluded).
     let mut candidates: HashMap<u8, usize> = HashMap::new();
     for (&op, &jb_count) in &jb_shape {
-        if ctx.freq[op as usize] > jb_max { continue; }
+        if ctx.freq[op as usize] > jb_max {
+            continue;
+        }
         let fg_count = fg_shape.get(&op).copied().unwrap_or(0);
         // Require jb_shape to strictly dominate fg_shape.
         if jb_count > fg_count {
@@ -5021,18 +5712,25 @@ fn detect_jumpback(chunk: &Chunk, ctx: &mut DetectCtx) {
     // still exclude bytes where fg_shape dominates (those are FORGLOOP).
     if candidates.is_empty() {
         for (&op, &total) in &any_d_neg {
-            if ctx.freq[op as usize] > jb_max { continue; }
+            if ctx.freq[op as usize] > jb_max {
+                continue;
+            }
             let fg_count = fg_shape.get(&op).copied().unwrap_or(0);
             // Strict FORGLOOP-exclusion: reject if ≥50% of hits look like FORGLOOP.
-            if fg_count * 2 >= total { continue; }
+            if fg_count * 2 >= total {
+                continue;
+            }
             candidates.insert(op, total);
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 1 { ctx.try_assign(op, LuauOpcode::JumpBack as u8); }
+        if count >= 1 {
+            ctx.try_assign(op, LuauOpcode::JumpBack as u8);
+        }
     }
 }
 
@@ -5046,7 +5744,9 @@ fn detect_loadb(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -5059,7 +5759,9 @@ fn detect_loadb(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Verify: ALL instances must have B in {0,1}
     let mut verified: Vec<(u8, usize)> = Vec::new();
     for (&op, &count) in &candidates {
-        if ctx.is_mapped(op) || count < 3 { continue; }
+        if ctx.is_mapped(op) || count < 3 {
+            continue;
+        }
         let mut all_bool = true;
         for proto in &chunk.protos {
             for &insn in &proto.code {
@@ -5068,7 +5770,9 @@ fn detect_loadb(chunk: &Chunk, ctx: &mut DetectCtx) {
                     break;
                 }
             }
-            if !all_bool { break; }
+            if !all_bool {
+                break;
+            }
         }
         if all_bool {
             verified.push((op, count));
@@ -5077,7 +5781,9 @@ fn detect_loadb(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Deterministic: byte ascending when counts tie (HashMap iteration noise).
     verified.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if let Some(&(op, count)) = verified.first() {
-        if count >= 3 { ctx.try_assign(op, LuauOpcode::LoadB as u8); }
+        if count >= 3 {
+            ctx.try_assign(op, LuauOpcode::LoadB as u8);
+        }
     }
 }
 
@@ -5097,7 +5803,9 @@ fn detect_loadn(chunk: &Chunk, ctx: &mut DetectCtx) {
     //
     // Score: negative_d_count + exceeds_constants_count + d_concentration.
     // ABC-format bytes score ~0. Real LOADN scores high.
-    let max_const_count = chunk.protos.iter()
+    let max_const_count = chunk
+        .protos
+        .iter()
         .map(|p| p.constants.len())
         .max()
         .unwrap_or(0) as i32;
@@ -5106,7 +5814,9 @@ fn detect_loadn(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             if insn_a(insn) < proto.max_stack_size {
                 *candidates.entry(op).or_insert(0) += 1;
             }
@@ -5115,7 +5825,9 @@ fn detect_loadn(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     let mut verified: Vec<(u8, usize, i32)> = Vec::new(); // (byte, count, score)
     for (&op, &count) in &candidates {
-        if ctx.is_mapped(op) || count < 5 { continue; }
+        if ctx.is_mapped(op) || count < 5 {
+            continue;
+        }
 
         let mut total = 0usize;
         let mut negative_d = 0usize;
@@ -5128,13 +5840,19 @@ fn detect_loadn(chunk: &Chunk, ctx: &mut DetectCtx) {
                 if insn_op(insn) == op {
                     total += 1;
                     let d = insn_d(insn) as i32;
-                    if d < 0 { negative_d += 1; }
-                    if d >= pc.max(max_const_count) || d < 0 { exceeds_const += 1; }
+                    if d < 0 {
+                        negative_d += 1;
+                    }
+                    if d >= pc.max(max_const_count) || d < 0 {
+                        exceeds_const += 1;
+                    }
                     *d_freq.entry(d).or_insert(0) += 1;
                 }
             }
         }
-        if total < 5 { continue; }
+        if total < 5 {
+            continue;
+        }
 
         // D-value concentration: top-3 most common D values as % of total.
         // LOADN: often 80%+ (0, 1, 2 dominate). ABC: more spread out.
@@ -5146,15 +5864,24 @@ fn detect_loadn(chunk: &Chunk, ctx: &mut DetectCtx) {
         // Score: rewards AD-format properties, penalizes ABC-format signals.
         // negative_d is the strongest signal (impossible for ABC with small stacks).
         let mut score: i32 = 0;
-        if negative_d > 0 { score += 30; }
-        if exceeds_const > 0 { score += 20; }
-        if concentration >= 50 { score += concentration / 5; }
+        if negative_d > 0 {
+            score += 30;
+        }
+        if exceeds_const > 0 {
+            score += 20;
+        }
+        if concentration >= 50 {
+            score += concentration / 5;
+        }
         // Still require small-D majority (70%+) as basic sanity check
-        let small_d = d_freq.iter()
+        let small_d = d_freq
+            .iter()
             .filter(|(&d, _)| d >= -1000 && d <= 10000)
             .map(|(_, &c)| c)
             .sum::<usize>();
-        if small_d * 100 / total < 70 { continue; }
+        if small_d * 100 / total < 70 {
+            continue;
+        }
 
         score += (count as i32).min(200); // frequency bonus, capped
 
@@ -5162,9 +5889,11 @@ fn detect_loadn(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Sort by score descending, then count, then byte for determinism.
-    verified.sort_by(|a, b| b.2.cmp(&a.2)
-        .then_with(|| b.1.cmp(&a.1))
-        .then_with(|| a.0.cmp(&b.0)));
+    verified.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     if let Some(&(op, _, _)) = verified.first() {
         ctx.try_assign(op, LuauOpcode::LoadN as u8);
     }
@@ -5176,7 +5905,9 @@ fn detect_loadnil(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -5189,7 +5920,9 @@ fn detect_loadnil(chunk: &Chunk, ctx: &mut DetectCtx) {
     // LOADNIL should have ALL instances with B=0, C=0
     let mut verified: Vec<(u8, usize)> = Vec::new();
     for (&op, &count) in &candidates {
-        if ctx.is_mapped(op) || count < 2 { continue; }
+        if ctx.is_mapped(op) || count < 2 {
+            continue;
+        }
         let mut all_zero = true;
         for proto in &chunk.protos {
             for &insn in &proto.code {
@@ -5198,7 +5931,9 @@ fn detect_loadnil(chunk: &Chunk, ctx: &mut DetectCtx) {
                     break;
                 }
             }
-            if !all_zero { break; }
+            if !all_zero {
+                break;
+            }
         }
         if all_zero {
             verified.push((op, count));
@@ -5239,7 +5974,9 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -5249,10 +5986,17 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
             if a < proto.max_stack_size && b < proto.max_stack_size {
                 *totals.entry(op).or_insert(0) += 1;
-                if c != 0 { all_c_zero.insert(op, false); }
-                else { all_c_zero.entry(op).or_insert(true); }
-                if a != b { *a_ne_b_counts.entry(op).or_insert(0) += 1; }
-                if proto.num_upvalues == 0 { *in_no_upval.entry(op).or_insert(0) += 1; }
+                if c != 0 {
+                    all_c_zero.insert(op, false);
+                } else {
+                    all_c_zero.entry(op).or_insert(true);
+                }
+                if a != b {
+                    *a_ne_b_counts.entry(op).or_insert(0) += 1;
+                }
+                if proto.num_upvalues == 0 {
+                    *in_no_upval.entry(op).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -5263,13 +6007,23 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
     // — common; MOVE is absent from 7 of the 47 canonical corpus programs — a
     // lone LOADK would otherwise be force-labelled MOVE and the real LOADK left
     // homeless. Require at least two occurrences before claiming the byte.
-    let min_count: usize = if ctx.total_insns > 1000 { 10 } else if ctx.total_insns > 100 { 3 } else { 2 };
+    let min_count: usize = if ctx.total_insns > 1000 {
+        10
+    } else if ctx.total_insns > 100 {
+        3
+    } else {
+        2
+    };
 
     // Filter: must have ALL instances C=0, meet minimum count
     let mut verified: Vec<(u8, usize, f64)> = Vec::new(); // (op, total, score)
     for (&op, &total) in &totals {
-        if ctx.is_mapped(op) || total < min_count { continue; }
-        if all_c_zero.get(&op) != Some(&true) { continue; }
+        if ctx.is_mapped(op) || total < min_count {
+            continue;
+        }
+        if all_c_zero.get(&op) != Some(&true) {
+            continue;
+        }
 
         // Operand-shape purity gate.
         //
@@ -5292,7 +6046,9 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
         // 5% slack absorbs AUX words that happen to carry this byte value.
         let all_seen = seen.get(&op).copied().unwrap_or(0);
         let shaped = move_shape.get(&op).copied().unwrap_or(0);
-        if shaped * 20 < all_seen * 19 { continue; }
+        if shaped * 20 < all_seen * 19 {
+            continue;
+        }
 
         // Score the candidate: MOVE should be high-frequency AND appear in non-upval protos
         let mut score = total as f64;
@@ -5405,7 +6161,10 @@ fn detect_move(chunk: &Chunk, ctx: &mut DetectCtx) {
 /// On the real module it fires once and reproduces the existing map byte for byte.
 fn detect_same_register_arith_k_ladder(chunk: &Chunk, ctx: &mut DetectCtx) {
     const LADDER: [LuauOpcode; 4] = [
-        LuauOpcode::AddK, LuauOpcode::SubK, LuauOpcode::MulK, LuauOpcode::DivK,
+        LuauOpcode::AddK,
+        LuauOpcode::SubK,
+        LuauOpcode::MulK,
+        LuauOpcode::DivK,
     ];
     const MIN_RUN: usize = 4;
     // All-or-nothing: a misaligned ladder would shift every label by one, so only
@@ -5419,8 +6178,10 @@ fn detect_same_register_arith_k_ladder(chunk: &Chunk, ctx: &mut DetectCtx) {
             insn_a(word) == r
                 && insn_b(word) == r
                 && r < proto.max_stack_size
-                && matches!(proto.constants.get(insn_c(word) as usize),
-                            Some(Constant::Number(_)))
+                && matches!(
+                    proto.constants.get(insn_c(word) as usize),
+                    Some(Constant::Number(_))
+                )
         };
         let mut i = 0usize;
         while i < code.len() {
@@ -5431,10 +6192,7 @@ fn detect_same_register_arith_k_ladder(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
             let mut run: Vec<u8> = vec![insn_op(code[i])];
             let mut j = i + 1;
-            while j < code.len()
-                && shaped(code[j], r)
-                && !run.contains(&insn_op(code[j]))
-            {
+            while j < code.len() && shaped(code[j], r) && !run.contains(&insn_op(code[j])) {
                 run.push(insn_op(code[j]));
                 j += 1;
             }
@@ -5497,19 +6255,29 @@ fn detect_arith_sequence(chunk: &Chunk, ctx: &mut DetectCtx) {
 
                 // Monotonic A (exact +1 per step)
                 let expected_a = a_i.checked_add((j - i) as u8);
-                if expected_a.map_or(true, |e| a_j != e) { break; }
+                if expected_a.map_or(true, |e| a_j != e) {
+                    break;
+                }
                 // Same B
-                if b_j != b_i { break; }
+                if b_j != b_i {
+                    break;
+                }
                 // Must have valid A/B registers
-                if a_j >= proto.max_stack_size || b_j >= proto.max_stack_size { break; }
+                if a_j >= proto.max_stack_size || b_j >= proto.max_stack_size {
+                    break;
+                }
                 // Unique byte (detector relies on distinct arith ops)
-                if seq_ops.contains(&op_j) { break; }
+                if seq_ops.contains(&op_j) {
+                    break;
+                }
                 // Don't include bytes already mapped to NON-arith standard ops
                 if ctx.is_mapped(op_j) {
                     let std_op = ctx.map[op_j as usize];
                     let is_reg_arith = reg_arith_ops.contains(&std_op);
                     let is_k_arith = k_arith_ops.contains(&std_op);
-                    if !is_reg_arith && !is_k_arith { break; }
+                    if !is_reg_arith && !is_k_arith {
+                        break;
+                    }
                 }
 
                 seq_ops.push(op_j);
@@ -5543,7 +6311,11 @@ fn detect_arith_sequence(chunk: &Chunk, ctx: &mut DetectCtx) {
                 continue;
             }
 
-            let ops: &[u8] = if is_reg_seq { &reg_arith_ops } else { &k_arith_ops };
+            let ops: &[u8] = if is_reg_seq {
+                &reg_arith_ops
+            } else {
+                &k_arith_ops
+            };
 
             // Find an anchor: a byte already mapped to an op in our target set
             let mut anchor_offset: Option<isize> = None;
@@ -5572,10 +6344,16 @@ fn detect_arith_sequence(chunk: &Chunk, ctx: &mut DetectCtx) {
             let mut assigned_any = false;
             for (k, &byte) in seq_ops.iter().enumerate() {
                 let op_idx = base + k as isize;
-                if op_idx < 0 || (op_idx as usize) >= ops.len() { continue; }
+                if op_idx < 0 || (op_idx as usize) >= ops.len() {
+                    continue;
+                }
                 let standard = ops[op_idx as usize];
-                if ctx.is_mapped(byte) { continue; }
-                if ctx.assigned[standard as usize] { continue; }
+                if ctx.is_mapped(byte) {
+                    continue;
+                }
+                if ctx.assigned[standard as usize] {
+                    continue;
+                }
                 if ctx.try_assign(byte, standard) {
                     assigned_any = true;
                 }
@@ -5596,13 +6374,17 @@ fn detect_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
             // Arithmetic: all three fields are registers, C > 0 (not MOVE)
             // This constraint ensures we don't match MOVE (which has C=0)
-            if a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
+            if a < proto.max_stack_size
+                && b < proto.max_stack_size
+                && c < proto.max_stack_size
                 && c > 0
             {
                 *candidates.entry(op).or_insert(0) += 1;
@@ -5612,10 +6394,14 @@ fn detect_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Arithmetic ops are individually uncommon — each typically < 5% of instructions.
     // Filter out candidates with suspiciously high frequency (likely CALL, GETTABLE, etc.)
     // Be stricter: 3% instead of 10% to avoid false positives
-    let max_arith_freq = if ctx.total_insns > 100 { ctx.total_insns / 30 } else { u32::MAX };
-    let mut sorted: Vec<_> = candidates.iter()
-        .filter(|(&op, &count)| !ctx.is_mapped(op) && count >= 3
-            && (count as u32) < max_arith_freq)
+    let max_arith_freq = if ctx.total_insns > 100 {
+        ctx.total_insns / 30
+    } else {
+        u32::MAX
+    };
+    let mut sorted: Vec<_> = candidates
+        .iter()
+        .filter(|(&op, &count)| !ctx.is_mapped(op) && count >= 3 && (count as u32) < max_arith_freq)
         .map(|(&op, &count)| (op, count))
         .collect();
     // Deterministic: byte ascending when counts tie (HashMap iteration noise).
@@ -5624,15 +6410,21 @@ fn detect_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Assign in frequency order: ADD, SUB, MUL, DIV, MOD, POW
     // Skip standard opcodes that are already assigned
     let arith_ops = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow,
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
     ];
     let mut std_idx = 0;
     for &(op, _) in sorted.iter() {
         while std_idx < arith_ops.len() && ctx.assigned[arith_ops[std_idx] as usize] {
             std_idx += 1;
         }
-        if std_idx >= arith_ops.len() { break; }
+        if std_idx >= arith_ops.len() {
+            break;
+        }
         if ctx.try_assign(op, arith_ops[std_idx] as u8) {
             std_idx += 1;
         }
@@ -5674,7 +6466,11 @@ fn detect_modk_parity_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(code[i]);
             if ctx.is_mapped(op) {
                 let std_op = LuauOpcode::from_u8(ctx.map[op as usize]);
-                if std_op.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                if std_op.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             sites.entry(op).or_default().push((proto_idx, i));
@@ -5684,8 +6480,9 @@ fn detect_modk_parity_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     let divisor_at = |proto: &Proto, insn: u32| -> Option<f64> {
         match proto.constants.get(insn_c(insn) as usize) {
-            Some(Constant::Number(v))
-                if v.is_finite() && v.fract() == 0.0 && v.abs() >= 2.0 => Some(v.abs()),
+            Some(Constant::Number(v)) if v.is_finite() && v.fract() == 0.0 && v.abs() >= 2.0 => {
+                Some(v.abs())
+            }
             _ => None,
         }
     };
@@ -5709,29 +6506,46 @@ fn detect_modk_parity_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
         for &(pi, i) in positions {
             let proto = &chunk.protos[pi];
             let code = &proto.code;
-            if i + 2 >= code.len() { continue; }
+            if i + 2 >= code.len() {
+                continue;
+            }
             let insn = code[i];
             let cmp = code[i + 1];
-            if insn_a(cmp) != insn_a(insn) { continue; }
+            if insn_a(cmp) != insn_a(insn) {
+                continue;
+            }
             let d = insn_d(cmp);
-            if d <= 0 { continue; }
-            if i + 2 + d as usize > code.len() { continue; }
-            let divisor = match divisor_at(proto, insn) { Some(v) => v, None => continue };
+            if d <= 0 {
+                continue;
+            }
+            if i + 2 + d as usize > code.len() {
+                continue;
+            }
+            let divisor = match divisor_at(proto, insn) {
+                Some(v) => v,
+                None => continue,
+            };
             let kidx = (code[i + 2] & 0x00FF_FFFF) as usize;
             let comparand = match proto.constants.get(kidx) {
                 Some(Constant::Number(v)) if v.is_finite() => *v,
                 _ => continue,
             };
-            if !(comparand >= 0.0 && comparand < divisor) { continue; }
+            if !(comparand >= 0.0 && comparand < divisor) {
+                continue;
+            }
             let y = insn_op(cmp);
-            if ctx.is_mapped(y) || y == x { continue; }
+            if ctx.is_mapped(y) || y == x {
+                continue;
+            }
             // C3: the compare byte must behave like a constant-comparing jump
             // across the whole chunk, not just at this one site.
             let mut total = 0usize;
             let mut number_aux = 0usize;
             for other in &chunk.protos {
                 for (j, &w) in other.code.iter().enumerate() {
-                    if insn_op(w) != y || j + 1 >= other.code.len() { continue; }
+                    if insn_op(w) != y || j + 1 >= other.code.len() {
+                        continue;
+                    }
                     total += 1;
                     let ki = (other.code[j + 1] & 0x00FF_FFFF) as usize;
                     if let Some(Constant::Number(_)) = other.constants.get(ki) {
@@ -5739,7 +6553,9 @@ fn detect_modk_parity_pair(chunk: &Chunk, ctx: &mut DetectCtx) {
                     }
                 }
             }
-            if total == 0 || number_aux * 100 < total * 80 { continue; }
+            if total == 0 || number_aux * 100 < total * 80 {
+                continue;
+            }
             pairs.push((x, y));
             break;
         }
@@ -5782,7 +6598,11 @@ fn detect_arithmetic_k(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(insn);
             if ctx.is_mapped(op) {
                 let std_op = LuauOpcode::from_u8(ctx.map[op as usize]);
-                if std_op.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                if std_op.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             let a = insn_a(insn);
@@ -5798,10 +6618,16 @@ fn detect_arithmetic_k(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
     // ArithK ops are individually uncommon — cap at 10% of total instructions
-    let max_arithk_freq = if ctx.total_insns > 100 { ctx.total_insns / 10 } else { u32::MAX };
-    let mut sorted: Vec<_> = candidates.iter()
-        .filter(|(&op, &count)| !ctx.is_mapped(op) && count >= 3
-            && (count as u32) < max_arithk_freq)
+    let max_arithk_freq = if ctx.total_insns > 100 {
+        ctx.total_insns / 10
+    } else {
+        u32::MAX
+    };
+    let mut sorted: Vec<_> = candidates
+        .iter()
+        .filter(|(&op, &count)| {
+            !ctx.is_mapped(op) && count >= 3 && (count as u32) < max_arithk_freq
+        })
         .map(|(&op, &count)| (op, count))
         .collect();
     // Deterministic: byte ascending when counts tie (HashMap iteration noise).
@@ -5810,15 +6636,21 @@ fn detect_arithmetic_k(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Assign in frequency order: ADDK, SUBK, MULK, DIVK, MODK, POWK
     // Skip standard opcodes that are already assigned
     let arith_k_ops = [
-        LuauOpcode::AddK, LuauOpcode::SubK, LuauOpcode::MulK,
-        LuauOpcode::DivK, LuauOpcode::ModK, LuauOpcode::PowK,
+        LuauOpcode::AddK,
+        LuauOpcode::SubK,
+        LuauOpcode::MulK,
+        LuauOpcode::DivK,
+        LuauOpcode::ModK,
+        LuauOpcode::PowK,
     ];
     let mut std_idx = 0;
     for &(op, _) in sorted.iter() {
         while std_idx < arith_k_ops.len() && ctx.assigned[arith_k_ops[std_idx] as usize] {
             std_idx += 1;
         }
-        if std_idx >= arith_k_ops.len() { break; }
+        if std_idx >= arith_k_ops.len() {
+            break;
+        }
         if ctx.try_assign(op, arith_k_ops[std_idx] as u8) {
             std_idx += 1;
         }
@@ -5838,10 +6670,16 @@ fn detect_register_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     let powk_shuffled = ctx.find_shuffled(LuauOpcode::PowK as u8);
 
     // If most K-variants aren't found yet, this detection pass won't help
-    let k_variants_found = [subk_shuffled, mulk_shuffled, divk_shuffled, modk_shuffled, powk_shuffled]
-        .iter()
-        .filter(|o| o.is_some())
-        .count();
+    let k_variants_found = [
+        subk_shuffled,
+        mulk_shuffled,
+        divk_shuffled,
+        modk_shuffled,
+        powk_shuffled,
+    ]
+    .iter()
+    .filter(|o| o.is_some())
+    .count();
     if k_variants_found < 3 {
         return;
     }
@@ -5859,15 +6697,21 @@ fn detect_register_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let b = insn_b(insn);
             let c = insn_c(insn);
             let a = insn_a(insn);
             if a < proto.max_stack_size && c > 0 {
                 let entry = call_shape.entry(op).or_insert([0, 0, 0]);
                 entry[2] += 1;
-                if b <= 8 { entry[0] += 1; }
-                if c <= 5 { entry[1] += 1; }
+                if b <= 8 {
+                    entry[0] += 1;
+                }
+                if c <= 5 {
+                    entry[1] += 1;
+                }
             }
         }
     }
@@ -5876,13 +6720,17 @@ fn detect_register_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
             // Register arithmetic: A, B, C are all registers, C > 0 (to exclude MOVE which has C=0)
             // This is identical to detect_arithmetic logic
-            if a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
+            if a < proto.max_stack_size
+                && b < proto.max_stack_size
+                && c < proto.max_stack_size
                 && c > 0
             {
                 *candidates.entry(op).or_insert(0) += 1;
@@ -5891,12 +6739,23 @@ fn detect_register_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Register arithmetic ops are individually uncommon — each typically < 5% of instructions.
-    let max_arith_freq = if ctx.total_insns > 100 { ctx.total_insns / 30 } else { u32::MAX };
-    let mut sorted: Vec<_> = candidates.iter()
+    let max_arith_freq = if ctx.total_insns > 100 {
+        ctx.total_insns / 30
+    } else {
+        u32::MAX
+    };
+    let mut sorted: Vec<_> = candidates
+        .iter()
         .filter(|(&op, &count)| {
-            if ctx.is_mapped(op) { return false; }
-            if count < 3 { return false; }
-            if (count as u32) >= max_arith_freq { return false; }
+            if ctx.is_mapped(op) {
+                return false;
+            }
+            if count < 3 {
+                return false;
+            }
+            if (count as u32) >= max_arith_freq {
+                return false;
+            }
             // Reject bytes with CALL-shaped B/C distribution.
             // If ≥95% of instances have B≤8 AND ≥95% have C≤5, the byte is
             // more consistent with CALL (bounded arg/result counts) than with
@@ -5920,15 +6779,20 @@ fn detect_register_arithmetic(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Try to assign SUB, MUL, DIV, MOD, POW in frequency order
     let reg_arith_ops = [
-        LuauOpcode::Sub, LuauOpcode::Mul, LuauOpcode::Div,
-        LuauOpcode::Mod, LuauOpcode::Pow,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
     ];
     let mut std_idx = 0;
     for &(op, _) in sorted.iter() {
         while std_idx < reg_arith_ops.len() && ctx.assigned[reg_arith_ops[std_idx] as usize] {
             std_idx += 1;
         }
-        if std_idx >= reg_arith_ops.len() { break; }
+        if std_idx >= reg_arith_ops.len() {
+            break;
+        }
         if ctx.try_assign(op, reg_arith_ops[std_idx] as u8) {
             std_idx += 1;
         }
@@ -5959,7 +6823,9 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     for (pi, proto) in chunk.protos.iter().enumerate() {
         for (pc, &insn) in proto.code.iter().enumerate() {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -5992,9 +6858,7 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     let loadn_byte = ctx.find_shuffled(LuauOpcode::LoadN as u8).unwrap_or(255);
     let loadk_byte = ctx.find_shuffled(LuauOpcode::LoadK as u8).unwrap_or(255);
 
-    let is_numeric_consumer = |op: u8| -> bool {
-        op != 255 && numeric_consumers.contains(&op)
-    };
+    let is_numeric_consumer = |op: u8| -> bool { op != 255 && numeric_consumers.contains(&op) };
     let is_numeric_producer = |op: u8| -> bool {
         op != 255 && (op == loadn_byte || op == loadk_byte || numeric_consumers.contains(&op))
     };
@@ -6016,7 +6880,9 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
             for fpc in (pc + 1)..end {
                 let fins = code[fpc];
                 let fop = insn_op(fins);
-                if !is_numeric_consumer(fop) { continue; }
+                if !is_numeric_consumer(fop) {
+                    continue;
+                }
                 let fa = insn_a(fins);
                 let fb = insn_b(fins);
                 let fc = insn_c(fins);
@@ -6031,7 +6897,9 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
             for bpc in start..pc {
                 let bins = code[bpc];
                 let bop = insn_op(bins);
-                if !is_numeric_producer(bop) { continue; }
+                if !is_numeric_producer(bop) {
+                    continue;
+                }
                 if insn_a(bins) == b {
                     bwd_ok = true;
                     break;
@@ -6045,7 +6913,11 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Unary ops are rare — typically < 5% of instructions
-    let max_unary_freq = if ctx.total_insns > 100 { ctx.total_insns / 20 } else { 50 };
+    let max_unary_freq = if ctx.total_insns > 100 {
+        ctx.total_insns / 20
+    } else {
+        50
+    };
 
     // Strict filter: real unary candidates need
     //   (1) total >= 3 instances (avoids coincidental small counts)
@@ -6055,7 +6927,8 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     // A byte that fails the context check is almost certainly a misdetection
     // and must not be assigned to MINUS/NOT — better to leave unmapped than
     // to corrupt output with `(-tbl).field = ...` patterns.
-    let mut viable: Vec<(u8, usize, usize)> = scored.into_iter()
+    let mut viable: Vec<(u8, usize, usize)> = scored
+        .into_iter()
         .filter(|&(op, total, ctx_hits)| {
             !ctx.is_mapped(op)
                 && total >= 3
@@ -6070,9 +6943,7 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     viable.sort_by(|a, b| {
         let ra = if a.1 > 0 { (a.2 * 1000) / a.1 } else { 0 };
         let rb = if b.1 > 0 { (b.2 * 1000) / b.1 } else { 0 };
-        rb.cmp(&ra)
-            .then(b.1.cmp(&a.1))
-            .then(a.0.cmp(&b.0))
+        rb.cmp(&ra).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0))
     });
 
     // Try to assign NOT and MINUS (in that order, as MINUS is slightly rarer).
@@ -6083,7 +6954,9 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
         while std_idx < unary_ops.len() && ctx.assigned[unary_ops[std_idx] as usize] {
             std_idx += 1;
         }
-        if std_idx >= unary_ops.len() { break; }
+        if std_idx >= unary_ops.len() {
+            break;
+        }
         ctx.try_assign(op, unary_ops[std_idx] as u8);
         std_idx += 1;
     }
@@ -6098,9 +6971,13 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
     if !ctx.assigned[LuauOpcode::Not as usize] || !ctx.assigned[LuauOpcode::Minus as usize] {
         let mut rare: Vec<(u8, usize, usize)> = Vec::new();
         for (&op, insts) in instances.iter() {
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let total = insts.len();
-            if total == 0 || total > 2 { continue; }
+            if total == 0 || total > 2 {
+                continue;
+            }
             // Re-score with same logic as main path
             let mut ctx_hits = 0usize;
             for &(pi, pc, a, b) in insts.iter() {
@@ -6111,7 +6988,9 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
                 for fpc in (pc + 1)..end {
                     let fins = code[fpc];
                     let fop = insn_op(fins);
-                    if !is_numeric_consumer(fop) { continue; }
+                    if !is_numeric_consumer(fop) {
+                        continue;
+                    }
                     let fa = insn_a(fins);
                     let fb = insn_b(fins);
                     let fc = insn_c(fins);
@@ -6125,13 +7004,17 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
                 for bpc in start..pc {
                     let bins = code[bpc];
                     let bop = insn_op(bins);
-                    if !is_numeric_producer(bop) { continue; }
+                    if !is_numeric_producer(bop) {
+                        continue;
+                    }
                     if insn_a(bins) == b {
                         bwd_ok = true;
                         break;
                     }
                 }
-                if fwd_ok || bwd_ok { ctx_hits += 1; }
+                if fwd_ok || bwd_ok {
+                    ctx_hits += 1;
+                }
             }
             if ctx_hits == total {
                 rare.push((op, total, ctx_hits));
@@ -6150,7 +7033,9 @@ fn detect_unary_not_minus(chunk: &Chunk, ctx: &mut DetectCtx) {
                 while std_idx < unary_ops.len() && ctx.assigned[unary_ops[std_idx] as usize] {
                     std_idx += 1;
                 }
-                if std_idx >= unary_ops.len() { break; }
+                if std_idx >= unary_ops.len() {
+                    break;
+                }
                 ctx.try_assign(op, unary_ops[std_idx] as u8);
                 std_idx += 1;
             }
@@ -6187,13 +7072,31 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Pre-resolve numeric-consumer opcode bytes we'll use to validate R(A).
     let numeric_consumers: Vec<u8> = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow, LuauOpcode::IDiv,
-        LuauOpcode::AddK, LuauOpcode::SubK, LuauOpcode::MulK,
-        LuauOpcode::DivK, LuauOpcode::ModK, LuauOpcode::PowK, LuauOpcode::IDivK,
-        LuauOpcode::JumpIfLT, LuauOpcode::JumpIfLE, LuauOpcode::JumpIfNotLT, LuauOpcode::JumpIfNotLE,
-        LuauOpcode::JumpXEqKN, LuauOpcode::ForNPrep, LuauOpcode::ForNLoop,
-    ].iter().filter_map(|o| ctx.find_shuffled(*o as u8)).collect();
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
+        LuauOpcode::IDiv,
+        LuauOpcode::AddK,
+        LuauOpcode::SubK,
+        LuauOpcode::MulK,
+        LuauOpcode::DivK,
+        LuauOpcode::ModK,
+        LuauOpcode::PowK,
+        LuauOpcode::IDivK,
+        LuauOpcode::JumpIfLT,
+        LuauOpcode::JumpIfLE,
+        LuauOpcode::JumpIfNotLT,
+        LuauOpcode::JumpIfNotLE,
+        LuauOpcode::JumpXEqKN,
+        LuauOpcode::ForNPrep,
+        LuauOpcode::ForNLoop,
+    ]
+    .iter()
+    .filter_map(|o| ctx.find_shuffled(*o as u8))
+    .collect();
 
     // Candidate: ABC op with c == 0 and a != b, counted with ctx_hits where
     // some numeric consumer reads R(A) within 8 instructions after the op.
@@ -6204,7 +7107,9 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..code.len() {
             let insn = code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -6219,7 +7124,9 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
             for j in (i + 1)..end {
                 let ni = code[j];
                 let nop = insn_op(ni);
-                if !numeric_consumers.contains(&nop) { continue; }
+                if !numeric_consumers.contains(&nop) {
+                    continue;
+                }
                 let na = insn_a(ni);
                 let nb = insn_b(ni);
                 let nc = insn_c(ni);
@@ -6232,12 +7139,17 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Cap on frequency — LENGTH is rarely more than ~2% of all instructions.
-    let max_length_freq = if ctx.total_insns > 100 { ctx.total_insns / 50 } else { 20 };
+    let max_length_freq = if ctx.total_insns > 100 {
+        ctx.total_insns / 50
+    } else {
+        20
+    };
 
     // Gate: total >= 3, ctx_hits >= 2, ctx_hits*2 >= total, within frequency cap.
     // These are the same constraints detect_unary_not_minus applies — a byte
     // that clears them is almost certainly a real unary op.
-    let mut viable: Vec<(u8, usize, usize)> = candidates.iter()
+    let mut viable: Vec<(u8, usize, usize)> = candidates
+        .iter()
         .filter(|(&op, &(total, ctx_hits))| {
             !ctx.is_mapped(op)
                 && total >= 3
@@ -6252,9 +7164,7 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     viable.sort_by(|a, b| {
         let ra = if a.1 > 0 { (a.2 * 1000) / a.1 } else { 0 };
         let rb = if b.1 > 0 { (b.2 * 1000) / b.1 } else { 0 };
-        rb.cmp(&ra)
-            .then(b.1.cmp(&a.1))
-            .then(a.0.cmp(&b.0))
+        rb.cmp(&ra).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0))
     });
 
     if let Some(&(op, _, _)) = viable.first() {
@@ -6267,10 +7177,12 @@ fn detect_unary_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // candidates where EVERY occurrence has numeric-consumer context. Guards
     // against the "logical" function in ground_truth_module.lua where
     // `local len = #s` is the sole LENGTH in the entire module.
-    let mut rare: Vec<(u8, usize, usize)> = candidates.iter()
+    let mut rare: Vec<(u8, usize, usize)> = candidates
+        .iter()
         .filter(|(&op, &(total, ctx_hits))| {
             !ctx.is_mapped(op)
-                && total >= 1 && total <= 2
+                && total >= 1
+                && total <= 2
                 && ctx_hits == total
                 && (total as u32) <= max_length_freq
         })
@@ -6347,13 +7259,25 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
     // used in comparisons (`if #t > 0`), passed to calls (`foo(#t)`), or returned.
     let consumer_ops: &[LuauOpcode] = &[
         // Arithmetic (standard LENGTH consumers)
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow, LuauOpcode::IDiv,
-        LuauOpcode::AddK, LuauOpcode::SubK, LuauOpcode::MulK,
-        LuauOpcode::DivK, LuauOpcode::ModK, LuauOpcode::PowK, LuauOpcode::IDivK,
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
+        LuauOpcode::IDiv,
+        LuauOpcode::AddK,
+        LuauOpcode::SubK,
+        LuauOpcode::MulK,
+        LuauOpcode::DivK,
+        LuauOpcode::ModK,
+        LuauOpcode::PowK,
+        LuauOpcode::IDivK,
         // Comparison jumps (common: `if #t > 0 then`, `if #t == n then`)
-        LuauOpcode::JumpIfLT, LuauOpcode::JumpIfLE,
-        LuauOpcode::JumpIfNotLT, LuauOpcode::JumpIfNotLE,
+        LuauOpcode::JumpIfLT,
+        LuauOpcode::JumpIfLE,
+        LuauOpcode::JumpIfNotLT,
+        LuauOpcode::JumpIfNotLE,
         LuauOpcode::JumpXEqKN,
         // Numeric for (`for i = 1, #t do`)
         LuauOpcode::ForNPrep,
@@ -6362,9 +7286,11 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
         // RETURN: returning LENGTH result (`return #t`)
         LuauOpcode::Return,
         // FASTCALL: built-in function with LENGTH arg
-        LuauOpcode::FastCall1, LuauOpcode::FastCall2,
+        LuauOpcode::FastCall1,
+        LuauOpcode::FastCall2,
     ];
-    let consumer_bytes: Vec<u8> = consumer_ops.iter()
+    let consumer_bytes: Vec<u8> = consumer_ops
+        .iter()
         .filter_map(|o| ctx.find_shuffled(*o as u8))
         .collect();
     if consumer_bytes.is_empty() {
@@ -6401,10 +7327,14 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
         let code = &proto.code;
         let capture_zone = capture_run_positions(code, &closure_bytes);
         for i in 0..code.len() {
-            if capture_zone.contains(&i) { continue; }
+            if capture_zone.contains(&i) {
+                continue;
+            }
             let insn = code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -6419,7 +7349,9 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
             for j in (i + 1)..end {
                 let ni = code[j];
                 let nop = insn_op(ni);
-                if !consumer_bytes.contains(&nop) { continue; }
+                if !consumer_bytes.contains(&nop) {
+                    continue;
+                }
                 let na = insn_a(ni);
                 let nb = insn_b(ni);
                 let nc = insn_c(ni);
@@ -6432,15 +7364,20 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
 
     // Relaxed frequency cap: 3.3% (vs 2% in detect_unary_ops)
-    let max_freq = if ctx.total_insns > 100 { ctx.total_insns / 30 } else { 30 };
+    let max_freq = if ctx.total_insns > 100 {
+        ctx.total_insns / 30
+    } else {
+        30
+    };
 
-    let mut viable: Vec<(u8, usize, usize)> = candidates.iter()
+    let mut viable: Vec<(u8, usize, usize)> = candidates
+        .iter()
         .filter(|(&op, &(total, ctx_hits))| {
             !ctx.is_mapped(op)
                 && total >= 1
                 && (total as u32) <= max_freq
                 && ctx_hits >= 1
-                && ctx_hits * 3 >= total  // at least 1/3 have consumer context
+                && ctx_hits * 3 >= total // at least 1/3 have consumer context
         })
         .map(|(&op, &(t, h))| (op, t, h))
         .collect();
@@ -6449,14 +7386,16 @@ fn detect_length_rescue(chunk: &Chunk, ctx: &mut DetectCtx) {
     viable.sort_by(|a, b| {
         let ra = if a.1 > 0 { (a.2 * 1000) / a.1 } else { 0 };
         let rb = if b.1 > 0 { (b.2 * 1000) / b.1 } else { 0 };
-        rb.cmp(&ra)
-            .then(b.1.cmp(&a.1))
-            .then(a.0.cmp(&b.0))
+        rb.cmp(&ra).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0))
     });
 
     if let Some(&(op, total, hits)) = viable.first() {
-        eprintln!("  LENGTH rescue: assigning 0x{:02X} ({} instances, {}/{} consumer hits)",
-            op, total, hits, total);
+        if std::env::var("LUAU_LEN_TRACE").is_ok() {
+            eprintln!(
+                "  LENGTH rescue: assigning 0x{:02X} ({} instances, {}/{} consumer hits)",
+                op, total, hits, total
+            );
+        }
         ctx.try_assign(op, LuauOpcode::Length as u8);
     }
 }
@@ -6516,41 +7455,73 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
     for (pi, proto) in chunk.protos.iter().enumerate() {
         for (pc, &insn) in proto.code.iter().enumerate() {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
-            if c != 0 { continue; }
-            if a == b { continue; }
-            if a >= proto.max_stack_size || b >= proto.max_stack_size { continue; }
+            if c != 0 {
+                continue;
+            }
+            if a == b {
+                continue;
+            }
+            if a >= proto.max_stack_size || b >= proto.max_stack_size {
+                continue;
+            }
             // Stricter: source must be a parameter register (0 <= B < num_params).
             // A unary on a non-parameter source can still fire but is much rarer;
             // the parameter-source signature is a strong unary marker.
-            if proto.num_params == 0 || b >= proto.num_params { continue; }
+            if proto.num_params == 0 || b >= proto.num_params {
+                continue;
+            }
             instances.entry(op).or_default().push((pi, pc, a, b));
         }
     }
 
     // Consumers that prove R(A) is used in a numeric / comparison / return context.
     let numeric_consumer_bytes: Vec<u8> = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow, LuauOpcode::IDiv,
-        LuauOpcode::AddK, LuauOpcode::SubK, LuauOpcode::MulK,
-        LuauOpcode::DivK, LuauOpcode::ModK, LuauOpcode::PowK, LuauOpcode::IDivK,
-        LuauOpcode::JumpIfLT, LuauOpcode::JumpIfLE,
-        LuauOpcode::JumpIfNotLT, LuauOpcode::JumpIfNotLE,
-        LuauOpcode::JumpIfEq, LuauOpcode::JumpIfNotEq,
-        LuauOpcode::JumpXEqKN, LuauOpcode::JumpXEqKS, LuauOpcode::JumpXEqKB,
-        LuauOpcode::ForNPrep, LuauOpcode::ForNLoop,
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
+        LuauOpcode::IDiv,
+        LuauOpcode::AddK,
+        LuauOpcode::SubK,
+        LuauOpcode::MulK,
+        LuauOpcode::DivK,
+        LuauOpcode::ModK,
+        LuauOpcode::PowK,
+        LuauOpcode::IDivK,
+        LuauOpcode::JumpIfLT,
+        LuauOpcode::JumpIfLE,
+        LuauOpcode::JumpIfNotLT,
+        LuauOpcode::JumpIfNotLE,
+        LuauOpcode::JumpIfEq,
+        LuauOpcode::JumpIfNotEq,
+        LuauOpcode::JumpXEqKN,
+        LuauOpcode::JumpXEqKS,
+        LuauOpcode::JumpXEqKB,
+        LuauOpcode::ForNPrep,
+        LuauOpcode::ForNLoop,
         LuauOpcode::Concat,
     ]
     .iter()
     .filter_map(|o| ctx.find_shuffled(*o as u8))
     .collect();
-    if numeric_consumer_bytes.is_empty() { return; }
+    if numeric_consumer_bytes.is_empty() {
+        return;
+    }
 
     // Frequency cap: unary ops are rare — strictly < 2% of all instructions.
-    let max_freq: u32 = if ctx.total_insns > 100 { ctx.total_insns / 50 } else { 50 };
+    let max_freq: u32 = if ctx.total_insns > 100 {
+        ctx.total_insns / 50
+    } else {
+        50
+    };
 
     // Helper: does any instruction in `code[range]` write register `r`?
     // We only consider WRITES to the destination field A. CALL writes multiple
@@ -6562,7 +7533,9 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
             let a = insn_a(insn);
             // Treat any unmapped byte as "may write" — conservative.
             if !ctx.is_mapped(op) {
-                if a == r { return true; }
+                if a == r {
+                    return true;
+                }
                 continue;
             }
             // Mapped: check by canonical opcode. Destination ops write R(A).
@@ -6570,30 +7543,66 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
             let luau = LuauOpcode::from_u8(std);
             match luau {
                 // Writes R(A)
-                LuauOpcode::Move | LuauOpcode::LoadNil | LuauOpcode::LoadB
-                | LuauOpcode::LoadN | LuauOpcode::LoadK | LuauOpcode::LoadKX
-                | LuauOpcode::GetGlobal | LuauOpcode::GetUpval
-                | LuauOpcode::GetImport | LuauOpcode::GetTable
-                | LuauOpcode::GetTableKS | LuauOpcode::GetTableN
-                | LuauOpcode::NewClosure | LuauOpcode::NameCall
-                | LuauOpcode::Not | LuauOpcode::Minus | LuauOpcode::Length
-                | LuauOpcode::NewTable | LuauOpcode::DupTable
+                LuauOpcode::Move
+                | LuauOpcode::LoadNil
+                | LuauOpcode::LoadB
+                | LuauOpcode::LoadN
+                | LuauOpcode::LoadK
+                | LuauOpcode::LoadKX
+                | LuauOpcode::GetGlobal
+                | LuauOpcode::GetUpval
+                | LuauOpcode::GetImport
+                | LuauOpcode::GetTable
+                | LuauOpcode::GetTableKS
+                | LuauOpcode::GetTableN
+                | LuauOpcode::NewClosure
+                | LuauOpcode::NameCall
+                | LuauOpcode::Not
+                | LuauOpcode::Minus
+                | LuauOpcode::Length
+                | LuauOpcode::NewTable
+                | LuauOpcode::DupTable
                 | LuauOpcode::GetVarargs
-                | LuauOpcode::Add | LuauOpcode::Sub | LuauOpcode::Mul
-                | LuauOpcode::Div | LuauOpcode::Mod | LuauOpcode::Pow
+                | LuauOpcode::Add
+                | LuauOpcode::Sub
+                | LuauOpcode::Mul
+                | LuauOpcode::Div
+                | LuauOpcode::Mod
+                | LuauOpcode::Pow
                 | LuauOpcode::IDiv
-                | LuauOpcode::AddK | LuauOpcode::SubK | LuauOpcode::MulK
-                | LuauOpcode::DivK | LuauOpcode::ModK | LuauOpcode::PowK
+                | LuauOpcode::AddK
+                | LuauOpcode::SubK
+                | LuauOpcode::MulK
+                | LuauOpcode::DivK
+                | LuauOpcode::ModK
+                | LuauOpcode::PowK
                 | LuauOpcode::IDivK
-                | LuauOpcode::And | LuauOpcode::Or | LuauOpcode::AndK | LuauOpcode::OrK
-                | LuauOpcode::Concat | LuauOpcode::SubRK | LuauOpcode::DivRK
+                | LuauOpcode::And
+                | LuauOpcode::Or
+                | LuauOpcode::AndK
+                | LuauOpcode::OrK
+                | LuauOpcode::Concat
+                | LuauOpcode::SubRK
+                | LuauOpcode::DivRK
                 | LuauOpcode::DupClosure
-                | LuauOpcode::Band | LuauOpcode::Bor | LuauOpcode::Bxor
-                | LuauOpcode::Bnot | LuauOpcode::Shl | LuauOpcode::Shr
-                | LuauOpcode::Bandk | LuauOpcode::Bork
-                    => { if a == r { return true; } }
+                | LuauOpcode::Band
+                | LuauOpcode::Bor
+                | LuauOpcode::Bxor
+                | LuauOpcode::Bnot
+                | LuauOpcode::Shl
+                | LuauOpcode::Shr
+                | LuauOpcode::Bandk
+                | LuauOpcode::Bork => {
+                    if a == r {
+                        return true;
+                    }
+                }
                 // CALL writes R(A)..R(A+C-2); conservatively if a == r, a write.
-                LuauOpcode::Call => { if a == r { return true; } }
+                LuauOpcode::Call => {
+                    if a == r {
+                        return true;
+                    }
+                }
                 // Non-writes (jumps, stores, etc.)
                 _ => {}
             }
@@ -6607,20 +7616,31 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut viable: Vec<(u8, usize)> = Vec::new();
     for (&op, insts) in instances.iter() {
         let total = insts.len();
-        if total == 0 { continue; }
-        if (total as u32) > max_freq { continue; }
-        if ctx.freq[op as usize] > max_freq { continue; }
+        if total == 0 {
+            continue;
+        }
+        if (total as u32) > max_freq {
+            continue;
+        }
+        if ctx.freq[op as usize] > max_freq {
+            continue;
+        }
         let mut all_ok = true;
         for &(pi, pc, a, b) in insts {
             let code = &chunk.protos[pi].code;
             // Verify R(A) is fresh (not written by any preceding instruction).
-            if writes_reg(code, 0..pc, a) { all_ok = false; break; }
+            if writes_reg(code, 0..pc, a) {
+                all_ok = false;
+                break;
+            }
             let end = (pc + 201).min(code.len());
             let mut found_at: Option<usize> = None;
             for fpc in (pc + 1)..end {
                 let fins = code[fpc];
                 let fop = insn_op(fins);
-                if !numeric_consumer_bytes.contains(&fop) { continue; }
+                if !numeric_consumer_bytes.contains(&fop) {
+                    continue;
+                }
                 let fa = insn_a(fins);
                 let fb = insn_b(fins);
                 let fc = insn_c(fins);
@@ -6641,9 +7661,15 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
                     }
                 }
             }
-            let Some(consumer_pc) = found_at else { all_ok = false; break; };
+            let Some(consumer_pc) = found_at else {
+                all_ok = false;
+                break;
+            };
             // Source R(B) must not be overwritten between the unary and its consumer.
-            if writes_reg(code, (pc + 1)..consumer_pc, b) { all_ok = false; break; }
+            if writes_reg(code, (pc + 1)..consumer_pc, b) {
+                all_ok = false;
+                break;
+            }
         }
         if all_ok {
             viable.push((op, total));
@@ -6660,7 +7686,9 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Bail if more than 3 viable bytes — we can't reliably distinguish NOT / MINUS / LENGTH
     // from each other when many bytes share the pattern.
-    if viable.len() > 3 { return; }
+    if viable.len() > 3 {
+        return;
+    }
 
     // Assign in fixed order: MINUS first (often rarest and first-insn at Proto 2), then NOT,
     // then LENGTH. This ordering matches the ground-truth Luau patterns on small modules
@@ -6668,8 +7696,12 @@ fn detect_rare_unary_extended_scan(chunk: &Chunk, ctx: &mut DetectCtx) {
     let order = [LuauOpcode::Minus, LuauOpcode::Not, LuauOpcode::Length];
     let mut oi = 0;
     for &(op, _) in &viable {
-        while oi < order.len() && ctx.assigned[order[oi] as usize] { oi += 1; }
-        if oi >= order.len() { break; }
+        while oi < order.len() && ctx.assigned[order[oi] as usize] {
+            oi += 1;
+        }
+        if oi >= order.len() {
+            break;
+        }
         if ctx.try_assign(op, order[oi] as u8) {
             oi += 1;
         }
@@ -6732,7 +7764,11 @@ fn detect_xeq_single_hit_return_target(chunk: &Chunk, ctx: &mut DetectCtx) {
             if ctx.is_mapped(op) {
                 let std = ctx.map[op as usize];
                 let luau = LuauOpcode::from_u8(std);
-                if luau.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                if luau.has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             insn_count[op as usize] += 1;
@@ -6784,9 +7820,15 @@ fn detect_xeq_single_hit_return_target(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut kb_cands: Vec<u8> = Vec::new();
     for b in 0..=255u8 {
         let total = insn_count[b as usize];
-        if total == 0 || total > 2 { continue; }
-        if ctx.is_mapped(b) { continue; }
-        if other_shape[b as usize] > 0 { continue; }
+        if total == 0 || total > 2 {
+            continue;
+        }
+        if ctx.is_mapped(b) {
+            continue;
+        }
+        if other_shape[b as usize] > 0 {
+            continue;
+        }
         if knil_match[b as usize] == total {
             knil_cands.push(b);
         }
@@ -6804,7 +7846,9 @@ fn detect_xeq_single_hit_return_target(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
     if kb_cands.len() <= 2 && !ctx.assigned[LuauOpcode::JumpXEqKB as usize] {
         // Avoid picking a byte we just assigned to KNil.
-        let kb_op = kb_cands.iter().copied()
+        let kb_op = kb_cands
+            .iter()
+            .copied()
             .find(|&b| ctx.map[b as usize] == 255);
         if let Some(op) = kb_op {
             ctx.try_assign(op, LuauOpcode::JumpXEqKB as u8);
@@ -6818,7 +7862,9 @@ fn detect_concat(chunk: &Chunk, ctx: &mut DetectCtx) {
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let b = insn_b(insn);
             let c = insn_c(insn);
@@ -6836,12 +7882,10 @@ fn detect_concat(chunk: &Chunk, ctx: &mut DetectCtx) {
     // CONCAT is unique: ALL instances should have B < C (range concat).
     // Collect into Vec + deterministic sort (valid desc, byte asc) so HashMap
     // iteration order cannot flip the winner when candidates tie on valid count.
-    let mut viable: Vec<(u8, usize)> = candidates.iter()
+    let mut viable: Vec<(u8, usize)> = candidates
+        .iter()
         .filter(|(&op, &(valid, total))| {
-            !ctx.is_mapped(op)
-                && valid >= 2
-                && total >= 2
-                && (valid * 100 / total) >= 80
+            !ctx.is_mapped(op) && valid >= 2 && total >= 2 && (valid * 100 / total) >= 80
         })
         .map(|(&op, &(valid, _))| (op, valid))
         .collect();
@@ -6855,10 +7899,14 @@ fn detect_concat(chunk: &Chunk, ctx: &mut DetectCtx) {
 fn detect_getvarargs(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut candidates: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
-        if !proto.is_vararg { continue; }
+        if !proto.is_vararg {
+            continue;
+        }
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
             let _b = insn_b(insn); // count+1, 0=all
             let c = insn_c(insn);
@@ -6871,10 +7919,14 @@ fn detect_getvarargs(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Only opcodes that appear EXCLUSIVELY in vararg protos
     let mut filtered: Vec<(u8, usize)> = Vec::new();
     for (&op, &count) in &candidates {
-        if ctx.is_mapped(op) || count < 2 { continue; }
+        if ctx.is_mapped(op) || count < 2 {
+            continue;
+        }
         let mut non_vararg_count = 0usize;
         for proto in &chunk.protos {
-            if proto.is_vararg { continue; }
+            if proto.is_vararg {
+                continue;
+            }
             for &insn in &proto.code {
                 if insn_op(insn) == op {
                     non_vararg_count += 1;
@@ -6909,19 +7961,23 @@ fn getvarargs_multret_sites(chunk: &Chunk, ctx: &DetectCtx) -> HashMap<u8, usize
         return sites;
     }
     for proto in &chunk.protos {
-        if !proto.is_vararg { continue; }
+        if !proto.is_vararg {
+            continue;
+        }
         for i in 0..proto.code.len().saturating_sub(1) {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn);
-            if a >= proto.max_stack_size || insn_c(insn) != 0 { continue; }
+            if a >= proto.max_stack_size || insn_c(insn) != 0 {
+                continue;
+            }
             let next = proto.code[i + 1];
             let next_op = insn_op(next);
             let multret_return = Some(next_op) == return_op && insn_b(next) == 0;
-            let multret_call = Some(next_op) == call_op
-                && insn_b(next) == 0
-                && insn_a(next) == a;
+            let multret_call = Some(next_op) == call_op && insn_b(next) == 0 && insn_a(next) == a;
             if multret_return || multret_call {
                 *sites.entry(op).or_insert(0) += 1;
             }
@@ -6965,13 +8021,21 @@ fn detect_closeupvals(chunk: &Chunk, ctx: &mut DetectCtx) {
         if proto.num_upvalues == 0 {
             // CLOSEUPVALS typically appears in protos that CREATE closures with upvalues
             let has_children_with_upvals = proto.child_protos.iter().any(|&idx| {
-                chunk.protos.get(idx as usize).map(|p| p.num_upvalues > 0).unwrap_or(false)
+                chunk
+                    .protos
+                    .get(idx as usize)
+                    .map(|p| p.num_upvalues > 0)
+                    .unwrap_or(false)
             });
-            if !has_children_with_upvals { continue; }
+            if !has_children_with_upvals {
+                continue;
+            }
         }
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let b = insn_b(insn);
             let c = insn_c(insn);
             // CLOSEUPVALS: B=0, C=0, only A matters
@@ -6980,11 +8044,14 @@ fn detect_closeupvals(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 2 { ctx.try_assign(op, LuauOpcode::CloseUpvals as u8); }
+        if count >= 2 {
+            ctx.try_assign(op, LuauOpcode::CloseUpvals as u8);
+        }
     }
 }
 
@@ -7009,7 +8076,9 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len() {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
@@ -7022,7 +8091,9 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
                 entry.1 += 1;
                 // Bonus: check if a JUMP or conditional jump is within 2 instructions
                 for offset in 1..=2 {
-                    if i + offset >= proto.code.len() { break; }
+                    if i + offset >= proto.code.len() {
+                        break;
+                    }
                     let next_op = insn_op(proto.code[i + offset]);
                     if Some(next_op) == jump_shuffled
                         || Some(next_op) == jumpif_shuffled
@@ -7038,7 +8109,8 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // AND/OR candidates: ABC all-register, with decent frequency, and preferably near jumps
     // Sort by jump-nearby count first (best signal), then total count
-    let mut sorted: Vec<_> = candidates.iter()
+    let mut sorted: Vec<_> = candidates
+        .iter()
         .filter(|(&op, &(_, total))| !ctx.is_mapped(op) && total >= 2)
         .map(|(&op, &(jump_count, total))| (op, jump_count, total))
         .collect();
@@ -7047,17 +8119,24 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
     sorted.sort_by(|a, b| {
         let a_ratio = if a.2 > 0 { a.1 * 100 / a.2 } else { 0 };
         let b_ratio = if b.2 > 0 { b.1 * 100 / b.2 } else { 0 };
-        b_ratio.cmp(&a_ratio)
+        b_ratio
+            .cmp(&a_ratio)
             .then(b.1.cmp(&a.1))
             .then(b.2.cmp(&a.2))
             .then(a.0.cmp(&b.0))
     });
 
     for (i, &(op, _, count)) in sorted.iter().enumerate() {
-        if count < 2 { break; }
+        if count < 2 {
+            break;
+        }
         match i {
-            0 => { ctx.try_assign(op, LuauOpcode::And as u8); }
-            1 => { ctx.try_assign(op, LuauOpcode::Or as u8); }
+            0 => {
+                ctx.try_assign(op, LuauOpcode::And as u8);
+            }
+            1 => {
+                ctx.try_assign(op, LuauOpcode::Or as u8);
+            }
             _ => break,
         }
     }
@@ -7068,7 +8147,9 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len() {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
@@ -7079,7 +8160,9 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
                 // Check if any jump appears within 2 instructions (bonus signal)
                 let mut has_jump = false;
                 for offset in 1..=2 {
-                    if i + offset >= proto.code.len() { break; }
+                    if i + offset >= proto.code.len() {
+                        break;
+                    }
                     let next_op = insn_op(proto.code[i + offset]);
                     if Some(next_op) == jump_shuffled
                         || Some(next_op) == jumpif_shuffled
@@ -7095,15 +8178,22 @@ fn detect_and_or(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    let mut k_sorted: Vec<_> = k_candidates.iter()
+    let mut k_sorted: Vec<_> = k_candidates
+        .iter()
         .filter(|(&op, _)| !ctx.is_mapped(op))
         .collect();
     k_sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     for (i, (&op, &count)) in k_sorted.iter().enumerate() {
-        if count < 2 { break; }
+        if count < 2 {
+            break;
+        }
         match i {
-            0 => { ctx.try_assign(op, LuauOpcode::AndK as u8); }
-            1 => { ctx.try_assign(op, LuauOpcode::OrK as u8); }
+            0 => {
+                ctx.try_assign(op, LuauOpcode::AndK as u8);
+            }
+            1 => {
+                ctx.try_assign(op, LuauOpcode::OrK as u8);
+            }
             _ => break,
         }
     }
@@ -7123,7 +8213,9 @@ fn detect_fastcall(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len() {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize; // builtin id
             let b = insn_b(insn);
             let c = insn_c(insn) as usize;
@@ -7132,7 +8224,9 @@ fn detect_fastcall(chunk: &Chunk, ctx: &mut DetectCtx) {
                 let call_pc = i + c + 1;
                 if call_pc < proto.code.len() && insn_op(proto.code[call_pc]) == call_shuffled {
                     let entry = candidates.entry(op).or_insert((0, 0));
-                    if b == 0 { entry.0 += 1; }
+                    if b == 0 {
+                        entry.0 += 1;
+                    }
                     entry.1 += 1;
                 }
             }
@@ -7140,9 +8234,10 @@ fn detect_fastcall(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
     // FASTCALL should have B=0 in ALL instances. Pick the candidate with the highest
     // ratio of b_zero/total, requiring b_zero == total (or very close).
-    if let Some((&op, &(b_zero, _total))) = candidates.iter()
+    if let Some((&op, &(b_zero, _total))) = candidates
+        .iter()
         .filter(|(_, &(b_zero, total))| total >= 2 && b_zero * 100 / total >= 90)
-        .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(a.0)))
+        .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| b.0.cmp(a.0)))
     {
         let _ = b_zero;
         ctx.try_assign(op, LuauOpcode::FastCall as u8);
@@ -7157,16 +8252,26 @@ fn detect_idivk(chunk: &Chunk, ctx: &mut DetectCtx) {
     }
     // Also need all standard ArithK to be mapped to avoid confusion
     let all_arithk_mapped = [
-        LuauOpcode::AddK, LuauOpcode::SubK, LuauOpcode::MulK,
-        LuauOpcode::DivK, LuauOpcode::ModK, LuauOpcode::PowK
-    ].iter().all(|op| ctx.find_shuffled(*op as u8).is_some());
-    if !all_arithk_mapped { return; }
+        LuauOpcode::AddK,
+        LuauOpcode::SubK,
+        LuauOpcode::MulK,
+        LuauOpcode::DivK,
+        LuauOpcode::ModK,
+        LuauOpcode::PowK,
+    ]
+    .iter()
+    .all(|op| ctx.find_shuffled(*op as u8).is_some());
+    if !all_arithk_mapped {
+        return;
+    }
 
     let mut candidates: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
@@ -7181,27 +8286,40 @@ fn detect_idivk(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
     // IDivK is rare — cap at 2% of total instructions
-    let max_idivk_freq = if ctx.total_insns > 100 { (ctx.total_insns / 50) as usize } else { usize::MAX };
-    if let Some((&op, &count)) = candidates.iter()
+    let max_idivk_freq = if ctx.total_insns > 100 {
+        (ctx.total_insns / 50) as usize
+    } else {
+        usize::MAX
+    };
+    if let Some((&op, &count)) = candidates
+        .iter()
         .filter(|(&op, &count)| !ctx.is_mapped(op) && count <= max_idivk_freq)
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 3 { ctx.try_assign(op, LuauOpcode::IDivK as u8); }
+        if count >= 3 {
+            ctx.try_assign(op, LuauOpcode::IDivK as u8);
+        }
     }
 }
 
 /// Post-detection validation: unassign any mappings where the frequency distribution
 /// is wildly implausible. This catches false positives from speculative detectors.
 fn validate_frequency_plausibility(_chunk: &Chunk, ctx: &mut DetectCtx) {
-    if ctx.total_insns < 100 { return; } // Too few instructions to validate
+    if ctx.total_insns < 100 {
+        return;
+    } // Too few instructions to validate
 
     // Check each mapping for frequency plausibility
     let mut to_unassign: Vec<(u8, u8)> = Vec::new(); // (shuffled, standard)
 
     for shuffled in 0..=255u8 {
         let standard = ctx.map[shuffled as usize];
-        if standard == 255 { continue; }
-        if ctx.locked[shuffled as usize] { continue; } // cache-seeded — authoritative
+        if standard == 255 {
+            continue;
+        }
+        if ctx.locked[shuffled as usize] {
+            continue;
+        } // cache-seeded — authoritative
         let freq = ctx.freq[shuffled as usize];
         let pct = freq * 1000 / ctx.total_insns; // per-mille (0.1%)
 
@@ -7220,15 +8338,16 @@ fn validate_frequency_plausibility(_chunk: &Chunk, ctx: &mut DetectCtx) {
                 pct > 80 // More than 8% is suspicious for unary ops
             }
             // LoadKX is only used when constants > 32768, extremely rare
-            LuauOpcode::LoadKX => {
-                freq > 10
-            }
+            LuauOpcode::LoadKX => freq > 10,
             // FastCall3 is very rare
             LuauOpcode::FastCall3 => {
                 pct > 20 // More than 2%
             }
             // Concat, GetVarargs, CloseUpvals, JumpX are uncommon
-            LuauOpcode::Concat | LuauOpcode::GetVarargs | LuauOpcode::CloseUpvals | LuauOpcode::JumpX => {
+            LuauOpcode::Concat
+            | LuauOpcode::GetVarargs
+            | LuauOpcode::CloseUpvals
+            | LuauOpcode::JumpX => {
                 pct > 50 // More than 5%
             }
             // SETTABLEN should not be one of the top opcodes
@@ -7263,10 +8382,16 @@ fn validate_aux_alignment(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     for shuffled in 0..=255u8 {
         let standard = ctx.map[shuffled as usize];
-        if standard == 255 { continue; }
-        if ctx.locked[shuffled as usize] { continue; } // cache-seeded — authoritative
+        if standard == 255 {
+            continue;
+        }
+        if ctx.locked[shuffled as usize] {
+            continue;
+        } // cache-seeded — authoritative
         let op = LuauOpcode::from_u8(standard);
-        if !op.has_aux() { continue; }
+        if !op.has_aux() {
+            continue;
+        }
 
         // For this AUX-using opcode, check if the word after each instance looks like
         // a valid (already-mapped) instruction. If so, this mapping is probably wrong
@@ -7290,7 +8415,9 @@ fn validate_aux_alignment(chunk: &Chunk, ctx: &mut DetectCtx) {
                     // misalignments it exists to catch (AUX words carrying
                     // packed constant indices or the bit-31 NOT flag) are all
                     // well above 256 and are still counted.
-                    if aux_word < 256 { continue; }
+                    if aux_word < 256 {
+                        continue;
+                    }
                     let aux_byte = insn_op(aux_word);
                     if ctx.is_mapped(aux_byte) && ctx.map[aux_byte as usize] != standard {
                         // The AUX word looks like a valid instruction → suspicious
@@ -7308,7 +8435,7 @@ fn validate_aux_alignment(chunk: &Chunk, ctx: &mut DetectCtx) {
         // Only reject when the rate is very high AND well above the base rate.
         let mapped_count = ctx.map.iter().filter(|&&v| v != 255).count() as u32;
         let base_rate_pct = mapped_count * 100 / 256; // expected % by chance
-        // Reject only if observed rate exceeds 85% AND is at least 20 points above base rate
+                                                      // Reject only if observed rate exceeds 85% AND is at least 20 points above base rate
         let threshold = std::cmp::max(85, base_rate_pct + 20);
         if total >= 10 && aux_is_mapped * 100 / total > threshold {
             to_unassign.push((shuffled, standard));
@@ -7326,7 +8453,9 @@ fn validate_aux_alignment(chunk: &Chunk, ctx: &mut DetectCtx) {
 fn detect_elimination_pass(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Check if there are any unmapped standard opcodes left
     let has_remaining = (0..84u8).any(|std_op| !ctx.assigned[std_op as usize]);
-    if !has_remaining { return; }
+    if !has_remaining {
+        return;
+    }
 
     // Frequency-based: count how often each unmapped shuffled opcode appears
     let mut freq: HashMap<u8, usize> = HashMap::new();
@@ -7386,11 +8515,15 @@ fn detect_fastcall2k(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut candidates: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
         let ms = proto.max_stack_size as usize;
-        if proto.constants.is_empty() { continue; }
+        if proto.constants.is_empty() {
+            continue;
+        }
         for i in 0..proto.code.len().saturating_sub(1) {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
@@ -7410,10 +8543,13 @@ fn detect_fastcall2k(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 1 { ctx.try_assign(op, LuauOpcode::FastCall2K as u8); }
+        if count >= 1 {
+            ctx.try_assign(op, LuauOpcode::FastCall2K as u8);
+        }
     }
 }
 
@@ -7431,19 +8567,19 @@ fn detect_fastcall3(chunk: &Chunk, ctx: &mut DetectCtx) {
         for i in 0..proto.code.len().saturating_sub(1) {
             let insn = proto.code[i];
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
             let aux = proto.code[i + 1];
-            let aux_lo = (aux & 0xFF) as usize;       // arg2 register
+            let aux_lo = (aux & 0xFF) as usize; // arg2 register
             let aux_hi = ((aux >> 8) & 0xFF) as usize; // arg3 register
-            // FASTCALL3: A=builtin (<=127), B=arg1 reg, C=jump>0
-            // AUX: low byte = arg2 reg, next byte = arg3 reg, upper 16 bits should be 0
-            if a <= 127 && b < ms && c > 0
-                && aux_lo < ms
-                && aux_hi < ms
-                && (aux >> 16) == 0  // upper 16 bits unused
+                                                       // FASTCALL3: A=builtin (<=127), B=arg1 reg, C=jump>0
+                                                       // AUX: low byte = arg2 reg, next byte = arg3 reg, upper 16 bits should be 0
+            if a <= 127 && b < ms && c > 0 && aux_lo < ms && aux_hi < ms && (aux >> 16) == 0
+            // upper 16 bits unused
             {
                 let call_pc = i + c + 1;
                 if call_pc < proto.code.len() && insn_op(proto.code[call_pc]) == call_shuffled {
@@ -7452,10 +8588,13 @@ fn detect_fastcall3(chunk: &Chunk, ctx: &mut DetectCtx) {
             }
         }
     }
-    if let Some((&op, &count)) = candidates.iter()
+    if let Some((&op, &count)) = candidates
+        .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 2 { ctx.try_assign(op, LuauOpcode::FastCall3 as u8); }
+        if count >= 2 {
+            ctx.try_assign(op, LuauOpcode::FastCall3 as u8);
+        }
     }
 }
 
@@ -7511,10 +8650,18 @@ fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Require all 6 standard arithmetic ops mapped first — they share the same ABC format.
     // Without this guard, detect_bitwise_ops can steal arith bytes that look like bitwise.
     let all_arith_mapped = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow,
-    ].iter().all(|op| ctx.find_shuffled(*op as u8).is_some());
-    if !all_arith_mapped { return; }
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
+    ]
+    .iter()
+    .all(|op| ctx.find_shuffled(*op as u8).is_some());
+    if !all_arith_mapped {
+        return;
+    }
 
     // Per-byte statistics gathered at true instruction positions (AUX-aware scan).
     // For each unmapped shuffled byte we count:
@@ -7556,7 +8703,11 @@ fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
             let c = insn_c(insn) as usize;
             if a < stack && b < stack {
                 let st = stats.entry(op).or_insert(ByteStats {
-                    pos_hits: 0, c_zero: 0, c_reg_nonzero: 0, c_const_number: 0, c_oob: 0,
+                    pos_hits: 0,
+                    c_zero: 0,
+                    c_reg_nonzero: 0,
+                    c_const_number: 0,
+                    c_oob: 0,
                 });
                 st.pos_hits += 1;
                 if c == 0 {
@@ -7579,17 +8730,21 @@ fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Categorize each unmapped byte into one of three groups.
     // Thresholds are deliberately generous — we'd rather assign a byte to the
     // wrong specific operator than leave it unassigned (silent code drop).
-    let mut unary_group: Vec<(u8, usize)> = Vec::new();  // → Bnot, then Shl, Shr
-    let mut k_group:     Vec<(u8, usize)> = Vec::new();  // → Bandk, Bork
+    let mut unary_group: Vec<(u8, usize)> = Vec::new(); // → Bnot, then Shl, Shr
+    let mut k_group: Vec<(u8, usize)> = Vec::new(); // → Bandk, Bork
     let mut binary_group: Vec<(u8, usize)> = Vec::new(); // → Band, Bor, Bxor
 
     for (&op, st) in &stats {
-        if ctx.is_mapped(op) { continue; }
-        if st.pos_hits < 2 { continue; }
+        if ctx.is_mapped(op) {
+            continue;
+        }
+        if st.pos_hits < 2 {
+            continue;
+        }
 
-        let c_zero_pct   = st.c_zero * 100 / st.pos_hits;
-        let c_oob_pct    = st.c_oob  * 100 / st.pos_hits;
-        let c_const_pct  = st.c_const_number * 100 / st.pos_hits;
+        let c_zero_pct = st.c_zero * 100 / st.pos_hits;
+        let c_oob_pct = st.c_oob * 100 / st.pos_hits;
+        let c_const_pct = st.c_const_number * 100 / st.pos_hits;
 
         if c_zero_pct >= 85 && st.c_reg_nonzero == 0 {
             // C is always 0 and never a valid non-zero register → unary-like
@@ -7621,7 +8776,9 @@ fn detect_bitwise_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
             while ti < targets.len() && ctx.assigned[targets[ti] as u8 as usize] {
                 ti += 1;
             }
-            if ti >= targets.len() { break; }
+            if ti >= targets.len() {
+                break;
+            }
             ctx.try_assign_force(op, targets[ti] as u8);
             ti += 1;
         }
@@ -7661,13 +8818,24 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // When LENGTH is the only gap, proceed but be careful not to assign LENGTH's
     // byte to any RBX_EXT target (it's unary C=0, same shape as RbxExt92-98).
     let prerequisites = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow,
-        LuauOpcode::Not, LuauOpcode::Minus, LuauOpcode::Length,
-        LuauOpcode::Band, LuauOpcode::Bor, LuauOpcode::Bxor,
-        LuauOpcode::Bnot, LuauOpcode::Shl, LuauOpcode::Shr,
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
+        LuauOpcode::Not,
+        LuauOpcode::Minus,
+        LuauOpcode::Length,
+        LuauOpcode::Band,
+        LuauOpcode::Bor,
+        LuauOpcode::Bxor,
+        LuauOpcode::Bnot,
+        LuauOpcode::Shl,
+        LuauOpcode::Shr,
     ];
-    let missing: Vec<LuauOpcode> = prerequisites.iter()
+    let missing: Vec<LuauOpcode> = prerequisites
+        .iter()
         .filter(|op| ctx.find_shuffled(**op as u8).is_none())
         .copied()
         .collect();
@@ -7680,7 +8848,11 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     let length_missing = !missing.is_empty();
 
     // Reuse the same per-byte statistics as detect_bitwise_ops.
-    struct ByteStats { pos_hits: usize, c_zero: usize, c_reg_nonzero: usize }
+    struct ByteStats {
+        pos_hits: usize,
+        c_zero: usize,
+        c_reg_nonzero: usize,
+    }
     let mut stats: HashMap<u8, ByteStats> = HashMap::new();
 
     for proto in &chunk.protos {
@@ -7692,18 +8864,28 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
             let op = insn_op(insn);
             let mapped = ctx.map[op as usize];
             if mapped != 255 {
-                if LuauOpcode::from_u8(mapped).has_aux() && i + 1 < code.len() { i += 2; }
-                else { i += 1; }
+                if LuauOpcode::from_u8(mapped).has_aux() && i + 1 < code.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
             if a < stack && b < stack {
-                let st = stats.entry(op).or_insert(ByteStats { pos_hits: 0, c_zero: 0, c_reg_nonzero: 0 });
+                let st = stats.entry(op).or_insert(ByteStats {
+                    pos_hits: 0,
+                    c_zero: 0,
+                    c_reg_nonzero: 0,
+                });
                 st.pos_hits += 1;
-                if c == 0 { st.c_zero += 1; }
-                else if c < stack { st.c_reg_nonzero += 1; }
+                if c == 0 {
+                    st.c_zero += 1;
+                } else if c < stack {
+                    st.c_reg_nonzero += 1;
+                }
             }
             i += 1;
         }
@@ -7713,11 +8895,15 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut binary_group: Vec<(u8, usize)> = Vec::new();
 
     for (&op, st) in &stats {
-        if ctx.is_mapped(op) { continue; }
+        if ctx.is_mapped(op) {
+            continue;
+        }
         // Allow single-occurrence bytes — the structural signature (C=0 for unary,
         // C=register for binary) is distinctive enough with just 1 occurrence,
         // especially since we require all 15 prerequisite ops to be mapped first.
-        if st.pos_hits == 0 { continue; }
+        if st.pos_hits == 0 {
+            continue;
+        }
         let c_zero_pct = st.c_zero * 100 / st.pos_hits;
         if c_zero_pct >= 85 && st.c_reg_nonzero == 0 {
             unary_group.push((op, st.pos_hits));
@@ -7735,8 +8921,12 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     let assign_group = |group: &[(u8, usize)], targets: &[LuauOpcode], ctx: &mut DetectCtx| {
         let mut ti = 0;
         for &(op, _) in group {
-            while ti < targets.len() && ctx.assigned[targets[ti] as u8 as usize] { ti += 1; }
-            if ti >= targets.len() { break; }
+            while ti < targets.len() && ctx.assigned[targets[ti] as u8 as usize] {
+                ti += 1;
+            }
+            if ti >= targets.len() {
+                break;
+            }
             ctx.try_assign_force(op, targets[ti] as u8);
             ti += 1;
         }
@@ -7746,20 +8936,35 @@ fn detect_rbx_ext_ops(chunk: &Chunk, ctx: &mut DetectCtx) {
     // frequency unary candidate is most likely LENGTH itself (its C=0 format
     // matches the RBX_EXT unary signature). Skip it to avoid misassignment.
     let unary_to_assign = if length_missing && !unary_group.is_empty() {
-        eprintln!("  RBX_EXT: LENGTH missing, skipping top unary candidate 0x{:02X} ({} hits)",
-            unary_group[0].0, unary_group[0].1);
+        eprintln!(
+            "  RBX_EXT: LENGTH missing, skipping top unary candidate 0x{:02X} ({} hits)",
+            unary_group[0].0, unary_group[0].1
+        );
         &unary_group[1..]
     } else {
         &unary_group[..]
     };
 
-    let unary_targets = [LuauOpcode::RbxExt92, LuauOpcode::RbxExt93, LuauOpcode::RbxExt94,
-                         LuauOpcode::RbxExt96, LuauOpcode::RbxExt97, LuauOpcode::RbxExt98];
+    let unary_targets = [
+        LuauOpcode::RbxExt92,
+        LuauOpcode::RbxExt93,
+        LuauOpcode::RbxExt94,
+        LuauOpcode::RbxExt96,
+        LuauOpcode::RbxExt97,
+        LuauOpcode::RbxExt98,
+    ];
     assign_group(unary_to_assign, &unary_targets, ctx);
 
-    let bin_targets = [LuauOpcode::RbxExt95, LuauOpcode::RbxExt99, LuauOpcode::RbxExt100,
-                       LuauOpcode::RbxExt101, LuauOpcode::RbxExt102, LuauOpcode::RbxExt103,
-                       LuauOpcode::RbxExt104, LuauOpcode::RbxExt105];
+    let bin_targets = [
+        LuauOpcode::RbxExt95,
+        LuauOpcode::RbxExt99,
+        LuauOpcode::RbxExt100,
+        LuauOpcode::RbxExt101,
+        LuauOpcode::RbxExt102,
+        LuauOpcode::RbxExt103,
+        LuauOpcode::RbxExt104,
+        LuauOpcode::RbxExt105,
+    ];
     assign_group(&binary_group, &bin_targets, ctx);
 }
 
@@ -7805,7 +9010,9 @@ fn detect_loadkx(chunk: &Chunk, ctx: &mut DetectCtx) {
     // PURITY CHECK: every occurrence of the candidate shuffled byte must have D=0.
     // Any byte that has D≠0 in even ONE occurrence is not LOADKX (other opcodes use
     // the D field, but LOADKX never does). This prevents false positives.
-    if ctx.find_shuffled(LuauOpcode::LoadK as u8).is_none() { return; } // Need LOADK first
+    if ctx.find_shuffled(LuauOpcode::LoadK as u8).is_none() {
+        return;
+    } // Need LOADK first
 
     // Phase 1: count total appearances and D=0-with-valid-AUX appearances per unmapped byte.
     //
@@ -7822,7 +9029,9 @@ fn detect_loadkx(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     for proto in &chunk.protos {
         let const_len = proto.constants.len();
-        if const_len == 0 { continue; } // nothing to reference
+        if const_len == 0 {
+            continue;
+        } // nothing to reference
 
         let code_len = proto.code.len();
         let mut skip_next = false;
@@ -7871,7 +9080,8 @@ fn detect_loadkx(chunk: &Chunk, ctx: &mut DetectCtx) {
 
     // Phase 2: purity filter — only bytes where EVERY appearance satisfies D=0+valid-AUX.
     // Any byte with even one D≠0 occurrence is definitively not LOADKX.
-    let mut candidates: Vec<(u8, u32)> = d0_valid.iter()
+    let mut candidates: Vec<(u8, u32)> = d0_valid
+        .iter()
         .filter(|(&op, &d0_count)| {
             let total = *total_appearances.get(&op).unwrap_or(&0);
             // 100% purity: every occurrence has D=0 + valid AUX
@@ -7898,17 +9108,27 @@ fn detect_idiv(chunk: &Chunk, ctx: &mut DetectCtx) {
     // distinguished from unmapped arithmetic ops. Only detect if all 6 standard
     // arithmetic ops are already mapped.
     let all_arith_mapped = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow
-    ].iter().all(|op| ctx.find_shuffled(*op as u8).is_some());
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
+    ]
+    .iter()
+    .all(|op| ctx.find_shuffled(*op as u8).is_some());
 
-    if !all_arith_mapped { return; }
+    if !all_arith_mapped {
+        return;
+    }
 
     let mut candidates: HashMap<u8, usize> = HashMap::new();
     for proto in &chunk.protos {
         for &insn in &proto.code {
             let op = insn_op(insn);
-            if ctx.is_mapped(op) { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
             let a = insn_a(insn) as usize;
             let b = insn_b(insn) as usize;
             let c = insn_c(insn) as usize;
@@ -7921,12 +9141,19 @@ fn detect_idiv(chunk: &Chunk, ctx: &mut DetectCtx) {
         }
     }
     // IDiv is rare — cap at 2% of total instructions
-    let max_idiv_freq = if ctx.total_insns > 100 { (ctx.total_insns / 50) as usize } else { usize::MAX };
-    if let Some((&op, &count)) = candidates.iter()
+    let max_idiv_freq = if ctx.total_insns > 100 {
+        (ctx.total_insns / 50) as usize
+    } else {
+        usize::MAX
+    };
+    if let Some((&op, &count)) = candidates
+        .iter()
         .filter(|(&op, &count)| !ctx.is_mapped(op) && count <= max_idiv_freq)
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
     {
-        if count >= 3 { ctx.try_assign(op, LuauOpcode::IDiv as u8); }
+        if count >= 3 {
+            ctx.try_assign(op, LuauOpcode::IDiv as u8);
+        }
     }
 }
 
@@ -7952,8 +9179,12 @@ fn detect_aux_behavior(chunk: &Chunk, ctx: &DetectCtx) -> HashMap<u8, bool> {
     for proto in &chunk.protos {
         for i in 0..proto.code.len().saturating_sub(1) {
             let op = insn_op(proto.code[i]);
-            if ctx.is_mapped(op) { continue; }
-            if ctx.freq[op as usize] < 3 { continue; }
+            if ctx.is_mapped(op) {
+                continue;
+            }
+            if ctx.freq[op as usize] < 3 {
+                continue;
+            }
 
             *instance_count.entry(op).or_insert(0) += 1;
             let next_op = insn_op(proto.code[i + 1]);
@@ -7962,7 +9193,10 @@ fn detect_aux_behavior(chunk: &Chunk, ctx: &DetectCtx) -> HashMap<u8, bool> {
             if ctx.is_mapped(next_op) {
                 // Next word is a known opcode → current instruction does NOT have AUX
                 entry[1] += 1;
-                next_always_unmapped.entry(op).and_modify(|v| *v = false).or_insert(false);
+                next_always_unmapped
+                    .entry(op)
+                    .and_modify(|v| *v = false)
+                    .or_insert(false);
             } else {
                 // Track that pc+1 was unmapped for this instance
                 next_always_unmapped.entry(op).or_insert(true);
@@ -8012,7 +9246,9 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
 
     for proto in &chunk.protos {
         for i in 0..proto.code.len().saturating_sub(1) {
-            if insn_op(proto.code[i]) != shuffled { continue; }
+            if insn_op(proto.code[i]) != shuffled {
+                continue;
+            }
             total += 1;
             let aux = proto.code[i + 1];
             let insn = proto.code[i];
@@ -8027,7 +9263,10 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                 LuauOpcode::NameCall => {
                     a < proto.max_stack_size
                         && ((aux as usize) < proto.constants.len()
-                            && matches!(proto.constants.get(aux as usize), Some(Constant::String(_))))
+                            && matches!(
+                                proto.constants.get(aux as usize),
+                                Some(Constant::String(_))
+                            ))
                 }
                 LuauOpcode::GetGlobal | LuauOpcode::SetGlobal => {
                     // AUX is typically a 0-based index into proto.constants (String constant).
@@ -8041,7 +9280,8 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                     let import = !primary
                         && (aux as usize) < proto.constants.len()
                         && matches!(proto.constants.get(aux as usize), Some(Constant::Import(_)));
-                    let chunk_str = !primary && !import
+                    let chunk_str = !primary
+                        && !import
                         && (aux as usize) >= proto.constants.len()
                         && (aux as usize) < chunk.strings.len();
                     a < proto.max_stack_size && (primary || import || chunk_str)
@@ -8055,24 +9295,25 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                     // Import IDs are indices into chunk.strings (global string table)
                     let ids_valid = match count {
                         1 => (id0 as usize) < chunk.strings.len(),
-                        2 => (id0 as usize) < chunk.strings.len()
-                            && (id1 as usize) < chunk.strings.len(),
-                        3 => (id0 as usize) < chunk.strings.len()
-                            && (id1 as usize) < chunk.strings.len()
-                            && (id2 as usize) < chunk.strings.len(),
+                        2 => {
+                            (id0 as usize) < chunk.strings.len()
+                                && (id1 as usize) < chunk.strings.len()
+                        }
+                        3 => {
+                            (id0 as usize) < chunk.strings.len()
+                                && (id1 as usize) < chunk.strings.len()
+                                && (id2 as usize) < chunk.strings.len()
+                        }
                         _ => false,
                     };
-                    count >= 1 && count <= 3
+                    count >= 1
+                        && count <= 3
                         && ids_valid
                         && d >= 0
                         && (d as u16 as usize) < proto.constants.len()
                 }
-                LuauOpcode::NewTable => {
-                    aux <= 128 && insn_c(insn) == 0 && insn_b(insn) <= 64
-                }
-                LuauOpcode::SetList => {
-                    aux <= 2048
-                }
+                LuauOpcode::NewTable => aux <= 128 && insn_c(insn) == 0 && insn_b(insn) <= 64,
+                LuauOpcode::SetList => aux <= 2048,
                 LuauOpcode::ForGLoop => {
                     // AUX encodes nresults in low bits; bit 31 is the "inext" flag
                     // (signals ipairs-style integer iteration in newer Luau versions).
@@ -8080,8 +9321,12 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                     let nresults = aux & 0x7FFFFFFF;
                     nresults >= 1 && nresults <= 10
                 }
-                LuauOpcode::JumpIfEq | LuauOpcode::JumpIfLE | LuauOpcode::JumpIfLT
-                | LuauOpcode::JumpIfNotEq | LuauOpcode::JumpIfNotLE | LuauOpcode::JumpIfNotLT => {
+                LuauOpcode::JumpIfEq
+                | LuauOpcode::JumpIfLE
+                | LuauOpcode::JumpIfLT
+                | LuauOpcode::JumpIfNotEq
+                | LuauOpcode::JumpIfNotLE
+                | LuauOpcode::JumpIfNotLT => {
                     let d = insn_d(insn) as i32;
                     (aux & 0xFF) < proto.max_stack_size as u32
                         && d != 0
@@ -8090,13 +9335,11 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                 }
                 LuauOpcode::JumpXEqKNil => {
                     let d = insn_d(insn) as i32;
-                    (aux & 0x7FFFFFFF) == 0 && d > 0
-                        && ((i as i32 + d) as usize) < proto.code.len()
+                    (aux & 0x7FFFFFFF) == 0 && d > 0 && ((i as i32 + d) as usize) < proto.code.len()
                 }
                 LuauOpcode::JumpXEqKB => {
                     let d = insn_d(insn) as i32;
-                    (aux & 0x7FFFFFFF) <= 1 && d > 0
-                        && ((i as i32 + d) as usize) < proto.code.len()
+                    (aux & 0x7FFFFFFF) <= 1 && d > 0 && ((i as i32 + d) as usize) < proto.code.len()
                 }
                 LuauOpcode::JumpXEqKN => {
                     let kidx = (aux & 0x00FFFFFF) as usize;
@@ -8113,29 +9356,29 @@ fn validate_aux_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                         && d > 0
                 }
                 LuauOpcode::FastCall2 => {
-                    (aux & 0xFF) < proto.max_stack_size as u32
-                        && insn_a(insn) <= 127
+                    (aux & 0xFF) < proto.max_stack_size as u32 && insn_a(insn) <= 127
                 }
                 LuauOpcode::FastCall2K => {
-                    (aux as usize) < proto.constants.len()
-                        && insn_a(insn) <= 127
+                    (aux as usize) < proto.constants.len() && insn_a(insn) <= 127
                 }
                 LuauOpcode::FastCall3 => {
                     (aux & 0xFF) < proto.max_stack_size as u32
                         && ((aux >> 8) & 0xFF) < proto.max_stack_size as u32
                         && insn_a(insn) <= 127
                 }
-                LuauOpcode::LoadKX => {
-                    (aux as usize) < proto.constants.len()
-                }
+                LuauOpcode::LoadKX => (aux as usize) < proto.constants.len(),
                 _ => true,
             };
 
-            if is_valid { valid += 1; }
+            if is_valid {
+                valid += 1;
+            }
         }
     }
 
-    if total == 0 { return 0.0; }
+    if total == 0 {
+        return 0.0;
+    }
     valid as f64 / total as f64
 }
 
@@ -8172,18 +9415,25 @@ fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
     // a rare opcode is a coin flip, and wrong mappings cascade garbage into
     // the lifter (LoadKX eats an AUX word, SubRK/DivRK swallow adjacent
     // instructions). Better to leave the byte unmapped.
-    let is_rare_never = |s: u8| matches!(LuauOpcode::from_u8(s),
-        LuauOpcode::Nop | LuauOpcode::Break | LuauOpcode::Coverage
-        | LuauOpcode::NativeCall);
+    let is_rare_never = |s: u8| {
+        matches!(
+            LuauOpcode::from_u8(s),
+            LuauOpcode::Nop | LuauOpcode::Break | LuauOpcode::Coverage | LuauOpcode::NativeCall
+        )
+    };
     let unmapped_standard: Vec<u8> = (0..84u8)
-        .filter(|&s| !ctx.assigned[s as usize]
-            && !DetectCtx::is_structural_required_standard_opcode(s)
-            && !is_rare_never(s)
-            && !DetectCtx::is_rare_standard_opcode(s)
-            && DetectCtx::opcode_can_appear_in_chunk(chunk, s))
+        .filter(|&s| {
+            !ctx.assigned[s as usize]
+                && !DetectCtx::is_structural_required_standard_opcode(s)
+                && !is_rare_never(s)
+                && !DetectCtx::is_rare_standard_opcode(s)
+                && DetectCtx::opcode_can_appear_in_chunk(chunk, s)
+        })
         .collect();
 
-    if unmapped_standard.is_empty() { return; }
+    if unmapped_standard.is_empty() {
+        return;
+    }
 
     // Walk instruction stream, counting occurrences of unmapped bytes at instruction positions.
     // When we hit a mapped opcode, we know its AUX status and can skip correctly.
@@ -8220,7 +9470,9 @@ fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Deterministic: byte ascending when frequency ties.
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    if candidates.is_empty() { return; }
+    if candidates.is_empty() {
+        return;
+    }
 
     // If we have exactly as many (or fewer) unmapped standard opcodes as candidates,
     // we can do targeted assignment. Pair them by AUX compatibility + frequency.
@@ -8229,43 +9481,60 @@ fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
         let aux_behavior = detect_aux_behavior(chunk, ctx);
 
         // Classify unmapped standard opcodes
-        let mut noaux_std: Vec<u8> = unmapped_standard.iter()
+        let mut noaux_std: Vec<u8> = unmapped_standard
+            .iter()
             .filter(|&&s| !LuauOpcode::from_u8(s).has_aux())
-            .copied().collect();
-        let mut aux_std: Vec<u8> = unmapped_standard.iter()
+            .copied()
+            .collect();
+        let mut aux_std: Vec<u8> = unmapped_standard
+            .iter()
             .filter(|&&s| LuauOpcode::from_u8(s).has_aux())
-            .copied().collect();
+            .copied()
+            .collect();
 
         // Sort by expected rarity (rare opcodes last), then opcode ascending.
         // Deterministic tiebreak ensures the same input produces the same output.
         let rarity = |op: u8| -> u32 {
-            if DetectCtx::is_rare_standard_opcode(op) { 10 }
-            else if DetectCtx::is_common_standard_opcode(op) { 0 }
-            else { 5 }
+            if DetectCtx::is_rare_standard_opcode(op) {
+                10
+            } else if DetectCtx::is_common_standard_opcode(op) {
+                0
+            } else {
+                5
+            }
         };
         noaux_std.sort_by(|a, b| rarity(*a).cmp(&rarity(*b)).then_with(|| a.cmp(b)));
         aux_std.sort_by(|a, b| rarity(*a).cmp(&rarity(*b)).then_with(|| a.cmp(b)));
 
         // Split candidates by AUX behavior
-        let mut noaux_cands: Vec<u8> = candidates.iter()
+        let mut noaux_cands: Vec<u8> = candidates
+            .iter()
             .filter(|&&(s, _)| aux_behavior.get(&s) != Some(&true))
             .map(|&(s, _)| s)
             .collect();
-        let mut aux_cands: Vec<u8> = candidates.iter()
+        let mut aux_cands: Vec<u8> = candidates
+            .iter()
             .filter(|&&(s, _)| aux_behavior.get(&s) == Some(&true))
             .map(|&(s, _)| s)
             .collect();
-        let ambiguous_cands: Vec<u8> = candidates.iter()
+        let ambiguous_cands: Vec<u8> = candidates
+            .iter()
             .filter(|&&(s, _)| !aux_behavior.contains_key(&s))
             .map(|&(s, _)| s)
             .collect();
 
         // Sort by instruction-position frequency descending (common opcodes -> high freq bytes),
         // tiebreak by byte value ascending for deterministic ordering.
-        noaux_cands.sort_by(|a, b| insn_pos_freq[*b as usize].cmp(&insn_pos_freq[*a as usize])
-            .then_with(|| a.cmp(b)));
-        aux_cands.sort_by(|a, b| insn_pos_freq[*b as usize].cmp(&insn_pos_freq[*a as usize])
-            .then_with(|| a.cmp(b)));
+        noaux_cands.sort_by(|a, b| {
+            insn_pos_freq[*b as usize]
+                .cmp(&insn_pos_freq[*a as usize])
+                .then_with(|| a.cmp(b))
+        });
+        aux_cands.sort_by(|a, b| {
+            insn_pos_freq[*b as usize]
+                .cmp(&insn_pos_freq[*a as usize])
+                .then_with(|| a.cmp(b))
+        });
 
         // Assign non-AUX: high-freq candidate -> common standard opcode
         for (cand, std_op) in noaux_cands.iter().zip(noaux_std.iter()) {
@@ -8286,11 +9555,13 @@ fn infer_from_instruction_positions(chunk: &Chunk, ctx: &mut DetectCtx) {
         // LoadKX on small files). Same reasoning as unmapped_standard above:
         // rare opcodes should only be assigned by their dedicated detectors.
         let leftover_std: Vec<u8> = (0..84u8)
-            .filter(|&s| !ctx.assigned[s as usize]
-                && !DetectCtx::is_structural_required_standard_opcode(s)
-                && !is_rare_never(s)
-                && !DetectCtx::is_rare_standard_opcode(s)
-                && DetectCtx::opcode_can_appear_in_chunk(chunk, s))
+            .filter(|&s| {
+                !ctx.assigned[s as usize]
+                    && !DetectCtx::is_structural_required_standard_opcode(s)
+                    && !is_rare_never(s)
+                    && !DetectCtx::is_rare_standard_opcode(s)
+                    && DetectCtx::opcode_can_appear_in_chunk(chunk, s)
+            })
             .collect();
         for (cand, std_op) in ambiguous_cands.iter().zip(leftover_std.iter()) {
             if !ctx.is_mapped(*cand) && !ctx.assigned[*std_op as usize] {
@@ -8326,12 +9597,16 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     // (e.g. LoadKX when no proto has > 32768 constants). See
     // `opcode_can_appear_in_chunk`.
     let unmapped_standard: Vec<u8> = (0..84u8)
-        .filter(|&s| !ctx.assigned[s as usize]
-            && !DetectCtx::is_structural_required_standard_opcode(s)
-            && DetectCtx::opcode_can_appear_in_chunk(chunk, s))
+        .filter(|&s| {
+            !ctx.assigned[s as usize]
+                && !DetectCtx::is_structural_required_standard_opcode(s)
+                && DetectCtx::opcode_can_appear_in_chunk(chunk, s)
+        })
         .collect();
 
-    if unmapped_standard.is_empty() { return; }
+    if unmapped_standard.is_empty() {
+        return;
+    }
 
     // ── Phase 0: Assign rare/never-appearing standard opcodes to zero-freq bytes FIRST ──
     // Opcodes like NOP, BREAK, COVERAGE, NATIVECALL typically never appear in real
@@ -8342,18 +9617,25 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Roblox's Luau compiler still emits this opcode for ipairs-style generic for
     // loops; it appears with high frequency (50-70x) in scripts like Animate.lua.
     // detect_forgloopinext finds its true shuffled byte via structural evidence.
-    let rare_standard: Vec<u8> = unmapped_standard.iter()
-        .filter(|&&s| matches!(LuauOpcode::from_u8(s),
-            LuauOpcode::Nop | LuauOpcode::Break | LuauOpcode::Coverage
-            | LuauOpcode::NativeCall))
-        .copied().collect();
+    let rare_standard: Vec<u8> = unmapped_standard
+        .iter()
+        .filter(|&&s| {
+            matches!(
+                LuauOpcode::from_u8(s),
+                LuauOpcode::Nop | LuauOpcode::Break | LuauOpcode::Coverage | LuauOpcode::NativeCall
+            )
+        })
+        .copied()
+        .collect();
 
     if !rare_standard.is_empty() {
         let mut zero_freq_bytes: Vec<u8> = (0..=255u8)
             .filter(|&s| !ctx.is_mapped(s) && ctx.freq[s as usize] == 0)
             .collect();
         for std_op in &rare_standard {
-            if ctx.assigned[*std_op as usize] { continue; }
+            if ctx.assigned[*std_op as usize] {
+                continue;
+            }
             if let Some(shuffled) = zero_freq_bytes.pop() {
                 ctx.try_assign_force(shuffled, *std_op);
             }
@@ -8363,18 +9645,24 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Re-collect after Phase 0 assignments — still exclude structural-required
     // and chunk-impossible opcodes.
     let unmapped_standard: Vec<u8> = (0..84u8)
-        .filter(|&s| !ctx.assigned[s as usize]
-            && !DetectCtx::is_structural_required_standard_opcode(s)
-            && DetectCtx::opcode_can_appear_in_chunk(chunk, s))
+        .filter(|&s| {
+            !ctx.assigned[s as usize]
+                && !DetectCtx::is_structural_required_standard_opcode(s)
+                && DetectCtx::opcode_can_appear_in_chunk(chunk, s)
+        })
         .collect();
-    if unmapped_standard.is_empty() { return; }
+    if unmapped_standard.is_empty() {
+        return;
+    }
 
     // Collect unmapped shuffled bytes that actually appear in bytecode
     let unmapped_shuffled: Vec<u8> = (0..=255u8)
         .filter(|&s| !ctx.is_mapped(s) && ctx.freq[s as usize] > 0)
         .collect();
 
-    if unmapped_shuffled.is_empty() { return; }
+    if unmapped_shuffled.is_empty() {
+        return;
+    }
 
     // Detect AUX behavior for unmapped bytes
     let aux_behavior = detect_aux_behavior(chunk, ctx);
@@ -8388,18 +9676,26 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     let mut pairs: Vec<(u8, u8, f64)> = Vec::new();
 
     for &shuffled in &unmapped_shuffled {
-        if ctx.is_mapped(shuffled) { continue; }
+        if ctx.is_mapped(shuffled) {
+            continue;
+        }
         let s_freq = ctx.freq[shuffled as usize];
         let s_is_aux = aux_behavior.get(&shuffled) == Some(&true);
         let s_is_noaux = aux_behavior.get(&shuffled) == Some(&false);
 
         for &standard in &unmapped_standard {
-            if ctx.assigned[standard as usize] { continue; }
+            if ctx.assigned[standard as usize] {
+                continue;
+            }
             let op_wants_aux = std_has_aux[standard as usize];
 
             // AUX compatibility check — strong signal
-            if s_is_aux && !op_wants_aux { continue; } // AUX byte can't be non-AUX opcode
-            if s_is_noaux && op_wants_aux { continue; } // non-AUX byte can't be AUX opcode
+            if s_is_aux && !op_wants_aux {
+                continue;
+            } // AUX byte can't be non-AUX opcode
+            if s_is_noaux && op_wants_aux {
+                continue;
+            } // non-AUX byte can't be AUX opcode
 
             let mut score = 0.0f64;
 
@@ -8420,8 +9716,12 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
             score += 0.30 * freq_score;
 
             // AUX agreement bonus
-            if s_is_aux && op_wants_aux { score += 0.15; }
-            if s_is_noaux && !op_wants_aux { score += 0.15; }
+            if s_is_aux && op_wants_aux {
+                score += 0.15;
+            }
+            if s_is_noaux && !op_wants_aux {
+                score += 0.15;
+            }
 
             if score > 0.10 {
                 pairs.push((shuffled, standard, score));
@@ -8434,7 +9734,9 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     pairs.sort_by(|a, b| {
         let sa = (a.2 * 1000.0) as i64;
         let sb = (b.2 * 1000.0) as i64;
-        sb.cmp(&sa).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
+        sb.cmp(&sa)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
     });
 
     // Greedy assignment — high-confidence pairs only.
@@ -8448,7 +9750,9 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     // so `remap_chunk` can report them as unresolved instructions.
     for threshold in &[COMPLETION_MIN_SCORE] {
         for &(shuffled, standard, score) in &pairs {
-            if ctx.is_mapped(shuffled) || ctx.assigned[standard as usize] { continue; }
+            if ctx.is_mapped(shuffled) || ctx.assigned[standard as usize] {
+                continue;
+            }
             if score >= *threshold {
                 ctx.try_assign_force(shuffled, standard);
             }
@@ -8461,19 +9765,26 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     // Still exclude structural-required ops — even brute-force would assign them
     // based on weak AUX-shape validation.
     let remaining_std: Vec<u8> = (0..84u8)
-        .filter(|&s| !ctx.assigned[s as usize]
-            && !DetectCtx::is_structural_required_standard_opcode(s)
-            && DetectCtx::opcode_can_appear_in_chunk(chunk, s))
+        .filter(|&s| {
+            !ctx.assigned[s as usize]
+                && !DetectCtx::is_structural_required_standard_opcode(s)
+                && DetectCtx::opcode_can_appear_in_chunk(chunk, s)
+        })
         .collect();
     let mut remaining_shuffled: Vec<u8> = (0..=255u8)
         .filter(|&s| !ctx.is_mapped(s) && ctx.freq[s as usize] > 0)
         .collect();
 
-    if remaining_std.is_empty() || remaining_shuffled.is_empty() { return; }
+    if remaining_std.is_empty() || remaining_shuffled.is_empty() {
+        return;
+    }
 
     // Sort remaining shuffled by frequency descending, byte ascending as deterministic tiebreak.
-    remaining_shuffled.sort_by(|a, b| ctx.freq[*b as usize].cmp(&ctx.freq[*a as usize])
-        .then_with(|| a.cmp(b)));
+    remaining_shuffled.sort_by(|a, b| {
+        ctx.freq[*b as usize]
+            .cmp(&ctx.freq[*a as usize])
+            .then_with(|| a.cmp(b))
+    });
 
     let n_std = remaining_std.len();
     let n_shuf = remaining_shuffled.len();
@@ -8504,8 +9815,12 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
                     s += format_score_for_opcode(chunk, shuf, std_op);
                 }
                 s += 0.3 * frequency_plausibility(ctx, ctx.freq[shuf as usize], std_op);
-                if s_is_aux && op_wants_aux { s += 0.1; }
-                if s_is_noaux && !op_wants_aux { s += 0.1; }
+                if s_is_aux && op_wants_aux {
+                    s += 0.1;
+                }
+                if s_is_noaux && !op_wants_aux {
+                    s += 0.1;
+                }
                 row.push(s);
             }
             score_matrix.push(row);
@@ -8525,7 +9840,9 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
                 // for its byte — otherwise leave the byte unmapped so it surfaces
                 // as an unresolved instruction instead of a confident guess.
                 let score = score_matrix[i][*j];
-                if score < PERMUTATION_MIN_SCORE { continue; }
+                if score < PERMUTATION_MIN_SCORE {
+                    continue;
+                }
                 let runner_up = (0..n_shuf)
                     .filter(|&k| k != *j)
                     .map(|k| score_matrix[i][k])
@@ -8542,28 +9859,54 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
         // ── Fallback: Scored greedy matching for larger N ──
         // Instead of blind frequency-rank zip, score each pair and greedily
         // assign the best-scoring pairs first.
-        let mut noaux_std: Vec<u8> = remaining_std.iter()
+        let mut noaux_std: Vec<u8> = remaining_std
+            .iter()
             .filter(|&&s| !std_has_aux[s as usize])
-            .copied().collect();
-        let mut aux_std: Vec<u8> = remaining_std.iter()
+            .copied()
+            .collect();
+        let mut aux_std: Vec<u8> = remaining_std
+            .iter()
             .filter(|&&s| std_has_aux[s as usize])
-            .copied().collect();
+            .copied()
+            .collect();
 
-        let noaux_shuffled: Vec<u8> = remaining_shuffled.iter()
+        let noaux_shuffled: Vec<u8> = remaining_shuffled
+            .iter()
             .filter(|&&s| !ctx.is_mapped(s) && aux_behavior.get(&s) != Some(&true))
-            .copied().collect();
-        let aux_shuffled: Vec<u8> = remaining_shuffled.iter()
+            .copied()
+            .collect();
+        let aux_shuffled: Vec<u8> = remaining_shuffled
+            .iter()
             .filter(|&&s| !ctx.is_mapped(s) && aux_behavior.get(&s) == Some(&true))
-            .copied().collect();
-        let ambiguous_shuffled: Vec<u8> = remaining_shuffled.iter()
+            .copied()
+            .collect();
+        let ambiguous_shuffled: Vec<u8> = remaining_shuffled
+            .iter()
             .filter(|&&s| !ctx.is_mapped(s) && !aux_behavior.contains_key(&s))
-            .copied().collect();
+            .copied()
+            .collect();
 
         // Non-AUX: scored greedy assignment
-        scored_greedy_assign(chunk, ctx, &mut noaux_std, &noaux_shuffled, &std_has_aux, &aux_behavior, COMPLETION_MIN_SCORE);
+        scored_greedy_assign(
+            chunk,
+            ctx,
+            &mut noaux_std,
+            &noaux_shuffled,
+            &std_has_aux,
+            &aux_behavior,
+            COMPLETION_MIN_SCORE,
+        );
 
         // AUX: scored greedy assignment
-        scored_greedy_assign(chunk, ctx, &mut aux_std, &aux_shuffled, &std_has_aux, &aux_behavior, COMPLETION_MIN_SCORE);
+        scored_greedy_assign(
+            chunk,
+            ctx,
+            &mut aux_std,
+            &aux_shuffled,
+            &std_has_aux,
+            &aux_behavior,
+            COMPLETION_MIN_SCORE,
+        );
 
         // The third bucket — bytes whose AUX behaviour could not be classified at
         // all — used to be handed EVERY remaining non-structural opcode with no
@@ -8578,8 +9921,9 @@ fn permutation_complete(chunk: &Chunk, ctx: &mut DetectCtx) {
     // ── Final: assign remaining zero-freq shuffled bytes to any leftover standard opcodes ──
     // (excluding structural-required — those must stay unmapped if not detected)
     let leftover_std: Vec<u8> = (0..84u8)
-        .filter(|&s| !ctx.assigned[s as usize]
-            && !DetectCtx::is_structural_required_standard_opcode(s))
+        .filter(|&s| {
+            !ctx.assigned[s as usize] && !DetectCtx::is_structural_required_standard_opcode(s)
+        })
         .collect();
     if !leftover_std.is_empty() {
         let mut zero_freq: Vec<u8> = (0..=255u8)
@@ -8628,13 +9972,19 @@ fn scored_greedy_assign(
 ) {
     let mut scored_pairs: Vec<(u8, u8, f64)> = Vec::new();
     for &std_op in std_ops.iter() {
-        if ctx.assigned[std_op as usize] { continue; }
+        if ctx.assigned[std_op as usize] {
+            continue;
+        }
         let op_wants_aux = std_has_aux[std_op as usize];
         for &shuf in shuffled_candidates {
-            if ctx.is_mapped(shuf) { continue; }
+            if ctx.is_mapped(shuf) {
+                continue;
+            }
             let s_is_aux = aux_behavior.get(&shuf) == Some(&true);
             let s_is_noaux = aux_behavior.get(&shuf) == Some(&false);
-            if (s_is_aux && !op_wants_aux) || (s_is_noaux && op_wants_aux) { continue; }
+            if (s_is_aux && !op_wants_aux) || (s_is_noaux && op_wants_aux) {
+                continue;
+            }
 
             let mut score = 0.0f64;
             if op_wants_aux {
@@ -8649,7 +9999,9 @@ fn scored_greedy_assign(
     scored_pairs.sort_by(|a, b| {
         let sa = (a.2 * 1000.0) as i64;
         let sb = (b.2 * 1000.0) as i64;
-        sb.cmp(&sa).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
+        sb.cmp(&sa)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
     });
     // Ambiguity gate.
     //
@@ -8667,7 +10019,9 @@ fn scored_greedy_assign(
     // instruction, which is visible, whereas a wrong opcode is not.
     let mut best_for_byte: HashMap<u8, (f64, f64)> = HashMap::new(); // shuf -> (best, second)
     for &(shuf, _std_op, score) in &scored_pairs {
-        let e = best_for_byte.entry(shuf).or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY));
+        let e = best_for_byte
+            .entry(shuf)
+            .or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY));
         if score > e.0 {
             e.1 = e.0;
             e.0 = score;
@@ -8677,8 +10031,12 @@ fn scored_greedy_assign(
     }
 
     for &(shuf, std_op, score) in &scored_pairs {
-        if score < min_score { break; } // sorted descending — nothing after this qualifies
-        if ctx.is_mapped(shuf) || ctx.assigned[std_op as usize] { continue; }
+        if score < min_score {
+            break;
+        } // sorted descending — nothing after this qualifies
+        if ctx.is_mapped(shuf) || ctx.assigned[std_op as usize] {
+            continue;
+        }
         if let Some(&(best, second)) = best_for_byte.get(&shuf) {
             if second.is_finite() && best - second < COMPLETION_MIN_MARGIN {
                 continue;
@@ -8691,7 +10049,257 @@ fn scored_greedy_assign(
 /// Find the best permutation assignment of n_std standard opcodes to n_shuf shuffled bytes.
 /// Returns the column indices for each row (standard opcode) that maximize total score.
 /// Uses recursive search with pruning for N <= 8.
-fn find_best_permutation(score_matrix: &[Vec<f64>], n_std: usize, n_shuf: usize) -> Option<Vec<usize>> {
+///
+/// The answer is defined by the plain depth-first search kept below as
+/// [`find_best_permutation_reference`]: rows in order, columns ascending, and
+/// a leaf replaces the incumbent only when its left-to-right float sum is
+/// STRICTLY greater. Its only pruning was a fixed 1.5-per-row ceiling, so on a
+/// 8 x 20 matrix whose rows compete for the same few bytes it walked a large
+/// part of the 20P8 = 5.1e9 leaves: 30-60 s per decompile, inside the opmap
+/// database fingerprint, on 3+ corpus files (e57a737d..., 00160,
+/// svc_121_03190).
+///
+/// This keeps that search order and that ceiling, and adds two cuts, each of
+/// which only skips a subtree in which no leaf can be STRICTLY greater than
+/// the incumbent. Skipping such a subtree changes neither the incumbent nor
+/// `best` (which only moves at a replacing leaf), so every later decision and
+/// the returned assignment are exactly the reference's.
+///
+/// 1. Exact sub-optimum. `V(mask)` is the best total the remaining rows can
+///    still reach on the unused columns (memoised on the used-column mask; the
+///    row is its popcount). A leaf below sums to at most `running + V(mask)`
+///    up to float rounding, which is covered by a relative margin many orders
+///    of magnitude above the worst-case error of an 8-term sum.
+/// 2. Float-monotone row ceiling. For each remaining row, its best score over
+///    the unused columns, added to `running` in the same order as the leaf
+///    sum. Round-to-nearest addition is monotone, so this is a hard bound on
+///    the leaf's float sum with no margin: it settles exact ties (e.g. every
+///    remaining row offering the same value) that cut 1 must leave open.
+/// 3. Twin columns. At row `r`, column `j` is skipped while some UNUSED
+///    column `j' < j` is bit-identical to it on every row `r..n_std`. Every
+///    leaf below `r -> j` has a twin (swap `j` and `j'`) with the same cell
+///    values in the same row order, hence the bit-identical float sum, and
+///    the twin comes first in DFS order. Every bound the search tests
+///    (the 1.5 ceiling, `V(mask)`, the row ceiling) sees the same running
+///    sum and the same multiset of remaining cells on both paths, and
+///    `best` only grows, so whenever the later leaf would be reached the
+///    twin was reached first and `best >= sum(twin) = sum(leaf)`: the later
+///    leaf can never replace. This settles the residual hang shape, an
+///    8 x 20 matrix whose rows are all `[0.3, 0.4, 0.3 x 18]` (svc_121_01209):
+///    exact float ties across 19 identical columns that cuts 1 and 2 cannot
+///    close, so the search walked a large part of 20P8 leaves (~60 s).
+fn find_best_permutation(
+    score_matrix: &[Vec<f64>],
+    n_std: usize,
+    n_shuf: usize,
+) -> Option<Vec<usize>> {
+    // Masks index columns (the caller caps n_shuf at 20); cut 1 is off beyond 32.
+    let memo = (n_shuf <= 32).then(HashMap::new);
+    // Largest magnitude of a usable cell: scales the rounding margin of cut 1.
+    let max_abs = score_matrix
+        .iter()
+        .take(n_std)
+        .flat_map(|r| r.iter().take(n_shuf))
+        .filter(|s| **s > -50.0 && s.is_finite())
+        .fold(0.0f64, |m, s| m.max(s.abs()));
+
+    /// Best float total rows `popcount(mask)..n_std` can reach on the columns
+    /// not in `mask`; NEG_INFINITY when they cannot all be placed.
+    fn sub_optimum(
+        mask: u32,
+        n_std: usize,
+        n_shuf: usize,
+        score_matrix: &[Vec<f64>],
+        memo: &mut HashMap<u32, f64>,
+    ) -> f64 {
+        let row = mask.count_ones() as usize;
+        if row >= n_std {
+            return 0.0;
+        }
+        if let Some(&v) = memo.get(&mask) {
+            return v;
+        }
+        let mut best = f64::NEG_INFINITY;
+        for j in 0..n_shuf {
+            let s = score_matrix[row][j];
+            // NaN cells never produce a replacing leaf; skip them like `-100`.
+            if mask & (1 << j) != 0 || !(s > -50.0) {
+                continue;
+            }
+            let rest = sub_optimum(mask | (1 << j), n_std, n_shuf, score_matrix, memo);
+            if rest == f64::NEG_INFINITY {
+                continue;
+            }
+            let v = s + rest;
+            if v > best {
+                best = v;
+            }
+        }
+        memo.insert(mask, best);
+        best
+    }
+
+    /// Upper bound on the float sum of every leaf below `(row, running)`:
+    /// `running + max_unused(row) + max_unused(row+1) + ...`, left to right.
+    /// NEG_INFINITY when some remaining row has no usable column left.
+    fn leaf_sum_bound(
+        row: usize,
+        n_std: usize,
+        n_shuf: usize,
+        score_matrix: &[Vec<f64>],
+        used: &[bool],
+        running: f64,
+    ) -> f64 {
+        let mut bound = running;
+        for r in row..n_std {
+            let mut m = f64::NEG_INFINITY;
+            for j in 0..n_shuf {
+                let s = score_matrix[r][j];
+                if !used[j] && s > -50.0 && s > m {
+                    m = s;
+                }
+            }
+            if m == f64::NEG_INFINITY {
+                return f64::NEG_INFINITY;
+            }
+            bound += m;
+        }
+        bound
+    }
+
+    struct Search<'a> {
+        n_std: usize,
+        n_shuf: usize,
+        m: &'a [Vec<f64>],
+        max_abs: f64,
+        memo: Option<HashMap<u32, f64>>,
+        mask: u32,
+        current: Vec<usize>,
+        used: Vec<bool>,
+        /// `used` as a bit set (only read when `twin_lower` is Some, i.e.
+        /// n_shuf <= 64).
+        used_mask: u64,
+        /// `twin_lower[row][j]`: the columns `j' < j` whose cells are
+        /// bit-identical to column `j`'s on every row `row..n_std`.
+        twin_lower: Option<Vec<Vec<u64>>>,
+        best_score: f64,
+        best_assignment: Option<Vec<usize>>,
+    }
+
+    impl Search<'_> {
+        fn go(&mut self, row: usize, running_score: f64) {
+            if row == self.n_std {
+                if running_score > self.best_score {
+                    self.best_score = running_score;
+                    self.best_assignment = Some(self.current.clone());
+                }
+                return;
+            }
+            // The reference's own ceiling (kept: it is part of what defines the answer).
+            let max_remaining = (self.n_std - row) as f64 * 1.5;
+            if running_score + max_remaining <= self.best_score {
+                return;
+            }
+            // Cut 1: exact sub-optimum plus a rounding margin.
+            if let Some(memo) = self.memo.as_mut() {
+                let v = sub_optimum(self.mask, self.n_std, self.n_shuf, self.m, memo);
+                if v == f64::NEG_INFINITY {
+                    return;
+                }
+                let margin = 1e-9
+                    * (1.0 + running_score.abs() + (self.n_std - row) as f64 * self.max_abs);
+                if running_score + v + margin <= self.best_score {
+                    return;
+                }
+            }
+            // Cut 2: float-monotone row ceiling (exact, settles exact ties).
+            if leaf_sum_bound(row, self.n_std, self.n_shuf, self.m, &self.used, running_score)
+                <= self.best_score
+            {
+                return;
+            }
+            for j in 0..self.n_shuf {
+                if self.used[j] {
+                    continue;
+                }
+                // Cut 3: twin columns (see `twin_lower`).
+                if let Some(tw) = self.twin_lower.as_ref() {
+                    if tw[row][j] & !self.used_mask != 0 {
+                        continue;
+                    }
+                }
+                let pair_score = self.m[row][j];
+                if pair_score <= -50.0 {
+                    continue;
+                } // Skip hard incompatibilities
+                self.used[j] = true;
+                self.used_mask |= 1u64 << (j & 63);
+                if j < 32 {
+                    self.mask |= 1 << j;
+                }
+                self.current[row] = j;
+                self.go(row + 1, running_score + pair_score);
+                self.used[j] = false;
+                self.used_mask &= !(1u64 << (j & 63));
+                if j < 32 {
+                    self.mask &= !(1 << j);
+                }
+            }
+        }
+    }
+
+    let mut s = Search {
+        n_std,
+        n_shuf,
+        m: score_matrix,
+        max_abs,
+        memo,
+        mask: 0,
+        current: vec![0usize; n_std],
+        used: vec![false; n_shuf],
+        used_mask: 0,
+        twin_lower: twin_lower_columns(score_matrix, n_std, n_shuf),
+        best_score: f64::NEG_INFINITY,
+        best_assignment: None,
+    };
+    s.go(0, 0.0);
+    s.best_assignment
+}
+
+/// For each row `r` and column `j`, the bit set of columns `j' < j` whose
+/// cells are bit-identical (`f64::to_bits`) to column `j`'s on every row
+/// `r..n_std` (cut 3 of [`find_best_permutation`]). None above 64 columns.
+fn twin_lower_columns(score_matrix: &[Vec<f64>], n_std: usize, n_shuf: usize) -> Option<Vec<Vec<u64>>> {
+    if n_shuf > 64 || n_std == 0 {
+        return None;
+    }
+    let mut out = vec![vec![0u64; n_shuf]; n_std];
+    // Walk rows bottom-up: identical on `r..` = identical on `r+1..` and on row r.
+    let mut below = vec![!0u64; n_shuf]; // rows n_std.. (empty): all lower columns
+    for r in (0..n_std).rev() {
+        let row = &score_matrix[r];
+        for j in 0..n_shuf {
+            let mut set = 0u64;
+            for jp in 0..j {
+                if below[j] & (1u64 << jp) != 0 && row[jp].to_bits() == row[j].to_bits() {
+                    set |= 1u64 << jp;
+                }
+            }
+            out[r][j] = set;
+        }
+        below.clone_from(&out[r]);
+    }
+    Some(out)
+}
+
+/// The original exhaustive search, kept as the oracle that defines
+/// [`find_best_permutation`]'s answer (see `perm_search_matches_reference_*`).
+#[cfg(test)]
+fn find_best_permutation_reference(
+    score_matrix: &[Vec<f64>],
+    n_std: usize,
+    n_shuf: usize,
+) -> Option<Vec<usize>> {
     let mut best_score = f64::NEG_INFINITY;
     let mut best_assignment: Option<Vec<usize>> = None;
     let mut current = vec![0usize; n_std];
@@ -8721,18 +10329,41 @@ fn find_best_permutation(score_matrix: &[Vec<f64>], n_std: usize, n_shuf: usize)
             return;
         }
         for j in 0..n_shuf {
-            if used[j] { continue; }
+            if used[j] {
+                continue;
+            }
             let pair_score = score_matrix[row][j];
-            if pair_score <= -50.0 { continue; } // Skip hard incompatibilities
+            if pair_score <= -50.0 {
+                continue;
+            } // Skip hard incompatibilities
             used[j] = true;
             current[row] = j;
-            search(row + 1, n_std, n_shuf, score_matrix, current, used,
-                   running_score + pair_score, best_score, best_assignment);
+            search(
+                row + 1,
+                n_std,
+                n_shuf,
+                score_matrix,
+                current,
+                used,
+                running_score + pair_score,
+                best_score,
+                best_assignment,
+            );
             used[j] = false;
         }
     }
 
-    search(0, n_std, n_shuf, score_matrix, &mut current, &mut used, 0.0, &mut best_score, &mut best_assignment);
+    search(
+        0,
+        n_std,
+        n_shuf,
+        score_matrix,
+        &mut current,
+        &mut used,
+        0.0,
+        &mut best_score,
+        &mut best_assignment,
+    );
     best_assignment
 }
 
@@ -8744,7 +10375,9 @@ fn format_score_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
 
     for proto in &chunk.protos {
         for &insn in &proto.code {
-            if insn_op(insn) != shuffled { continue; }
+            if insn_op(insn) != shuffled {
+                continue;
+            }
             total += 1;
             let a = insn_a(insn);
             let b = insn_b(insn);
@@ -8756,8 +10389,9 @@ fn format_score_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
 
             let ok = match op {
                 // AB0 format (C must be 0)
-                LuauOpcode::Move | LuauOpcode::Not | LuauOpcode::Minus | LuauOpcode::Length =>
-                    c == 0 && a < ms && b < ms,
+                LuauOpcode::Move | LuauOpcode::Not | LuauOpcode::Minus | LuauOpcode::Length => {
+                    c == 0 && a < ms && b < ms
+                }
                 LuauOpcode::GetUpval => c == 0 && a < ms && b < nu,
                 LuauOpcode::SetUpval => c == 0 && a < ms && b < nu,
                 LuauOpcode::CloseUpvals => b == 0 && c == 0 && a < ms,
@@ -8770,37 +10404,50 @@ fn format_score_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                 LuauOpcode::JumpBack => d < 0,
                 LuauOpcode::JumpIf | LuauOpcode::JumpIfNot => a < ms && d != 0,
                 // NEWCLOSURE: D is a direct index into proto.child_protos.
-                LuauOpcode::NewClosure =>
-                    a < ms && (d as u16 as usize) < proto.child_protos.len().max(1),
+                LuauOpcode::NewClosure => {
+                    a < ms && (d as u16 as usize) < proto.child_protos.len().max(1)
+                }
                 // DUPCLOSURE: D is a CONSTANTS index, and constants[D] must be
                 // a Closure variant. This is NOT a child_protos index — validating
                 // against child_protos.len() rejected legitimate DUPCLOSURE bytes,
                 // causing "unresolved closure" markers in the lifter output.
-                LuauOpcode::DupClosure =>
+                LuauOpcode::DupClosure => {
                     a < ms
                         && d >= 0
                         && matches!(
                             proto.constants.get(d as u16 as usize),
                             Some(Constant::Closure(_))
-                        ),
+                        )
+                }
                 LuauOpcode::DupTable => a < ms && (d as u16 as usize) < proto.constants.len(),
                 LuauOpcode::ForNPrep | LuauOpcode::ForNLoop => a < ms,
-                LuauOpcode::ForGPrep | LuauOpcode::ForGPrepINext | LuauOpcode::ForGPrepNext =>
-                    a < ms,
+                LuauOpcode::ForGPrep | LuauOpcode::ForGPrepINext | LuauOpcode::ForGPrepNext => {
+                    a < ms
+                }
                 // ABC reg,reg,reg
-                LuauOpcode::Add | LuauOpcode::Sub | LuauOpcode::Mul |
-                LuauOpcode::Div | LuauOpcode::Mod | LuauOpcode::Pow |
-                LuauOpcode::IDiv =>
-                    a < ms && b < ms && c < ms,
-                LuauOpcode::And | LuauOpcode::Or | LuauOpcode::GetTable | LuauOpcode::SetTable =>
-                    a < ms && b < ms && c < ms,
+                LuauOpcode::Add
+                | LuauOpcode::Sub
+                | LuauOpcode::Mul
+                | LuauOpcode::Div
+                | LuauOpcode::Mod
+                | LuauOpcode::Pow
+                | LuauOpcode::IDiv => a < ms && b < ms && c < ms,
+                LuauOpcode::And | LuauOpcode::Or | LuauOpcode::GetTable | LuauOpcode::SetTable => {
+                    a < ms && b < ms && c < ms
+                }
                 // ABC reg,reg,const
-                LuauOpcode::AddK | LuauOpcode::SubK | LuauOpcode::MulK |
-                LuauOpcode::DivK | LuauOpcode::ModK | LuauOpcode::PowK |
-                LuauOpcode::IDivK | LuauOpcode::AndK | LuauOpcode::OrK =>
-                    a < ms && b < ms && (c as usize) < proto.constants.len(),
-                LuauOpcode::SubRK | LuauOpcode::DivRK =>
-                    a < ms && (b as usize) < proto.constants.len() && c < ms,
+                LuauOpcode::AddK
+                | LuauOpcode::SubK
+                | LuauOpcode::MulK
+                | LuauOpcode::DivK
+                | LuauOpcode::ModK
+                | LuauOpcode::PowK
+                | LuauOpcode::IDivK
+                | LuauOpcode::AndK
+                | LuauOpcode::OrK => a < ms && b < ms && (c as usize) < proto.constants.len(),
+                LuauOpcode::SubRK | LuauOpcode::DivRK => {
+                    a < ms && (b as usize) < proto.constants.len() && c < ms
+                }
                 // ABC with special constraints
                 LuauOpcode::Concat => a < ms && b < ms && c < ms && b <= c,
                 LuauOpcode::GetTableN | LuauOpcode::SetTableN => a < ms && b < ms,
@@ -8813,49 +10460,82 @@ fn format_score_for_opcode(chunk: &Chunk, shuffled: u8, standard: u8) -> f64 {
                 // Default: accept if A < maxstack (loose)
                 _ => a < ms,
             };
-            if ok { valid += 1; }
+            if ok {
+                valid += 1;
+            }
         }
     }
-    if total == 0 { return 0.0; }
+    if total == 0 {
+        return 0.0;
+    }
     valid as f64 / total as f64
 }
 
 /// Score frequency plausibility: does the shuffled byte's frequency match what we'd expect
 /// for this standard opcode?
 fn frequency_plausibility(ctx: &DetectCtx, shuffled_freq: u32, standard: u8) -> f64 {
-    if ctx.total_insns == 0 { return 0.5; }
+    if ctx.total_insns == 0 {
+        return 0.5;
+    }
     let pct = (shuffled_freq as f64 / ctx.total_insns as f64) * 100.0;
 
     // Expected frequency tiers
     let (min_pct, max_pct) = match LuauOpcode::from_u8(standard) {
         // Very common (>2%)
-        LuauOpcode::Move | LuauOpcode::Call | LuauOpcode::Return |
-        LuauOpcode::LoadK | LuauOpcode::GetImport | LuauOpcode::GetTableKS |
-        LuauOpcode::Jump | LuauOpcode::JumpIfNot | LuauOpcode::Capture =>
-            (0.5, 30.0),
+        LuauOpcode::Move
+        | LuauOpcode::Call
+        | LuauOpcode::Return
+        | LuauOpcode::LoadK
+        | LuauOpcode::GetImport
+        | LuauOpcode::GetTableKS
+        | LuauOpcode::Jump
+        | LuauOpcode::JumpIfNot
+        | LuauOpcode::Capture => (0.5, 30.0),
         // Common (0.5-5%)
-        LuauOpcode::NameCall | LuauOpcode::NewClosure | LuauOpcode::SetTableKS |
-        LuauOpcode::JumpIf | LuauOpcode::LoadB | LuauOpcode::LoadN |
-        LuauOpcode::LoadNil | LuauOpcode::SetList | LuauOpcode::NewTable =>
-            (0.1, 10.0),
+        LuauOpcode::NameCall
+        | LuauOpcode::NewClosure
+        | LuauOpcode::SetTableKS
+        | LuauOpcode::JumpIf
+        | LuauOpcode::LoadB
+        | LuauOpcode::LoadN
+        | LuauOpcode::LoadNil
+        | LuauOpcode::SetList
+        | LuauOpcode::NewTable => (0.1, 10.0),
         // Moderate (0.01-2%)
-        LuauOpcode::Add | LuauOpcode::Sub | LuauOpcode::Mul | LuauOpcode::Div |
-        LuauOpcode::GetUpval | LuauOpcode::SetUpval | LuauOpcode::Concat |
-        LuauOpcode::And | LuauOpcode::Or | LuauOpcode::GetTable | LuauOpcode::SetTable =>
-            (0.01, 5.0),
+        LuauOpcode::Add
+        | LuauOpcode::Sub
+        | LuauOpcode::Mul
+        | LuauOpcode::Div
+        | LuauOpcode::GetUpval
+        | LuauOpcode::SetUpval
+        | LuauOpcode::Concat
+        | LuauOpcode::And
+        | LuauOpcode::Or
+        | LuauOpcode::GetTable
+        | LuauOpcode::SetTable => (0.01, 5.0),
         // Rare (<0.5%)
-        LuauOpcode::Nop | LuauOpcode::Break | LuauOpcode::Coverage |
-        LuauOpcode::NativeCall | LuauOpcode::LoadKX | LuauOpcode::JumpX |
-        LuauOpcode::FastCall3 | LuauOpcode::SubRK | LuauOpcode::DivRK |
-        LuauOpcode::IDiv | LuauOpcode::IDivK =>
-            (0.0, 1.0),
+        LuauOpcode::Nop
+        | LuauOpcode::Break
+        | LuauOpcode::Coverage
+        | LuauOpcode::NativeCall
+        | LuauOpcode::LoadKX
+        | LuauOpcode::JumpX
+        | LuauOpcode::FastCall3
+        | LuauOpcode::SubRK
+        | LuauOpcode::DivRK
+        | LuauOpcode::IDiv
+        | LuauOpcode::IDivK => (0.0, 1.0),
         // Default moderate
         _ => (0.0, 10.0),
     };
 
-    if pct >= min_pct && pct <= max_pct { 1.0 }
-    else if pct < min_pct { (pct / min_pct.max(0.001)).min(1.0) * 0.5 }
-    else { (max_pct / pct).min(1.0) * 0.5 }
+    if pct >= min_pct && pct <= max_pct {
+        1.0
+    } else if pct < min_pct {
+        (pct / min_pct.max(0.001)).min(1.0) * 0.5
+    } else {
+        (max_pct / pct).min(1.0) * 0.5
+    }
 }
 
 /// TIER 7: Frequency-rank matching for remaining unmapped opcodes.
@@ -8868,16 +10548,21 @@ fn frequency_plausibility(ctx: &DetectCtx, shuffled_freq: u32, standard: u8) -> 
 ///   means wrong op name like ADD vs SUB, but no AUX cascading failures)
 /// - Phase 3: Match AUX opcodes with content validation (validates AUX word format)
 fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
-    if ctx.total_insns < 100 { return; }
+    if ctx.total_insns < 100 {
+        return;
+    }
 
     // ── Phase 1: Map rare opcodes to zero-frequency shuffled bytes ──
     let rare_standard: Vec<u8> = [
-        LuauOpcode::Nop, LuauOpcode::Break,
-        LuauOpcode::Coverage, LuauOpcode::NativeCall,
-    ].iter()
-        .filter(|&&op| !ctx.assigned[op as usize])
-        .map(|&op| op as u8)
-        .collect();
+        LuauOpcode::Nop,
+        LuauOpcode::Break,
+        LuauOpcode::Coverage,
+        LuauOpcode::NativeCall,
+    ]
+    .iter()
+    .filter(|&&op| !ctx.assigned[op as usize])
+    .map(|&op| op as u8)
+    .collect();
 
     let mut zero_freq: Vec<u8> = (0..=255u8)
         .filter(|&s| !ctx.is_mapped(s) && ctx.freq[s as usize] == 0)
@@ -8917,25 +10602,39 @@ fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
     // accumulation from other files will fill in the missing entry.
     let aux_priority: Vec<u8> = [
         // Most distinctive AUX formats (easy to validate)
-        LuauOpcode::GetTableKS, LuauOpcode::SetTableKS, LuauOpcode::NameCall,
-        LuauOpcode::GetGlobal, LuauOpcode::SetGlobal, LuauOpcode::GetImport,
-        LuauOpcode::JumpXEqKS, LuauOpcode::JumpXEqKN,
-        LuauOpcode::JumpXEqKNil, LuauOpcode::JumpXEqKB,
+        LuauOpcode::GetTableKS,
+        LuauOpcode::SetTableKS,
+        LuauOpcode::NameCall,
+        LuauOpcode::GetGlobal,
+        LuauOpcode::SetGlobal,
+        LuauOpcode::GetImport,
+        LuauOpcode::JumpXEqKS,
+        LuauOpcode::JumpXEqKN,
+        LuauOpcode::JumpXEqKNil,
+        LuauOpcode::JumpXEqKB,
         // Comparison jumps
-        LuauOpcode::JumpIfEq, LuauOpcode::JumpIfNotEq,
-        LuauOpcode::JumpIfLT, LuauOpcode::JumpIfNotLT,
-        LuauOpcode::JumpIfLE, LuauOpcode::JumpIfNotLE,
+        LuauOpcode::JumpIfEq,
+        LuauOpcode::JumpIfNotEq,
+        LuauOpcode::JumpIfLT,
+        LuauOpcode::JumpIfNotLT,
+        LuauOpcode::JumpIfLE,
+        LuauOpcode::JumpIfNotLE,
         // Other AUX opcodes (NewTable and ForGLoop removed — structural-required)
         LuauOpcode::SetList,
-        LuauOpcode::FastCall2, LuauOpcode::FastCall2K, LuauOpcode::FastCall3,
+        LuauOpcode::FastCall2,
+        LuauOpcode::FastCall2K,
+        LuauOpcode::FastCall3,
         LuauOpcode::LoadKX,
-    ].iter()
-        .map(|&op| op as u8)
-        .filter(|&s| !ctx.assigned[s as usize]
+    ]
+    .iter()
+    .map(|&op| op as u8)
+    .filter(|&s| {
+        !ctx.assigned[s as usize]
             && aux_standard_ops.contains(&s)
             && !DetectCtx::is_structural_required_standard_opcode(s)
-            && DetectCtx::opcode_can_appear_in_chunk(chunk, s))
-        .collect();
+            && DetectCtx::opcode_can_appear_in_chunk(chunk, s)
+    })
+    .collect();
 
     let unmapped_aux_shuffled: Vec<(u8, u32)> = (0..=255u8)
         .filter(|&s| !ctx.is_mapped(s) && ctx.freq[s as usize] > 0)
@@ -8944,10 +10643,14 @@ fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
         .collect();
 
     for &std_op in &aux_priority {
-        if ctx.assigned[std_op as usize] { continue; }
+        if ctx.assigned[std_op as usize] {
+            continue;
+        }
         let mut best_match: Option<(u8, f64)> = None;
         for &(shuffled, _freq) in &unmapped_aux_shuffled {
-            if ctx.is_mapped(shuffled) { continue; }
+            if ctx.is_mapped(shuffled) {
+                continue;
+            }
             let score = validate_aux_for_opcode(chunk, shuffled, std_op);
             if score >= 0.55 {
                 if best_match.is_none() || score > best_match.unwrap().1 {
@@ -8971,12 +10674,17 @@ fn detect_frequency_rank_matching(chunk: &Chunk, ctx: &mut DetectCtx) {
         .collect();
 
     for &std_op in &aux_priority {
-        if ctx.assigned[std_op as usize] { continue; }
+        if ctx.assigned[std_op as usize] {
+            continue;
+        }
         let mut best_match: Option<(u8, f64)> = None;
         for &(shuffled, _freq) in &ambiguous_shuffled {
-            if ctx.is_mapped(shuffled) { continue; }
+            if ctx.is_mapped(shuffled) {
+                continue;
+            }
             let score = validate_aux_for_opcode(chunk, shuffled, std_op);
-            if score >= 0.65 { // Slightly higher threshold for ambiguous bytes
+            if score >= 0.65 {
+                // Slightly higher threshold for ambiguous bytes
                 if best_match.is_none() || score > best_match.unwrap().1 {
                     best_match = Some((shuffled, score));
                 }
@@ -9003,46 +10711,80 @@ fn detect_format_validated_noaux(
         .filter(|&s| aux_behavior.get(&s) != Some(&true))
         .collect();
 
-    if unmapped.is_empty() { return; }
+    if unmapped.is_empty() {
+        return;
+    }
 
     // For each unmapped non-AUX standard opcode, check which unmapped shuffled bytes
     // pass format validation. Only assign if exactly ONE candidate passes with high confidence.
 
     // MOVE: ABC where C must always be 0, A < maxstack, B < maxstack
     if !ctx.assigned[LuauOpcode::Move as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::Move as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            c == 0 && a < proto.max_stack_size && b < proto.max_stack_size
-        }, 0.90, 5);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::Move as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                c == 0 && a < proto.max_stack_size && b < proto.max_stack_size
+            },
+            0.90,
+            5,
+        );
     }
 
     // LOADNIL: AD where D is always 0, A < maxstack
     if !ctx.assigned[LuauOpcode::LoadNil as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::LoadNil as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let d = insn_d(insn);
-            d == 0 && a < proto.max_stack_size
-        }, 0.90, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::LoadNil as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let d = insn_d(insn);
+                d == 0 && a < proto.max_stack_size
+            },
+            0.90,
+            3,
+        );
     }
 
     // LOADB: ABC where B is 0 or 1 (boolean), C is small jump offset (usually 0 or 1)
     if !ctx.assigned[LuauOpcode::LoadB as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::LoadB as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b <= 1 && c <= 1
-        }, 0.90, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::LoadB as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size && b <= 1 && c <= 1
+            },
+            0.90,
+            3,
+        );
     }
 
     // LOADN: AD where A < maxstack (D is signed integer, any value is fine)
     if !ctx.assigned[LuauOpcode::LoadN as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::LoadN as u8, |proto, insn| {
-            let a = insn_a(insn);
-            a < proto.max_stack_size
-        }, 0.95, 5);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::LoadN as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                a < proto.max_stack_size
+            },
+            0.95,
+            5,
+        );
     }
 
     // NOT / MINUS / LENGTH are INTENTIONALLY NOT format-matched here.
@@ -9057,213 +10799,403 @@ fn detect_format_validated_noaux(
 
     // GETUPVAL: AB where C=0, A < maxstack, B < num_upvalues
     if !ctx.assigned[LuauOpcode::GetUpval as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::GetUpval as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            c == 0 && a < proto.max_stack_size && b < proto.num_upvalues.max(1)
-        }, 0.85, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::GetUpval as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                c == 0 && a < proto.max_stack_size && b < proto.num_upvalues.max(1)
+            },
+            0.85,
+            3,
+        );
     }
 
     // SETUPVAL: AB where C=0, A < maxstack, B < num_upvalues
     if !ctx.assigned[LuauOpcode::SetUpval as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::SetUpval as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            c == 0 && a < proto.max_stack_size && b < proto.num_upvalues.max(1)
-        }, 0.85, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::SetUpval as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                c == 0 && a < proto.max_stack_size && b < proto.num_upvalues.max(1)
+            },
+            0.85,
+            3,
+        );
     }
 
     // JUMPIF: AD where A < maxstack, target (i + D) within code bounds
     if !ctx.assigned[LuauOpcode::JumpIf as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::JumpIf as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let d = insn_d(insn) as i32;
-            a < proto.max_stack_size && d != 0
-        }, 0.85, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::JumpIf as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let d = insn_d(insn) as i32;
+                a < proto.max_stack_size && d != 0
+            },
+            0.85,
+            3,
+        );
     }
 
     // JUMPIFNOT: AD where A < maxstack, D != 0
     if !ctx.assigned[LuauOpcode::JumpIfNot as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::JumpIfNot as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let d = insn_d(insn) as i32;
-            a < proto.max_stack_size && d != 0
-        }, 0.85, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::JumpIfNot as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let d = insn_d(insn) as i32;
+                a < proto.max_stack_size && d != 0
+            },
+            0.85,
+            3,
+        );
     }
 
     // JUMPBACK: AD where D is negative (jumping backwards)
     if !ctx.assigned[LuauOpcode::JumpBack as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::JumpBack as u8, |_proto, insn| {
-            let d = insn_d(insn);
-            d < 0
-        }, 0.85, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::JumpBack as u8,
+            |_proto, insn| {
+                let d = insn_d(insn);
+                d < 0
+            },
+            0.85,
+            3,
+        );
     }
 
     // GETVARARGS: AB where C=0, A < maxstack
     if !ctx.assigned[LuauOpcode::GetVarargs as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::GetVarargs as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let c = insn_c(insn);
-            c == 0 && a < proto.max_stack_size
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::GetVarargs as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let c = insn_c(insn);
+                c == 0 && a < proto.max_stack_size
+            },
+            0.85,
+            2,
+        );
     }
 
     // CLOSEUPVALS: A only, B=0 C=0
     if !ctx.assigned[LuauOpcode::CloseUpvals as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::CloseUpvals as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            b == 0 && c == 0 && a < proto.max_stack_size
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::CloseUpvals as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                b == 0 && c == 0 && a < proto.max_stack_size
+            },
+            0.85,
+            2,
+        );
     }
 
     // Binary arithmetic (ABC): A < maxstack, B < maxstack, C < maxstack
     let arith_ops = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow,
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
     ];
     for &arith_op in &arith_ops {
-        if ctx.assigned[arith_op as usize] { continue; }
-        try_format_match(chunk, ctx, &unmapped, arith_op as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
-        }, 0.90, 3);
+        if ctx.assigned[arith_op as usize] {
+            continue;
+        }
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            arith_op as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
+            },
+            0.90,
+            3,
+        );
     }
 
     // Arithmetic-K (ABC): A < maxstack, B < maxstack, C < num_constants
     let arithk_ops = [
-        LuauOpcode::AddK, LuauOpcode::SubK, LuauOpcode::MulK,
-        LuauOpcode::DivK, LuauOpcode::ModK, LuauOpcode::PowK,
+        LuauOpcode::AddK,
+        LuauOpcode::SubK,
+        LuauOpcode::MulK,
+        LuauOpcode::DivK,
+        LuauOpcode::ModK,
+        LuauOpcode::PowK,
     ];
     for &arithk_op in &arithk_ops {
-        if ctx.assigned[arithk_op as usize] { continue; }
-        try_format_match(chunk, ctx, &unmapped, arithk_op as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size
-                && (c as usize) < proto.constants.len()
-        }, 0.85, 3);
+        if ctx.assigned[arithk_op as usize] {
+            continue;
+        }
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            arithk_op as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size
+                    && b < proto.max_stack_size
+                    && (c as usize) < proto.constants.len()
+            },
+            0.85,
+            3,
+        );
     }
 
     // CONCAT: ABC where A < maxstack, B < maxstack, C < maxstack, B <= C
     if !ctx.assigned[LuauOpcode::Concat as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::Concat as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size
-                && c < proto.max_stack_size && b <= c
-        }, 0.85, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::Concat as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size
+                    && b < proto.max_stack_size
+                    && c < proto.max_stack_size
+                    && b <= c
+            },
+            0.85,
+            3,
+        );
     }
 
     // AND/OR: ABC where A < maxstack, B < maxstack, C < maxstack
     let logic_ops = [LuauOpcode::And, LuauOpcode::Or];
     for &logic_op in &logic_ops {
-        if ctx.assigned[logic_op as usize] { continue; }
-        try_format_match(chunk, ctx, &unmapped, logic_op as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
-        }, 0.90, 3);
+        if ctx.assigned[logic_op as usize] {
+            continue;
+        }
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            logic_op as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
+            },
+            0.90,
+            3,
+        );
     }
 
     // ANDK/ORK: ABC where A < maxstack, B < maxstack, C < num_constants
     let logick_ops = [LuauOpcode::AndK, LuauOpcode::OrK];
     for &logick_op in &logick_ops {
-        if ctx.assigned[logick_op as usize] { continue; }
-        try_format_match(chunk, ctx, &unmapped, logick_op as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size
-                && (c as usize) < proto.constants.len()
-        }, 0.85, 3);
+        if ctx.assigned[logick_op as usize] {
+            continue;
+        }
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            logick_op as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size
+                    && b < proto.max_stack_size
+                    && (c as usize) < proto.constants.len()
+            },
+            0.85,
+            3,
+        );
     }
 
     // GETTABLE/SETTABLE: ABC where all < maxstack
     let table_ops = [LuauOpcode::GetTable, LuauOpcode::SetTable];
     for &table_op in &table_ops {
-        if ctx.assigned[table_op as usize] { continue; }
-        try_format_match(chunk, ctx, &unmapped, table_op as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
-        }, 0.90, 3);
+        if ctx.assigned[table_op as usize] {
+            continue;
+        }
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            table_op as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
+            },
+            0.90,
+            3,
+        );
     }
 
     // GETTABLEN/SETTABLEN: ABC where A < maxstack, B < maxstack, C is small index (0-255 but typically small)
     if !ctx.assigned[LuauOpcode::GetTableN as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::GetTableN as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size
-        }, 0.90, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::GetTableN as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                a < proto.max_stack_size && b < proto.max_stack_size
+            },
+            0.90,
+            3,
+        );
     }
     if !ctx.assigned[LuauOpcode::SetTableN as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::SetTableN as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size
-        }, 0.90, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::SetTableN as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                a < proto.max_stack_size && b < proto.max_stack_size
+            },
+            0.90,
+            3,
+        );
     }
 
     // CAPTURE: AB where A is capture type (0-2), B < maxstack or upvalue index
     if !ctx.assigned[LuauOpcode::Capture as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::Capture as u8, |_proto, insn| {
-            let a = insn_a(insn);
-            a <= 2  // CaptureVal=0, CaptureRef=1, CaptureUpval=2
-        }, 0.90, 5);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::Capture as u8,
+            |_proto, insn| {
+                let a = insn_a(insn);
+                a <= 2 // CaptureVal=0, CaptureRef=1, CaptureUpval=2
+            },
+            0.90,
+            5,
+        );
     }
 
     // CALL: ABC where A < maxstack, B is small (0 = vararg, 1-10 typical), C is small (0-10)
     if !ctx.assigned[LuauOpcode::Call as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::Call as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b <= 10 && c <= 10
-        }, 0.85, 5);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::Call as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size && b <= 10 && c <= 10
+            },
+            0.85,
+            5,
+        );
     }
 
     // RETURN: AB where B is small (0 = vararg, 1-5 typical)
     if !ctx.assigned[LuauOpcode::Return as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::Return as u8, |_proto, insn| {
-            let b = insn_b(insn);
-            b <= 5
-        }, 0.85, 5);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::Return as u8,
+            |_proto, insn| {
+                let b = insn_b(insn);
+                b <= 5
+            },
+            0.85,
+            5,
+        );
     }
 
     // FASTCALL: A is builtin ID (0-112), C is jump offset
     if !ctx.assigned[LuauOpcode::FastCall as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::FastCall as u8, |_proto, insn| {
-            let a = insn_a(insn);
-            a <= 112
-        }, 0.90, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::FastCall as u8,
+            |_proto, insn| {
+                let a = insn_a(insn);
+                a <= 112
+            },
+            0.90,
+            3,
+        );
     }
 
     // FASTCALL1: A is builtin ID (0-112), B < maxstack
     if !ctx.assigned[LuauOpcode::FastCall1 as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::FastCall1 as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            a <= 112 && b < proto.max_stack_size
-        }, 0.85, 3);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::FastCall1 as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                a <= 112 && b < proto.max_stack_size
+            },
+            0.85,
+            3,
+        );
     }
 
     // PREPVARARGS: A = num_params, only appears as first instruction of vararg protos
     if !ctx.assigned[LuauOpcode::PrepVarargs as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::PrepVarargs as u8, |proto, insn| {
-            let a = insn_a(insn);
-            a == proto.num_params && proto.is_vararg
-        }, 0.85, 1);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::PrepVarargs as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                a == proto.num_params && proto.is_vararg
+            },
+            0.85,
+            1,
+        );
     }
 
     // FORNPREP / FORNLOOP are STRUCTURAL_REQUIRED — detect_numeric_for handles
@@ -9293,85 +11225,162 @@ fn detect_format_validated_noaux(
 
     // LOADK: AD format, A < maxstack, D indexes valid constant
     if !ctx.assigned[LuauOpcode::LoadK as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::LoadK as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let d = insn_d(insn);
-            a < proto.max_stack_size && d >= 0 && (d as u16 as usize) < proto.constants.len()
-        }, 0.90, 5);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::LoadK as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let d = insn_d(insn);
+                a < proto.max_stack_size && d >= 0 && (d as u16 as usize) < proto.constants.len()
+            },
+            0.90,
+            5,
+        );
     }
 
     // NEWCLOSURE: AD format, A < maxstack, D is valid child proto index
     if !ctx.assigned[LuauOpcode::NewClosure as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::NewClosure as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let d = insn_d(insn);
-            a < proto.max_stack_size && d >= 0 && (d as u16 as usize) < proto.child_protos.len().max(1)
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::NewClosure as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let d = insn_d(insn);
+                a < proto.max_stack_size
+                    && d >= 0
+                    && (d as u16 as usize) < proto.child_protos.len().max(1)
+            },
+            0.85,
+            2,
+        );
     }
 
     // DUPCLOSURE: AD format, A < maxstack, D indexes a Closure constant
     if !ctx.assigned[LuauOpcode::DupClosure as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::DupClosure as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let d = insn_d(insn);
-            a < proto.max_stack_size && d >= 0
-                && matches!(proto.constants.get(d as u16 as usize), Some(Constant::Closure(_)))
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::DupClosure as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let d = insn_d(insn);
+                a < proto.max_stack_size
+                    && d >= 0
+                    && matches!(
+                        proto.constants.get(d as u16 as usize),
+                        Some(Constant::Closure(_))
+                    )
+            },
+            0.85,
+            2,
+        );
     }
 
     // DUPTABLE: AD format, A < maxstack, D indexes a Table constant
     if !ctx.assigned[LuauOpcode::DupTable as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::DupTable as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let d = insn_d(insn);
-            a < proto.max_stack_size && d >= 0
-                && matches!(proto.constants.get(d as u16 as usize), Some(Constant::Table(_)))
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::DupTable as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let d = insn_d(insn);
+                a < proto.max_stack_size
+                    && d >= 0
+                    && matches!(
+                        proto.constants.get(d as u16 as usize),
+                        Some(Constant::Table(_))
+                    )
+            },
+            0.85,
+            2,
+        );
     }
 
     // SUBRK: ABC where A < maxstack, B < num_constants (B is constant, left operand), C < maxstack
     if !ctx.assigned[LuauOpcode::SubRK as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::SubRK as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && (b as usize) < proto.constants.len()
-                && c < proto.max_stack_size
-                && matches!(proto.constants.get(b as usize), Some(Constant::Number(_)))
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::SubRK as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size
+                    && (b as usize) < proto.constants.len()
+                    && c < proto.max_stack_size
+                    && matches!(proto.constants.get(b as usize), Some(Constant::Number(_)))
+            },
+            0.85,
+            2,
+        );
     }
 
     // DIVRK: same format as SUBRK
     if !ctx.assigned[LuauOpcode::DivRK as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::DivRK as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && (b as usize) < proto.constants.len()
-                && c < proto.max_stack_size
-                && matches!(proto.constants.get(b as usize), Some(Constant::Number(_)))
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::DivRK as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size
+                    && (b as usize) < proto.constants.len()
+                    && c < proto.max_stack_size
+                    && matches!(proto.constants.get(b as usize), Some(Constant::Number(_)))
+            },
+            0.85,
+            2,
+        );
     }
 
     // IDIV: ABC where all < maxstack (integer division)
     if !ctx.assigned[LuauOpcode::IDiv as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::IDiv as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
-        }, 0.90, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::IDiv as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size && b < proto.max_stack_size && c < proto.max_stack_size
+            },
+            0.90,
+            2,
+        );
     }
 
     // IDIVK: ABC where A,B < maxstack, C < num_constants
     if !ctx.assigned[LuauOpcode::IDivK as usize] {
-        try_format_match(chunk, ctx, &unmapped, LuauOpcode::IDivK as u8, |proto, insn| {
-            let a = insn_a(insn);
-            let b = insn_b(insn);
-            let c = insn_c(insn);
-            a < proto.max_stack_size && b < proto.max_stack_size
-                && (c as usize) < proto.constants.len()
-        }, 0.85, 2);
+        try_format_match(
+            chunk,
+            ctx,
+            &unmapped,
+            LuauOpcode::IDivK as u8,
+            |proto, insn| {
+                let a = insn_a(insn);
+                let b = insn_b(insn);
+                let c = insn_c(insn);
+                a < proto.max_stack_size
+                    && b < proto.max_stack_size
+                    && (c as usize) < proto.constants.len()
+            },
+            0.85,
+            2,
+        );
     }
 
     // JUMPX: E-format (24-bit signed offset) - very rare
@@ -9381,20 +11390,24 @@ fn detect_format_validated_noaux(
         // Very low frequency: typically 0-5 occurrences per chunk.
         let mut best_jx: Option<(u8, u32)> = None;
         for &s in &unmapped {
-            if ctx.is_mapped(s) { continue; }
+            if ctx.is_mapped(s) {
+                continue;
+            }
             let freq = ctx.freq[s as usize];
-            if freq == 0 || freq > 10 { continue; }
+            if freq == 0 || freq > 10 {
+                continue;
+            }
             let mut valid = 0u32;
             let mut total = 0u32;
             for proto in &chunk.protos {
                 for (i, &insn) in proto.code.iter().enumerate() {
-                    if insn_op(insn) != s { continue; }
+                    if insn_op(insn) != s {
+                        continue;
+                    }
                     total += 1;
                     let e = insn_e(insn);
                     let target = i as i32 + e;
-                    if target >= 0 && (target as usize) < proto.code.len()
-                        && e.abs() > 127
-                    {
+                    if target >= 0 && (target as usize) < proto.code.len() && e.abs() > 127 {
                         valid += 1;
                     }
                 }
@@ -9421,22 +11434,34 @@ fn try_format_match<F>(
     validator: F,
     threshold: f64,
     min_instances: u32,
-) where F: Fn(&Proto, u32) -> bool {
-    if ctx.assigned[standard as usize] { return; }
+) where
+    F: Fn(&Proto, u32) -> bool,
+{
+    if ctx.assigned[standard as usize] {
+        return;
+    }
 
     let mut candidates: Vec<(u8, f64, u32)> = Vec::new(); // (shuffled, score, count)
 
     for &s in unmapped {
-        if ctx.is_mapped(s) { continue; }
-        if ctx.freq[s as usize] < min_instances { continue; }
+        if ctx.is_mapped(s) {
+            continue;
+        }
+        if ctx.freq[s as usize] < min_instances {
+            continue;
+        }
 
         let mut valid = 0u32;
         let mut total = 0u32;
         for proto in &chunk.protos {
             for &insn in &proto.code {
-                if insn_op(insn) != s { continue; }
+                if insn_op(insn) != s {
+                    continue;
+                }
                 total += 1;
-                if validator(proto, insn) { valid += 1; }
+                if validator(proto, insn) {
+                    valid += 1;
+                }
             }
         }
         if total >= min_instances {
@@ -9455,9 +11480,7 @@ fn try_format_match<F>(
         candidates.sort_by(|a, b| {
             let sa = (a.1 * 1000.0) as i64;
             let sb = (b.1 * 1000.0) as i64;
-            sb.cmp(&sa)
-                .then(b.2.cmp(&a.2))
-                .then(a.0.cmp(&b.0))
+            sb.cmp(&sa).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0))
         });
         // Only assign if the best is clearly better than second-best (>5% margin)
         if candidates[0].1 - candidates[1].1 > 0.05 {
@@ -9476,10 +11499,18 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
     // skip their AUX words (none — arith is single-word) during the instruction-position
     // walk, and it prevents detect_subrk_divrk from stealing arith bytes.
     let all_arith_mapped = [
-        LuauOpcode::Add, LuauOpcode::Sub, LuauOpcode::Mul,
-        LuauOpcode::Div, LuauOpcode::Mod, LuauOpcode::Pow
-    ].iter().all(|op| ctx.find_shuffled(*op as u8).is_some());
-    if !all_arith_mapped { return; }
+        LuauOpcode::Add,
+        LuauOpcode::Sub,
+        LuauOpcode::Mul,
+        LuauOpcode::Div,
+        LuauOpcode::Mod,
+        LuauOpcode::Pow,
+    ]
+    .iter()
+    .all(|op| ctx.find_shuffled(*op as u8).is_some());
+    if !all_arith_mapped {
+        return;
+    }
 
     // Walk instruction positions (not raw words) to avoid counting AUX data as
     // candidate instructions. Track:
@@ -9554,12 +11585,21 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
     // AUX-pollution indicator = raw_freq - pos_hits. Bytes that appear many
     // times as AUX data of unmapped opcodes (raw_freq high, pos_hits low)
     // get penalized because they're probably AUX data, not real opcodes.
-    let scored: Vec<(u8, usize, usize, i32)> = rk_hits.iter()
+    let scored: Vec<(u8, usize, usize, i32)> = rk_hits
+        .iter()
         .filter_map(|(&op, &hits)| {
-            if ctx.is_mapped(op) || hits > max_rk_freq { return None; }
+            if ctx.is_mapped(op) || hits > max_rk_freq {
+                return None;
+            }
             let total_pos = *pos_hits.get(&op).unwrap_or(&hits);
-            let purity = if total_pos == 0 { 0 } else { hits * 100 / total_pos };
-            if purity < 95 { return None; }
+            let purity = if total_pos == 0 {
+                0
+            } else {
+                hits * 100 / total_pos
+            };
+            if purity < 95 {
+                return None;
+            }
             let raw_freq = ctx.freq[op as usize] as i32;
             let aux_pollution = (raw_freq - total_pos as i32).max(0);
             Some((op, purity, hits, aux_pollution))
@@ -9593,27 +11633,38 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
     let is_candidate = |op: u8| scored.iter().any(|s| s.0 == op);
     let mut best_pair: Option<(u8, u8)> = None; // (subrk_byte, divrk_byte) ordered by pc
     for (pi, proto_list) in per_proto_rk.iter().enumerate() {
-        let proto_candidates: Vec<(usize, u8)> = proto_list.iter()
+        let proto_candidates: Vec<(usize, u8)> = proto_list
+            .iter()
             .copied()
             .filter(|&(_, op)| is_candidate(op))
             .collect();
         // Require exactly 2 — not more (noise), not less (no pair).
-        if proto_candidates.len() != 2 { continue; }
+        if proto_candidates.len() != 2 {
+            continue;
+        }
         let (pc_first, byte_first) = proto_candidates[0];
         let (pc_second, byte_second) = proto_candidates[1];
         debug_assert!(pc_first < pc_second);
         // STRICT: pair must be at proto start (pc 0, pc 1).
-        if pc_first != 0 || pc_second != 1 { continue; }
+        if pc_first != 0 || pc_second != 1 {
+            continue;
+        }
         // STRICT: small proto only — reverse_k_arith is tiny.
         let proto = &chunk.protos[pi];
-        if proto.code.len() > 32 { continue; }
-        if proto.code.len() < 3 { continue; }
+        if proto.code.len() > 32 {
+            continue;
+        }
+        if proto.code.len() < 3 {
+            continue;
+        }
         // STRICT: next instruction must be ADD (combines SubRK+DivRK results).
         let add = match add_byte {
             Some(a) => a,
             None => continue,
         };
-        if insn_op(proto.code[2]) != add { continue; }
+        if insn_op(proto.code[2]) != add {
+            continue;
+        }
         // First matching proto wins (deterministic by proto index asc).
         if best_pair.is_none() {
             best_pair = Some((byte_first, byte_second));
@@ -9642,6 +11693,249 @@ fn detect_subrk_divrk(chunk: &Chunk, ctx: &mut DetectCtx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic xorshift for the permutation-search equivalence tests.
+    fn perm_rng(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// A score matrix shaped like `permutation_complete`'s: values on the
+    /// real scale (0..~1.4), optionally quantised so many cells tie exactly,
+    /// with `-100.0` hard incompatibilities sprinkled in.
+    fn perm_matrix(seed: u64, n_std: usize, n_shuf: usize, levels: u64, hard_pct: u64) -> Vec<Vec<f64>> {
+        let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n_std)
+            .map(|_| {
+                (0..n_shuf)
+                    .map(|_| {
+                        if perm_rng(&mut st) % 100 < hard_pct {
+                            return -100.0;
+                        }
+                        let v = perm_rng(&mut st);
+                        if levels == 0 {
+                            (v % 1_000_000) as f64 / 1_000_000.0 * 1.4
+                        } else {
+                            // Sums of a few real-scale parts, as the scorer
+                            // builds them (format + 0.3 * freq + 0.1 bonus).
+                            let f = (v % levels) as f64 / levels as f64;
+                            let q = ((v >> 20) % levels) as f64 / levels as f64;
+                            f + 0.3 * q + if v & 1 == 1 { 0.1 } else { 0.0 }
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn perm_search_matches_reference_on_random_and_tied_matrices() {
+        let mut cases = 0;
+        for seed in 0..400u64 {
+            let n_std = 1 + (seed as usize % 7); // 1..=7 keeps the reference fast
+            let n_shuf = n_std + (seed as usize / 7 % 6); // up to 5 spare bytes
+            let levels = [0, 2, 3, 5, 10][seed as usize % 5];
+            let hard = [0, 10, 40][seed as usize % 3];
+            let m = perm_matrix(seed, n_std, n_shuf, levels, hard);
+            assert_eq!(
+                find_best_permutation(&m, n_std, n_shuf),
+                find_best_permutation_reference(&m, n_std, n_shuf),
+                "seed {seed} n_std {n_std} n_shuf {n_shuf} levels {levels} hard {hard}: {m:?}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 400);
+    }
+
+    #[test]
+    fn perm_search_matches_reference_on_degenerate_matrices() {
+        // All-equal (every permutation ties), one infeasible row (no answer),
+        // all rows wanting the same byte, and float-association near-ties.
+        let all_eq = vec![vec![0.7; 9]; 6];
+        assert_eq!(
+            find_best_permutation(&all_eq, 6, 9),
+            find_best_permutation_reference(&all_eq, 6, 9)
+        );
+        assert_eq!(find_best_permutation(&all_eq, 6, 9), Some(vec![0, 1, 2, 3, 4, 5]));
+
+        let mut dead_row = vec![vec![0.9; 6]; 4];
+        dead_row[2] = vec![-100.0; 6];
+        assert_eq!(find_best_permutation(&dead_row, 4, 6), None);
+        assert_eq!(find_best_permutation_reference(&dead_row, 4, 6), None);
+
+        let mut same_byte = vec![vec![0.2; 8]; 7];
+        for row in same_byte.iter_mut() {
+            row[3] = 1.3;
+        }
+        assert_eq!(
+            find_best_permutation(&same_byte, 7, 8),
+            find_best_permutation_reference(&same_byte, 7, 8)
+        );
+
+        // 0.1 + 0.2 != 0.3 in floats: equal real sums, unequal float sums.
+        let assoc = vec![vec![0.1, 0.3, 0.0], vec![0.2, 0.0, 0.3], vec![0.0, 0.2, 0.1]];
+        assert_eq!(
+            find_best_permutation(&assoc, 3, 3),
+            find_best_permutation_reference(&assoc, 3, 3)
+        );
+    }
+
+    #[test]
+    fn perm_search_full_size_competing_rows_is_fast_and_exact() {
+        // The residual hang shape: 8 opcodes x 20 bytes where every row's best
+        // bytes are the same few columns, so the 1.5-per-row ceiling never
+        // cuts and the reference walks billions of leaves. The bounded search
+        // must finish quickly; exactness against the reference is checked on
+        // a 7 x 12 slice of the same shape (the full one is too slow to run).
+        let mut st = 0xC0FF_EEu64;
+        let shape = |st: &mut u64, n_std: usize, n_shuf: usize| -> Vec<Vec<f64>> {
+            (0..n_std)
+                .map(|_| {
+                    (0..n_shuf)
+                        .map(|j| {
+                            let noise = (perm_rng(st) % 1000) as f64 / 1000.0 * 0.05;
+                            if j < 3 { 1.2 + noise } else { 0.55 + noise }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let small = shape(&mut st, 7, 12);
+        assert_eq!(
+            find_best_permutation(&small, 7, 12),
+            find_best_permutation_reference(&small, 7, 12)
+        );
+        let full = shape(&mut st, 8, 20);
+        let t = std::time::Instant::now();
+        let got = find_best_permutation(&full, 8, 20).expect("feasible");
+        assert!(t.elapsed().as_secs_f64() < 5.0, "took {:?}", t.elapsed());
+        let mut cols = got.clone();
+        cols.sort_unstable();
+        cols.dedup();
+        assert_eq!(cols.len(), 8, "assignment must be injective: {got:?}");
+    }
+
+    #[test]
+    fn perm_search_twin_columns_exact_tie_matrix_is_fast() {
+        // The svc_121_01209 hang (p3c3, 17 Dec 2026): the opmap fingerprint
+        // built this exact 8 x 20 matrix (dumped from the live run). 19 of
+        // the 20 columns are identical, every leaf ties up to float
+        // rounding, and the search walked ~60 s of 20P8 leaves.
+        let row: Vec<f64> = (0..20).map(|j| if j == 1 { 0.4 } else { 0.3 }).collect();
+        let m = vec![row; 8];
+        let t = std::time::Instant::now();
+        let got = find_best_permutation(&m, 8, 20);
+        assert!(t.elapsed().as_secs_f64() < 1.0, "took {:?}", t.elapsed());
+        // The same shape small enough for the reference to finish.
+        let small_row: Vec<f64> = (0..11).map(|j| if j == 1 { 0.4 } else { 0.3 }).collect();
+        let small = vec![small_row; 7];
+        assert_eq!(
+            find_best_permutation(&small, 7, 11),
+            find_best_permutation_reference(&small, 7, 11)
+        );
+        // Full-size answer: injective, and its float sum is the best the
+        // left-to-right sum can reach (col 1 holds the only 0.4).
+        let got = got.expect("feasible");
+        let mut cols = got.clone();
+        cols.sort_unstable();
+        cols.dedup();
+        assert_eq!(cols.len(), 8, "assignment must be injective: {got:?}");
+        assert!(got.contains(&1), "the 0.4 column must be used: {got:?}");
+    }
+
+    #[test]
+    fn perm_search_matches_reference_on_duplicate_column_matrices() {
+        // Cut 3 only fires on bit-identical columns, so exercise it hard:
+        // matrices built from a few column templates (some identical only on
+        // the lower rows), with float-association near-ties, NaN and -100.
+        let mut cases = 0;
+        let mut skipped_twins = 0;
+        for seed in 0..600u64 {
+            let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let n_std = 1 + (seed as usize % 7);
+            let n_shuf = n_std + (seed as usize / 7 % 6);
+            let n_tmpl = 1 + (perm_rng(&mut st) % 3) as usize;
+            let vals = [0.1, 0.2, 0.3, 0.4, 0.7, 1.3, -100.0, f64::NAN];
+            let tmpl: Vec<Vec<f64>> = (0..n_tmpl)
+                .map(|_| {
+                    (0..n_std)
+                        .map(|_| vals[(perm_rng(&mut st) % 6) as usize])
+                        .collect()
+                })
+                .collect();
+            let mut cols: Vec<Vec<f64>> = (0..n_shuf)
+                .map(|_| tmpl[(perm_rng(&mut st) % n_tmpl as u64) as usize].clone())
+                .collect();
+            // Perturb some upper-row cells so columns are twins only on a suffix.
+            for c in cols.iter_mut() {
+                if perm_rng(&mut st) % 4 == 0 && n_std > 1 {
+                    let r = (perm_rng(&mut st) % (n_std as u64 - 1)) as usize;
+                    c[r] = vals[(perm_rng(&mut st) % vals.len() as u64) as usize];
+                }
+            }
+            let m: Vec<Vec<f64>> = (0..n_std)
+                .map(|r| (0..n_shuf).map(|j| cols[j][r]).collect())
+                .collect();
+            if let Some(tw) = twin_lower_columns(&m, n_std, n_shuf) {
+                skipped_twins += tw.iter().flatten().filter(|s| **s != 0).count();
+            }
+            assert_eq!(
+                find_best_permutation(&m, n_std, n_shuf),
+                find_best_permutation_reference(&m, n_std, n_shuf),
+                "seed {seed} n_std {n_std} n_shuf {n_shuf}: {m:?}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 600);
+        assert!(skipped_twins > 1000, "the generator must produce twin columns ({skipped_twins})");
+    }
+
+    #[test]
+    fn newtable_setlist_pair_counts_match_the_per_creator_scan() {
+        // p3c3: the per-creator forward scan was O(n^2) on big data-table
+        // chunks (0f2030dd2d83e61e). The precomputed form must give the same
+        // counts on code built to hit every clause: few opcode bytes, small
+        // registers, C both 0 and k+1, AUX words of 1, partly mapped bytes.
+        let mut st = 0xABCD_EF01u64;
+        let mut nonempty = 0usize;
+        for case in 0..400u64 {
+            let len = 2 + (case as usize % 90);
+            let code: Vec<u32> = (0..len)
+                .map(|_| {
+                    let r = perm_rng(&mut st);
+                    if r % 3 == 0 {
+                        // an AUX-looking word: 1 (SETLIST AUX) or a small size
+                        return [1u32, 1, 0, 2, 70_000][(r >> 8) as usize % 5];
+                    }
+                    let op = [7u32, 9, 11, 13, 40][(r >> 3) as usize % 5];
+                    let a = ((r >> 11) % 3) as u32;
+                    // B = A + 1 / A + 2 (fill shape) half the time.
+                    let b = if (r >> 30) & 1 == 0 {
+                        a + 1 + ((r >> 31) & 1) as u32
+                    } else {
+                        ((r >> 17) % 7) as u32
+                    };
+                    let c = [0u32, 0, 1, 2, 3, 20][(r >> 23) as usize % 6];
+                    op | (a << 8) | (b << 16) | (c << 24)
+                })
+                .collect();
+            let chunk = chunk_from_code(code, 6);
+            let mut ctx = DetectCtx::new();
+            if case % 3 == 1 {
+                ctx.map[11] = LuauOpcode::Move as u8; // a mapped, AUX-less byte
+            }
+            if case % 3 == 2 {
+                ctx.map[13] = LuauOpcode::GetGlobal as u8; // a mapped AUX byte
+            }
+            let got = newtable_setlist_pair_counts(&chunk, &ctx);
+            let want = newtable_setlist_pair_counts_reference(&chunk, &ctx);
+            assert_eq!(got, want, "case {case}: {:?}", chunk.protos[0].code);
+            nonempty += usize::from(!got.is_empty());
+        }
+        assert!(nonempty > 100, "generator must produce pair evidence ({nonempty})");
+    }
 
     /// Build a minimal single-proto Chunk from a slice of instruction words.
     fn chunk_from_code(code: Vec<u32>, max_stack: u8) -> Chunk {
@@ -9679,6 +11973,66 @@ mod tests {
         (op as u32) | ((a as u32) << 8) | ((b as u32) << 16) | ((c as u32) << 24)
     }
 
+    /// v14 populates `child_protos`, which switches on the first voting loop of
+    /// `detect_closure_capture`. A run of identical CAPTURE words ABC(type, id, 0)
+    /// reads as `D = id` to that loop, so the capture words themselves looked like
+    /// closure instructions pointing at a child with matching upvalue count, and
+    /// the CAPTURE byte was pinned as NEWCLOSURE (ShrineFusion: 0x12 NEWCLOSURE,
+    /// CAPTURE on 0x2A, 120 spurious NEWCLOSURE lines for 42 protos).
+    #[test]
+    fn detect_closure_capture_does_not_vote_capture_words_as_newclosure() {
+        const NEWCLOSURE_BYTE: u8 = 0x80;
+        const CAPTURE_BYTE: u8 = 0x2A;
+        let proto = |code: Vec<u32>, num_upvalues: u8, child_protos: Vec<u32>| Proto {
+            max_stack_size: 4,
+            num_params: 0,
+            num_upvalues,
+            is_vararg: false,
+            flags: 0,
+            typeinfo: None,
+            code,
+            constants: Vec::new(),
+            child_protos,
+            line_defined: 0,
+            debug_name: None,
+            line_info: None,
+            debug_info: None,
+        };
+        let cap = |id: u8| insn_abc(CAPTURE_BYTE, 0, id, 0);
+        // Child 1 captures 5 values, child 2 captures 2. The CAPTURE word reads as
+        // D=1, i.e. "child_protos[1]" (2 upvalues), and the words after it are
+        // small-A with C=0, so the old shape test accepted it more than once.
+        let parent_code = vec![
+            insn_ad(NEWCLOSURE_BYTE, 0, 0),
+            cap(1),
+            cap(2),
+            cap(1),
+            cap(2),
+            cap(1),
+            insn_abc(0xCC, 0, 0, 0),
+        ];
+        let chunk = Chunk {
+            version: 14,
+            types_version: 0,
+            strings: Vec::new(),
+            protos: vec![
+                proto(parent_code, 0, vec![1, 2]),
+                proto(vec![insn_abc(0xCC, 0, 0, 0)], 5, Vec::new()),
+                proto(vec![insn_abc(0xCC, 0, 0, 0)], 2, Vec::new()),
+            ],
+            main_proto: 0,
+        };
+        let mut ctx = DetectCtx::new();
+        ctx.compute_frequencies(&chunk);
+        detect_closure_capture(&chunk, &mut ctx);
+        assert_ne!(
+            ctx.map[CAPTURE_BYTE as usize],
+            LuauOpcode::NewClosure as u8,
+            "the CAPTURE byte must not be pinned as NEWCLOSURE"
+        );
+        assert_eq!(ctx.map[CAPTURE_BYTE as usize], LuauOpcode::Capture as u8);
+    }
+
     /// Build a generic-for loop bytecode using arbitrary shuffled opcode bytes.
     /// Layout (pc=0 is FORGPREP, loops to FORGLOOP at pc=4):
     ///
@@ -9691,13 +12045,13 @@ mod tests {
     ///   6: RETURN
     fn build_generic_for_proto(forgprep_byte: u8, forgloop_byte: u8) -> Chunk {
         let code = vec![
-            insn_ad(forgprep_byte, 0, 3),              // 0: FORGPREP
-            insn_abc(0xAA, 1, 0, 0),                   // 1: body insn
-            0x00000000,                                 // 2: fake AUX word
-            insn_abc(0xBB, 1, 1, 0),                   // 3: body insn
-            insn_ad(forgloop_byte, 0, -4),             // 4: FORGLOOP
-            0x00000002,                                 // 5: AUX: count=2, pairs
-            insn_abc(0xCC, 0, 0, 0),                   // 6: RETURN-like
+            insn_ad(forgprep_byte, 0, 3),  // 0: FORGPREP
+            insn_abc(0xAA, 1, 0, 0),       // 1: body insn
+            0x00000000,                    // 2: fake AUX word
+            insn_abc(0xBB, 1, 1, 0),       // 3: body insn
+            insn_ad(forgloop_byte, 0, -4), // 4: FORGLOOP
+            0x00000002,                    // 5: AUX: count=2, pairs
+            insn_abc(0xCC, 0, 0, 0),       // 6: RETURN-like
         ];
         chunk_from_code(code, 4)
     }
@@ -9716,12 +12070,14 @@ mod tests {
         assert_eq!(
             ctx.map[forgprep_shuffled as usize],
             LuauOpcode::ForGPrep as u8,
-            "detect_generic_for failed to map FORGPREP byte 0x{:02X}", forgprep_shuffled
+            "detect_generic_for failed to map FORGPREP byte 0x{:02X}",
+            forgprep_shuffled
         );
         assert_eq!(
             ctx.map[forgloop_shuffled as usize],
             LuauOpcode::ForGLoop as u8,
-            "detect_generic_for failed to map FORGLOOP byte 0x{:02X}", forgloop_shuffled
+            "detect_generic_for failed to map FORGLOOP byte 0x{:02X}",
+            forgloop_shuffled
         );
     }
 
@@ -9852,7 +12208,10 @@ mod tests {
 
         detect_forgprep_variants(&chunk, &mut ctx);
 
-        assert_eq!(ctx.map[inext_prep as usize], LuauOpcode::ForGPrepINext as u8);
+        assert_eq!(
+            ctx.map[inext_prep as usize],
+            LuauOpcode::ForGPrepINext as u8
+        );
         assert_eq!(ctx.map[plain_prep as usize], LuauOpcode::ForGPrep as u8);
     }
 
@@ -9869,20 +12228,20 @@ mod tests {
         let forgloop_shuffled: u8 = 0xB2;
         let code = vec![
             // Loop 1: pc 0..=4 with AUX at 5
-            insn_ad(forgprep_shuffled, 0, 3),   // 0
-            insn_abc(0xAA, 1, 0, 0),            // 1
-            0x00000000,                          // 2
-            insn_abc(0xBB, 1, 1, 0),            // 3
-            insn_ad(forgloop_shuffled, 0, -4),  // 4 -> back to 1
-            0x00000002,                          // 5: AUX (count=2, pairs)
+            insn_ad(forgprep_shuffled, 0, 3),  // 0
+            insn_abc(0xAA, 1, 0, 0),           // 1
+            0x00000000,                        // 2
+            insn_abc(0xBB, 1, 1, 0),           // 3
+            insn_ad(forgloop_shuffled, 0, -4), // 4 -> back to 1
+            0x00000002,                        // 5: AUX (count=2, pairs)
             // Loop 2: pc 6..=10 with AUX at 11
-            insn_ad(forgprep_shuffled, 0, 3),   // 6
-            insn_abc(0xAA, 1, 0, 0),            // 7
-            0x00000000,                          // 8
-            insn_abc(0xBB, 1, 1, 0),            // 9
-            insn_ad(forgloop_shuffled, 0, -4),  // 10 -> back to 7
-            0x00000002,                          // 11: AUX (count=2, pairs)
-            insn_abc(0xCC, 0, 0, 0),            // 12
+            insn_ad(forgprep_shuffled, 0, 3),  // 6
+            insn_abc(0xAA, 1, 0, 0),           // 7
+            0x00000000,                        // 8
+            insn_abc(0xBB, 1, 1, 0),           // 9
+            insn_ad(forgloop_shuffled, 0, -4), // 10 -> back to 7
+            0x00000002,                        // 11: AUX (count=2, pairs)
+            insn_abc(0xCC, 0, 0, 0),           // 12
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -9921,8 +12280,14 @@ mod tests {
         detect_forgprep_variants(&chunk, &mut ctx);
         detect_numeric_for(&chunk, &mut ctx);
 
-        assert_eq!(ctx.map[forgprep_shuffled as usize], LuauOpcode::ForGPrep as u8);
-        assert_eq!(ctx.map[forgloop_shuffled as usize], LuauOpcode::ForGLoop as u8);
+        assert_eq!(
+            ctx.map[forgprep_shuffled as usize],
+            LuauOpcode::ForGPrep as u8
+        );
+        assert_eq!(
+            ctx.map[forgloop_shuffled as usize],
+            LuauOpcode::ForGLoop as u8
+        );
         // ForNPrep/ForNLoop must NOT be assigned — there is no numeric-for here.
         assert!(!ctx.assigned[LuauOpcode::ForNPrep as usize]);
         assert!(!ctx.assigned[LuauOpcode::ForNLoop as usize]);
@@ -9942,12 +12307,18 @@ mod tests {
     ///   PC 13   : return-ish
     fn build_comparison_jump_proto(cmp_bytes: [u8; 6]) -> Chunk {
         let code = vec![
-            insn_ad(cmp_bytes[0], 0, 12), 0x00000001,
-            insn_ad(cmp_bytes[1], 0, 10), 0x00000001,
-            insn_ad(cmp_bytes[2], 0, 8),  0x00000001,
-            insn_ad(cmp_bytes[3], 0, 6),  0x00000001,
-            insn_ad(cmp_bytes[4], 0, 4),  0x00000001,
-            insn_ad(cmp_bytes[5], 0, 2),  0x00000001,
+            insn_ad(cmp_bytes[0], 0, 12),
+            0x00000001,
+            insn_ad(cmp_bytes[1], 0, 10),
+            0x00000001,
+            insn_ad(cmp_bytes[2], 0, 8),
+            0x00000001,
+            insn_ad(cmp_bytes[3], 0, 6),
+            0x00000001,
+            insn_ad(cmp_bytes[4], 0, 4),
+            0x00000001,
+            insn_ad(cmp_bytes[5], 0, 2),
+            0x00000001,
             insn_abc(0xCC, 0, 0, 0), // 12: filler
             insn_abc(0xDD, 0, 0, 0), // 13: target
         ];
@@ -9968,9 +12339,12 @@ mod tests {
         detect_comparison_jumps_aux(&chunk, &mut ctx);
 
         let cmp_ops = [
-            LuauOpcode::JumpIfEq, LuauOpcode::JumpIfNotEq,
-            LuauOpcode::JumpIfLT, LuauOpcode::JumpIfNotLT,
-            LuauOpcode::JumpIfLE, LuauOpcode::JumpIfNotLE,
+            LuauOpcode::JumpIfEq,
+            LuauOpcode::JumpIfNotEq,
+            LuauOpcode::JumpIfLT,
+            LuauOpcode::JumpIfNotLT,
+            LuauOpcode::JumpIfLE,
+            LuauOpcode::JumpIfNotLE,
         ];
         for op in cmp_ops {
             assert!(
@@ -9988,12 +12362,17 @@ mod tests {
                 assigned_count += 1;
                 assert!(
                     cmp_ops.iter().any(|op| *op as u8 == std),
-                    "byte 0x{:02X} mapped to non-comparison opcode {}", b, std
+                    "byte 0x{:02X} mapped to non-comparison opcode {}",
+                    b,
+                    std
                 );
             }
         }
-        assert_eq!(assigned_count, 6,
-            "expected all 6 shuffled bytes mapped, got {}", assigned_count);
+        assert_eq!(
+            assigned_count, 6,
+            "expected all 6 shuffled bytes mapped, got {}",
+            assigned_count
+        );
     }
 
     #[test]
@@ -10003,10 +12382,10 @@ mod tests {
         // `aux & 0xFF < max_stack` which was too loose.
         let fake_byte: u8 = 0xAB;
         let code = vec![
-            insn_ad(fake_byte, 0, 2),        // 0: fake comparison jump
-            0xDEADBEEF,                       // 1: "AUX" is clearly not a register
-            insn_abc(0xCC, 0, 0, 0),          // 2: filler
-            insn_abc(0xDD, 0, 0, 0),          // 3: target
+            insn_ad(fake_byte, 0, 2), // 0: fake comparison jump
+            0xDEADBEEF,               // 1: "AUX" is clearly not a register
+            insn_abc(0xCC, 0, 0, 0),  // 2: filler
+            insn_abc(0xDD, 0, 0, 0),  // 3: target
         ];
         let chunk = chunk_from_code(code, 8);
 
@@ -10014,8 +12393,11 @@ mod tests {
         ctx.compute_frequencies(&chunk);
         detect_comparison_jumps_aux(&chunk, &mut ctx);
 
-        assert_eq!(ctx.map[fake_byte as usize], 255,
-            "detector wrongly mapped byte 0x{:02X} with non-register AUX", fake_byte);
+        assert_eq!(
+            ctx.map[fake_byte as usize], 255,
+            "detector wrongly mapped byte 0x{:02X} with non-register AUX",
+            fake_byte
+        );
     }
 
     #[test]
@@ -10026,11 +12408,11 @@ mod tests {
         // must now be mapped.
         let jb_byte: u8 = 0x7E;
         let code = vec![
-            insn_abc(0xAA, 0, 0, 0),         // 0: body
-            insn_abc(0xBB, 0, 0, 0),         // 1: body
-            insn_abc(0xCC, 0, 0, 0),         // 2: body
-            insn_ad(jb_byte, 0, -4),          // 3: JUMPBACK target = 3+(-4)+1 = 0
-            insn_abc(0xDD, 0, 0, 0),         // 4: after loop (unreachable-ish)
+            insn_abc(0xAA, 0, 0, 0), // 0: body
+            insn_abc(0xBB, 0, 0, 0), // 1: body
+            insn_abc(0xCC, 0, 0, 0), // 2: body
+            insn_ad(jb_byte, 0, -4), // 3: JUMPBACK target = 3+(-4)+1 = 0
+            insn_abc(0xDD, 0, 0, 0), // 4: after loop (unreachable-ish)
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -10041,7 +12423,8 @@ mod tests {
         assert_eq!(
             ctx.map[jb_byte as usize],
             LuauOpcode::JumpBack as u8,
-            "detect_jumpback failed to map single backward jump 0x{:02X}", jb_byte
+            "detect_jumpback failed to map single backward jump 0x{:02X}",
+            jb_byte
         );
     }
 
@@ -10052,11 +12435,11 @@ mod tests {
         let fwd: u8 = 0x70;
         let oob: u8 = 0x71;
         let code = vec![
-            insn_ad(fwd, 0, 3),    // 0: forward (not a backward jump) target=4
+            insn_ad(fwd, 0, 3), // 0: forward (not a backward jump) target=4
             insn_abc(0xAA, 0, 0, 0),
             insn_abc(0xBB, 0, 0, 0),
             insn_abc(0xCC, 0, 0, 0),
-            insn_ad(oob, 0, -20),  // 4: would go to pc=-15 → out of bounds
+            insn_ad(oob, 0, -20), // 4: would go to pc=-15 → out of bounds
             insn_abc(0xDD, 0, 0, 0),
         ];
         let chunk = chunk_from_code(code, 4);
@@ -10065,10 +12448,16 @@ mod tests {
         ctx.compute_frequencies(&chunk);
         detect_jumpback(&chunk, &mut ctx);
 
-        assert_eq!(ctx.map[fwd as usize], 255,
-            "forward jump 0x{:02X} wrongly mapped as JUMPBACK", fwd);
-        assert_eq!(ctx.map[oob as usize], 255,
-            "out-of-bounds jump 0x{:02X} wrongly mapped as JUMPBACK", oob);
+        assert_eq!(
+            ctx.map[fwd as usize], 255,
+            "forward jump 0x{:02X} wrongly mapped as JUMPBACK",
+            fwd
+        );
+        assert_eq!(
+            ctx.map[oob as usize], 255,
+            "out-of-bounds jump 0x{:02X} wrongly mapped as JUMPBACK",
+            oob
+        );
     }
 
     #[test]
@@ -10081,7 +12470,7 @@ mod tests {
         let call_byte: u8 = 0x20;
         let code = vec![
             insn_abc(fc2k_byte, 17, 2, 1), // 0: FASTCALL2K builtin=17 arg1=r2 jump=1
-            0x00000000,                     // 1: AUX = constant index 0
+            0x00000000,                    // 1: AUX = constant index 0
             insn_abc(call_byte, 2, 3, 2),  // 2: CALL reg=2 (target of FASTCALL2K jump)
             insn_abc(0xDD, 0, 0, 0),       // 3: filler
         ];
@@ -10124,7 +12513,7 @@ mod tests {
         let divrk_byte: u8 = 0xD8;
         let gettableks_byte: u8 = 0x4D;
         let add_byte: u8 = 0x21;
-        let polluter_byte: u8 = 0x11;  // AUX low byte we want to avoid
+        let polluter_byte: u8 = 0x11; // AUX low byte we want to avoid
 
         // Craft a GETTABLEKS AUX word whose low byte == polluter_byte AND whose
         // a=small, b=small (valid const idx pointing to a Number), c=small.
@@ -10139,7 +12528,7 @@ mod tests {
             insn_abc(add_byte, 4, 2, 3),
             // pc 3: GETTABLEKS R1, R0, "key" — its AUX at pc 4 has the polluter byte
             insn_abc(gettableks_byte, 1, 0, 0),
-            aux_polluter_word,  // pc 4: AUX word whose low byte is polluter
+            aux_polluter_word, // pc 4: AUX word whose low byte is polluter
         ];
         let mut chunk = chunk_from_code(code, 8);
         // Provide a Number constant at index 0 so b=0 passes the "points to Number K" check
@@ -10153,11 +12542,16 @@ mod tests {
         ctx.assigned[LuauOpcode::GetTableKS as usize] = true;
         ctx.map[add_byte as usize] = LuauOpcode::Add as u8;
         ctx.assigned[LuauOpcode::Add as usize] = true;
-        ctx.map[0xE0] = LuauOpcode::Sub as u8; ctx.assigned[LuauOpcode::Sub as usize] = true;
-        ctx.map[0xE1] = LuauOpcode::Mul as u8; ctx.assigned[LuauOpcode::Mul as usize] = true;
-        ctx.map[0xE2] = LuauOpcode::Div as u8; ctx.assigned[LuauOpcode::Div as usize] = true;
-        ctx.map[0xE3] = LuauOpcode::Mod as u8; ctx.assigned[LuauOpcode::Mod as usize] = true;
-        ctx.map[0xE4] = LuauOpcode::Pow as u8; ctx.assigned[LuauOpcode::Pow as usize] = true;
+        ctx.map[0xE0] = LuauOpcode::Sub as u8;
+        ctx.assigned[LuauOpcode::Sub as usize] = true;
+        ctx.map[0xE1] = LuauOpcode::Mul as u8;
+        ctx.assigned[LuauOpcode::Mul as usize] = true;
+        ctx.map[0xE2] = LuauOpcode::Div as u8;
+        ctx.assigned[LuauOpcode::Div as usize] = true;
+        ctx.map[0xE3] = LuauOpcode::Mod as u8;
+        ctx.assigned[LuauOpcode::Mod as usize] = true;
+        ctx.map[0xE4] = LuauOpcode::Pow as u8;
+        ctx.assigned[LuauOpcode::Pow as usize] = true;
 
         detect_subrk_divrk(&chunk, &mut ctx);
 
@@ -10237,7 +12631,7 @@ mod tests {
         ];
         let mut chunk = chunk_from_code(code, 8);
         chunk.protos[0].constants = vec![
-            Constant::Number(100.0),                  // idx 0 — RK-shape pass
+            Constant::Number(100.0),                      // idx 0 — RK-shape pass
             Constant::String("not a number".to_string()), // idx 1 — RK-shape fail
         ];
 
@@ -10246,11 +12640,16 @@ mod tests {
         // Pre-seed ADD + all six arithmetic ops (detector gates on all six mapped).
         ctx.map[add_byte as usize] = LuauOpcode::Add as u8;
         ctx.assigned[LuauOpcode::Add as usize] = true;
-        ctx.map[0xE0] = LuauOpcode::Sub as u8; ctx.assigned[LuauOpcode::Sub as usize] = true;
-        ctx.map[0xE1] = LuauOpcode::Mul as u8; ctx.assigned[LuauOpcode::Mul as usize] = true;
-        ctx.map[0xE2] = LuauOpcode::Div as u8; ctx.assigned[LuauOpcode::Div as usize] = true;
-        ctx.map[0xE3] = LuauOpcode::Mod as u8; ctx.assigned[LuauOpcode::Mod as usize] = true;
-        ctx.map[0xE4] = LuauOpcode::Pow as u8; ctx.assigned[LuauOpcode::Pow as usize] = true;
+        ctx.map[0xE0] = LuauOpcode::Sub as u8;
+        ctx.assigned[LuauOpcode::Sub as usize] = true;
+        ctx.map[0xE1] = LuauOpcode::Mul as u8;
+        ctx.assigned[LuauOpcode::Mul as usize] = true;
+        ctx.map[0xE2] = LuauOpcode::Div as u8;
+        ctx.assigned[LuauOpcode::Div as usize] = true;
+        ctx.map[0xE3] = LuauOpcode::Mod as u8;
+        ctx.assigned[LuauOpcode::Mod as usize] = true;
+        ctx.map[0xE4] = LuauOpcode::Pow as u8;
+        ctx.assigned[LuauOpcode::Pow as usize] = true;
 
         detect_subrk_divrk(&chunk, &mut ctx);
 
@@ -10268,8 +12667,7 @@ mod tests {
         );
         // polluted_byte (25% purity) must be rejected outright.
         assert_eq!(
-            ctx.map[polluted_byte as usize],
-            255,
+            ctx.map[polluted_byte as usize], 255,
             "polluted byte (25% purity) must remain unmapped — purity gate failed"
         );
     }
@@ -10349,11 +12747,16 @@ mod tests {
         // Pre-seed ADD + all six arith ops (detector's gate).
         ctx.map[add_byte as usize] = LuauOpcode::Add as u8;
         ctx.assigned[LuauOpcode::Add as usize] = true;
-        ctx.map[0xE0] = LuauOpcode::Sub as u8; ctx.assigned[LuauOpcode::Sub as usize] = true;
-        ctx.map[0xE1] = LuauOpcode::Mul as u8; ctx.assigned[LuauOpcode::Mul as usize] = true;
-        ctx.map[0xE2] = LuauOpcode::Div as u8; ctx.assigned[LuauOpcode::Div as usize] = true;
-        ctx.map[0xE3] = LuauOpcode::Mod as u8; ctx.assigned[LuauOpcode::Mod as usize] = true;
-        ctx.map[0xE4] = LuauOpcode::Pow as u8; ctx.assigned[LuauOpcode::Pow as usize] = true;
+        ctx.map[0xE0] = LuauOpcode::Sub as u8;
+        ctx.assigned[LuauOpcode::Sub as usize] = true;
+        ctx.map[0xE1] = LuauOpcode::Mul as u8;
+        ctx.assigned[LuauOpcode::Mul as usize] = true;
+        ctx.map[0xE2] = LuauOpcode::Div as u8;
+        ctx.assigned[LuauOpcode::Div as usize] = true;
+        ctx.map[0xE3] = LuauOpcode::Mod as u8;
+        ctx.assigned[LuauOpcode::Mod as usize] = true;
+        ctx.map[0xE4] = LuauOpcode::Pow as u8;
+        ctx.assigned[LuauOpcode::Pow as usize] = true;
 
         detect_subrk_divrk(&chunk, &mut ctx);
 
@@ -10370,8 +12773,12 @@ mod tests {
         );
         // Proto 0's 4 noise candidates must ALL remain unmapped — the
         // exactly-2 gate rejected that proto.
-        for (label, byte) in [("noise_a", noise_a), ("noise_b", noise_b),
-                               ("noise_c", noise_c), ("noise_d", noise_d)] {
+        for (label, byte) in [
+            ("noise_a", noise_a),
+            ("noise_b", noise_b),
+            ("noise_c", noise_c),
+            ("noise_d", noise_d),
+        ] {
             assert_eq!(
                 ctx.map[byte as usize], 255,
                 "{} (0x{:02X}) was wrongly assigned — exactly-2 gate should reject noisy proto",
@@ -10389,7 +12796,9 @@ mod tests {
         // Small const table — LoadKX excluded from permutation_complete
         let mut chunk_small = chunk_from_code(code.clone(), 4);
         chunk_small.protos[0].constants = vec![
-            Constant::Number(1.0), Constant::Number(2.0), Constant::String("hi".to_string()),
+            Constant::Number(1.0),
+            Constant::Number(2.0),
+            Constant::String("hi".to_string()),
         ];
         assert!(
             !DetectCtx::opcode_can_appear_in_chunk(&chunk_small, LuauOpcode::LoadKX as u8),
@@ -10405,9 +12814,18 @@ mod tests {
         );
 
         // Other opcodes always allowed
-        assert!(DetectCtx::opcode_can_appear_in_chunk(&chunk_small, LuauOpcode::LoadK as u8));
-        assert!(DetectCtx::opcode_can_appear_in_chunk(&chunk_small, LuauOpcode::SubRK as u8));
-        assert!(DetectCtx::opcode_can_appear_in_chunk(&chunk_small, LuauOpcode::Add as u8));
+        assert!(DetectCtx::opcode_can_appear_in_chunk(
+            &chunk_small,
+            LuauOpcode::LoadK as u8
+        ));
+        assert!(DetectCtx::opcode_can_appear_in_chunk(
+            &chunk_small,
+            LuauOpcode::SubRK as u8
+        ));
+        assert!(DetectCtx::opcode_can_appear_in_chunk(
+            &chunk_small,
+            LuauOpcode::Add as u8
+        ));
     }
 
     #[test]
@@ -10418,10 +12836,10 @@ mod tests {
         // checks.
         let jxs_byte: u8 = 0x55;
         let code = vec![
-            insn_ad(jxs_byte, 0, 2),       // 0: JumpXEqKS A=r0 D=+2 target=3
-            0x00000000,                     // 1: AUX = constant index 0 (String)
-            insn_abc(0xAA, 0, 0, 0),       // 2: filler
-            insn_abc(0xBB, 0, 0, 0),       // 3: jump target
+            insn_ad(jxs_byte, 0, 2), // 0: JumpXEqKS A=r0 D=+2 target=3
+            0x00000000,              // 1: AUX = constant index 0 (String)
+            insn_abc(0xAA, 0, 0, 0), // 2: filler
+            insn_abc(0xBB, 0, 0, 0), // 3: jump target
         ];
         let mut chunk = chunk_from_code(code, 4);
         // Constant 0 must be a String for JumpXEqKS categorisation
@@ -10449,7 +12867,7 @@ mod tests {
         // 0: NEWTABLE R0, B=9 (hash hint=256), C=0, AUX at 1=0
         code.push(insn_abc(newtable_byte, 0, 9, 0));
         code.push(0x00000000); // AUX
-        // 50 filler instructions targeting R3..R7 (no R0 reads)
+                               // 50 filler instructions targeting R3..R7 (no R0 reads)
         for _ in 0..50 {
             code.push(insn_abc(0xAA, 3, 0, 0));
         }
@@ -10537,7 +12955,7 @@ mod tests {
         // (R0 is the most-frequent register). The fix requires AT LEAST ONE
         // candidate instance to have a non-empty hint (B>0 OR aux>0). The
         // all-zeros word has B=0 AND aux=0 always, so it must be rejected.
-        let real_newtable: u8 = 0xFF;          // op byte for the "real" NEWTABLE
+        let real_newtable: u8 = 0xFF; // op byte for the "real" NEWTABLE
         let settableks_byte: u8 = 0x30;
         // Construct two protos:
         //  Proto A: real module-table — NEWTABLE R0 with B=9 (hash hint=256), then 5 fills
@@ -10545,8 +12963,8 @@ mod tests {
         //           (This simulates the noise that fooled the prior detector.)
         let mut code_a: Vec<u32> = Vec::new();
         code_a.push(insn_abc(real_newtable, 0, 9, 0)); // 0: NEWTABLE R0 B=9 C=0
-        code_a.push(0x00000000);                        // 1: AUX = 0
-        // 5 fills of R0
+        code_a.push(0x00000000); // 1: AUX = 0
+                                 // 5 fills of R0
         for _ in 0..5 {
             code_a.push(insn_abc(settableks_byte, 4, 0, 0));
             code_a.push(0x00000001);
@@ -10562,9 +12980,9 @@ mod tests {
         let mut code_b: Vec<u32> = Vec::new();
         // 8 zero words, each followed by a SETTABLEKS Rx R0 (mimicking noise)
         for _ in 0..8 {
-            code_b.push(0x00000000);                          // looks like NEWTABLE R0 B=0 C=0
-            code_b.push(insn_abc(settableks_byte, 4, 0, 0));  // SETTABLEKS R4 R0
-            code_b.push(0x00000001);                          // SETTABLEKS AUX
+            code_b.push(0x00000000); // looks like NEWTABLE R0 B=0 C=0
+            code_b.push(insn_abc(settableks_byte, 4, 0, 0)); // SETTABLEKS R4 R0
+            code_b.push(0x00000001); // SETTABLEKS AUX
         }
         code_b.push(insn_abc(0xCC, 0, 0, 0));
         let proto_b = Proto {
@@ -10615,7 +13033,7 @@ mod tests {
         // valid NEWTABLE candidate (C=0, valid A). The detector must NOT count
         // it because the AUX word is preceded by an already-mapped AUX-using op.
         let mapped_namecall_byte: u8 = 0x14; // pretend this is NAMECALL
-        let aux_low_byte: u8 = 0x42;          // AUX word's low byte — should NOT be a candidate
+        let aux_low_byte: u8 = 0x42; // AUX word's low byte — should NOT be a candidate
         let real_newtable_byte: u8 = 0xCD;
         let settableks_byte: u8 = 0x30;
 
@@ -10628,17 +13046,17 @@ mod tests {
         // SETTABLEKS R5 R0 "k" + AUX
         let aux_disguised = (aux_low_byte as u32) | (0u32 << 24); // C=0
         let code = vec![
-            insn_abc(mapped_namecall_byte, 0, 1, 0),  // 0: NAMECALL
-            aux_disguised,                              // 1: AUX (looks like a NEWTABLE candidate but is data)
-            insn_abc(real_newtable_byte, 0, 9, 0),     // 2: real NEWTABLE
-            0x00000000,                                 // 3: NEWTABLE AUX
-            insn_abc(settableks_byte, 3, 0, 0),        // 4: SETTABLEKS R3 R0
-            0x00000001,                                 // 5: AUX
-            insn_abc(settableks_byte, 4, 0, 0),        // 6: SETTABLEKS R4 R0
-            0x00000001,                                 // 7: AUX
-            insn_abc(settableks_byte, 5, 0, 0),        // 8: SETTABLEKS R5 R0
-            0x00000001,                                 // 9: AUX
-            insn_abc(0xCC, 0, 0, 0),                    // 10: RETURN
+            insn_abc(mapped_namecall_byte, 0, 1, 0), // 0: NAMECALL
+            aux_disguised, // 1: AUX (looks like a NEWTABLE candidate but is data)
+            insn_abc(real_newtable_byte, 0, 9, 0), // 2: real NEWTABLE
+            0x00000000,    // 3: NEWTABLE AUX
+            insn_abc(settableks_byte, 3, 0, 0), // 4: SETTABLEKS R3 R0
+            0x00000001,    // 5: AUX
+            insn_abc(settableks_byte, 4, 0, 0), // 6: SETTABLEKS R4 R0
+            0x00000001,    // 7: AUX
+            insn_abc(settableks_byte, 5, 0, 0), // 8: SETTABLEKS R5 R0
+            0x00000001,    // 9: AUX
+            insn_abc(0xCC, 0, 0, 0), // 10: RETURN
         ];
         let mut chunk = chunk_from_code(code, 8);
         chunk.protos[0].constants = vec![
@@ -10694,30 +13112,50 @@ mod tests {
     #[ignore]
     fn diag_trace_modulescript_loadkx_path() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap()
-            .parent().unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
             .join("inspect/ModuleScript.luac");
         let data = match std::fs::read(&path) {
             Ok(d) => d,
-            Err(e) => { eprintln!("cannot read {}: {}", path.display(), e); return; }
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path.display(), e);
+                return;
+            }
         };
         let chunk = match crate::parser::parse(&data) {
             Ok(c) => c,
-            Err(e) => { eprintln!("parse failed: {:?}", e); return; }
+            Err(e) => {
+                eprintln!("parse failed: {:?}", e);
+                return;
+            }
         };
 
         // Run detection with empty prior
         let result = OpcodeMap::detect_with_prior(&chunk, &[255u8; 256]);
         eprintln!("=== Phase 10 diag: ModuleScript.luac detection ===");
         eprintln!("mapped_count = {}", result.mapped_count);
-        eprintln!("0xF5 -> {} ({:?})", result.shuffled_to_standard[0xF5],
-            LuauOpcode::from_u8(result.shuffled_to_standard[0xF5]));
-        eprintln!("0xD8 -> {} ({:?})", result.shuffled_to_standard[0xD8],
-            LuauOpcode::from_u8(result.shuffled_to_standard[0xD8]));
-        eprintln!("0xAD -> {} ({:?})", result.shuffled_to_standard[0xAD],
-            LuauOpcode::from_u8(result.shuffled_to_standard[0xAD]));
-        eprintln!("0xCA -> {} ({:?})", result.shuffled_to_standard[0xCA],
-            LuauOpcode::from_u8(result.shuffled_to_standard[0xCA]));
+        eprintln!(
+            "0xF5 -> {} ({:?})",
+            result.shuffled_to_standard[0xF5],
+            LuauOpcode::from_u8(result.shuffled_to_standard[0xF5])
+        );
+        eprintln!(
+            "0xD8 -> {} ({:?})",
+            result.shuffled_to_standard[0xD8],
+            LuauOpcode::from_u8(result.shuffled_to_standard[0xD8])
+        );
+        eprintln!(
+            "0xAD -> {} ({:?})",
+            result.shuffled_to_standard[0xAD],
+            LuauOpcode::from_u8(result.shuffled_to_standard[0xAD])
+        );
+        eprintln!(
+            "0xCA -> {} ({:?})",
+            result.shuffled_to_standard[0xCA],
+            LuauOpcode::from_u8(result.shuffled_to_standard[0xCA])
+        );
 
         // Check the heuristic map (before permutation_complete)
         eprintln!("--- heuristic_map (before Tier 9 permutation_complete) ---");
@@ -10727,7 +13165,9 @@ mod tests {
         eprintln!("heuristic 0xCA -> {}", result.heuristic_map[0xCA]);
 
         // Find which byte got LoadKX (if any)
-        if let Some(kx_byte) = (0..=255u8).find(|&b| result.shuffled_to_standard[b as usize] == LuauOpcode::LoadKX as u8) {
+        if let Some(kx_byte) = (0..=255u8)
+            .find(|&b| result.shuffled_to_standard[b as usize] == LuauOpcode::LoadKX as u8)
+        {
             eprintln!("LoadKX assigned to byte 0x{:02X}", kx_byte);
         } else {
             eprintln!("LoadKX UNMAPPED (good)");
@@ -10735,8 +13175,14 @@ mod tests {
 
         // Ground truth: 0xF5 should be SubRK (71), 0xD8 should be DivRK (72)
         eprintln!("--- ground truth compliance ---");
-        eprintln!("0xF5 correct (=SubRK 71)? {}", result.shuffled_to_standard[0xF5] == 71);
-        eprintln!("0xD8 correct (=DivRK 72)? {}", result.shuffled_to_standard[0xD8] == 72);
+        eprintln!(
+            "0xF5 correct (=SubRK 71)? {}",
+            result.shuffled_to_standard[0xF5] == 71
+        );
+        eprintln!(
+            "0xD8 correct (=DivRK 72)? {}",
+            result.shuffled_to_standard[0xD8] == 72
+        );
 
         // Simulate detect_subrk_divrk's instruction-position walk to see why
         // 0xF5 and 0xAD get different treatment. Uses the FINAL map so AUX skip
@@ -10784,16 +13230,22 @@ mod tests {
             let rh = rk_hits_final[byte as usize];
             let raw = raw_freq_final[byte as usize];
             let purity = if ph == 0 { 0 } else { rh * 100 / ph };
-            eprintln!("  0x{:02X}: pos_hits={} rk_hits={} raw_freq={} purity={}%",
-                byte, ph, rh, raw, purity);
+            eprintln!(
+                "  0x{:02X}: pos_hits={} rk_hits={} raw_freq={} purity={}%",
+                byte, ph, rh, raw, purity
+            );
         }
         // Also: 0xF5 stats looking at ONLY proto 1 (where ground truth says
         // SubRK/DivRK live).
         if chunk.protos.len() > 1 {
             let p = &chunk.protos[1];
             eprintln!("--- proto 1 analysis (ground truth SubRK/DivRK location) ---");
-            eprintln!("  proto1 code.len = {} constants.len = {} max_stack={}",
-                p.code.len(), p.constants.len(), p.max_stack_size);
+            eprintln!(
+                "  proto1 code.len = {} constants.len = {} max_stack={}",
+                p.code.len(),
+                p.constants.len(),
+                p.max_stack_size
+            );
             for (pc, &w) in p.code.iter().enumerate().take(10) {
                 let op = (w & 0xFF) as u8;
                 let a = ((w >> 8) & 0xFF) as usize;
@@ -10809,9 +13261,20 @@ mod tests {
                         Some(_) => "<other>".to_string(),
                         None => "<none>".to_string(),
                     }
-                } else { "<oob>".to_string() };
-                eprintln!("    pc={} word=0x{:08X} op=0x{:02X}({:?}) a={} b={} c={} K[b]={}",
-                    pc, w, op, LuauOpcode::from_u8(mapped), a, b, c, k_name);
+                } else {
+                    "<oob>".to_string()
+                };
+                eprintln!(
+                    "    pc={} word=0x{:08X} op=0x{:02X}({:?}) a={} b={} c={} K[b]={}",
+                    pc,
+                    w,
+                    op,
+                    LuauOpcode::from_u8(mapped),
+                    a,
+                    b,
+                    c,
+                    k_name
+                );
             }
         }
 
@@ -10829,9 +13292,13 @@ mod tests {
                             Some(Constant::String(s)) => format!("String({:?})", s),
                             _ => "<other>".to_string(),
                         }
-                    } else { "<oob>".to_string() };
-                    eprintln!("  proto {} pc={} word=0x{:08X} a={} b={} c={} K[b]={}",
-                        pi, pc, w, a, b, c, k_name);
+                    } else {
+                        "<oob>".to_string()
+                    };
+                    eprintln!(
+                        "  proto {} pc={} word=0x{:08X} a={} b={} c={} K[b]={}",
+                        pi, pc, w, a, b, c, k_name
+                    );
                 }
             }
         }
@@ -10844,8 +13311,16 @@ mod tests {
                     let a = ((w >> 8) & 0xFF) as usize;
                     let b = ((w >> 16) & 0xFF) as usize;
                     let c = ((w >> 24) & 0xFF) as usize;
-                    eprintln!("  proto {} pc={} word=0x{:08X} a={} b={} c={} (K len={})",
-                        pi, pc, w, a, b, c, p.constants.len());
+                    eprintln!(
+                        "  proto {} pc={} word=0x{:08X} a={} b={} c={} (K len={})",
+                        pi,
+                        pc,
+                        w,
+                        a,
+                        b,
+                        c,
+                        p.constants.len()
+                    );
                 }
             }
         }
@@ -10856,8 +13331,16 @@ mod tests {
                     let a = ((w >> 8) & 0xFF) as usize;
                     let b = ((w >> 16) & 0xFF) as usize;
                     let c = ((w >> 24) & 0xFF) as usize;
-                    eprintln!("  proto {} pc={} word=0x{:08X} a={} b={} c={} (K len={})",
-                        pi, pc, w, a, b, c, p.constants.len());
+                    eprintln!(
+                        "  proto {} pc={} word=0x{:08X} a={} b={} c={} (K len={})",
+                        pi,
+                        pc,
+                        w,
+                        a,
+                        b,
+                        c,
+                        p.constants.len()
+                    );
                 }
             }
         }
@@ -10876,19 +13359,31 @@ mod tests {
     #[ignore]
     fn diag_phase_a5_numeric_for_on_modulescript() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap()
-            .parent().unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
             .join("inspect/ModuleScript.luac");
         let data = match std::fs::read(&path) {
             Ok(d) => d,
-            Err(e) => { eprintln!("cannot read {}: {}", path.display(), e); return; }
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path.display(), e);
+                return;
+            }
         };
         let chunk = match crate::parser::parse(&data) {
             Ok(c) => c,
-            Err(e) => { eprintln!("parse failed: {:?}", e); return; }
+            Err(e) => {
+                eprintln!("parse failed: {:?}", e);
+                return;
+            }
         };
         eprintln!("=== Phase A.5 diag: detect_numeric_for on ModuleScript.luac ===");
-        eprintln!("parse ok. protos={} main={}", chunk.protos.len(), chunk.main_proto);
+        eprintln!(
+            "parse ok. protos={} main={}",
+            chunk.protos.len(),
+            chunk.main_proto
+        );
 
         // Run Tier 1 + Tier 2 up to (but NOT including) detect_numeric_for.
         // This mirrors the order in `detect_with_prior` so the context state
@@ -10912,7 +13407,10 @@ mod tests {
                 (b, std, LuauOpcode::from_u8(std).name())
             })
             .collect();
-        eprintln!("bytes claimed before detect_numeric_for: {}", claimed_before.len());
+        eprintln!(
+            "bytes claimed before detect_numeric_for: {}",
+            claimed_before.len()
+        );
         for (b, s, n) in &claimed_before {
             eprintln!("  0x{:02X} -> {:2} {}", b, s, n);
         }
@@ -10920,8 +13418,14 @@ mod tests {
         // Now inline the pair_cand collection loop from detect_numeric_for.
         let forgloop_shuffled = ctx.find_shuffled(LuauOpcode::ForGLoop as u8);
         let forgprep_shuffled = ctx.find_shuffled(LuauOpcode::ForGPrep as u8);
-        eprintln!("forgloop_shuffled = {:?}", forgloop_shuffled.map(|b| format!("0x{:02X}", b)));
-        eprintln!("forgprep_shuffled = {:?}", forgprep_shuffled.map(|b| format!("0x{:02X}", b)));
+        eprintln!(
+            "forgloop_shuffled = {:?}",
+            forgloop_shuffled.map(|b| format!("0x{:02X}", b))
+        );
+        eprintln!(
+            "forgprep_shuffled = {:?}",
+            forgprep_shuffled.map(|b| format!("0x{:02X}", b))
+        );
 
         let mut pair_cand: std::collections::HashMap<(u8, u8), usize> =
             std::collections::HashMap::new();
@@ -10971,7 +13475,9 @@ mod tests {
                 }
                 let back = (target as i32) + td + 1;
                 if (back - (i as i32 + 1)).abs() > 1 {
-                    *rejected_reasons.entry("back_edge_wrong_target").or_insert(0) += 1;
+                    *rejected_reasons
+                        .entry("back_edge_wrong_target")
+                        .or_insert(0) += 1;
                     continue;
                 }
                 if Some(target_op) == forgloop_shuffled {
@@ -11015,20 +13521,27 @@ mod tests {
 
         eprintln!("sample prep_already_mapped candidates (first 20):");
         for (pi, pc, b, name) in &sample_already_mapped {
-            eprintln!("  proto {} pc {} byte 0x{:02X} was already -> {}", pi, pc, b, name);
+            eprintln!(
+                "  proto {} pc {} byte 0x{:02X} was already -> {}",
+                pi, pc, b, name
+            );
         }
 
         eprintln!("pair candidates found: {}", pair_cand.len());
         let mut pair_sorted: Vec<((u8, u8), usize)> = pair_cand.into_iter().collect();
-        pair_sorted.sort_by(|a, b| b.1.cmp(&a.1)
-            .then_with(|| a.0.0.cmp(&b.0.0))
-            .then_with(|| a.0.1.cmp(&b.0.1)));
+        pair_sorted.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0 .0.cmp(&b.0 .0))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        });
         for (idx, ((prep, lop), count)) in pair_sorted.iter().enumerate() {
             eprintln!(
                 "  [{}] prep=0x{:02X} loop=0x{:02X} count={}",
                 idx, prep, lop, count
             );
-            if idx >= 20 { break; }
+            if idx >= 20 {
+                break;
+            }
         }
         if let Some(&((prep_op, loop_op), pair_count)) = pair_sorted.first() {
             let multi_hit = pair_count >= 2;
@@ -11053,43 +13566,70 @@ mod tests {
                 let op = insn_op(insn);
                 let d = insn_d(insn) as i32;
                 let a = insn_a(insn);
-                if d <= 0 { continue; }
-                if a >= proto.max_stack_size { continue; }
+                if d <= 0 {
+                    continue;
+                }
+                if a >= proto.max_stack_size {
+                    continue;
+                }
                 let target = (i as i32 + d + 1) as usize;
-                if target >= proto.code.len() { continue; }
+                if target >= proto.code.len() {
+                    continue;
+                }
                 let ti = proto.code[target];
                 let target_op = insn_op(ti);
                 let td = insn_d(ti) as i32;
-                if insn_a(ti) != a { continue; }
-                if td >= 0 { continue; }
+                if insn_a(ti) != a {
+                    continue;
+                }
+                if td >= 0 {
+                    continue;
+                }
                 let back = (target as i32) + td + 1;
-                if (back - (i as i32 + 1)).abs() > 1 { continue; }
+                if (back - (i as i32 + 1)).abs() > 1 {
+                    continue;
+                }
                 // AUX heuristic: same as detect_numeric_for would apply.
                 let has_aux_hint = if target + 1 < proto.code.len() {
                     let maybe_aux = proto.code[target + 1];
                     let count = maybe_aux & 0xFF;
                     let mid = maybe_aux & 0x7FFFFF00;
                     count >= 1 && count <= 15 && mid == 0
-                } else { false };
-                if has_aux_hint { continue; }
+                } else {
+                    false
+                };
+                if has_aux_hint {
+                    continue;
+                }
 
                 // DO NOT filter on is_mapped — this is the whole point.
                 let key = (op, target_op);
                 *pair_cand_unrestricted.entry(key).or_insert(0) += 1;
             }
         }
-        eprintln!("unrestricted pair candidates: {}", pair_cand_unrestricted.len());
+        eprintln!(
+            "unrestricted pair candidates: {}",
+            pair_cand_unrestricted.len()
+        );
         let mut pu: Vec<_> = pair_cand_unrestricted.into_iter().collect();
-        pu.sort_by(|a, b| b.1.cmp(&a.1)
-            .then_with(|| a.0.0.cmp(&b.0.0))
-            .then_with(|| a.0.1.cmp(&b.0.1)));
+        pu.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0 .0.cmp(&b.0 .0))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        });
         for (idx, ((prep, lop), count)) in pu.iter().enumerate().take(20) {
             let prep_mapped = ctx.map[*prep as usize];
             let loop_mapped = ctx.map[*lop as usize];
-            let prep_name = if prep_mapped == 255 { "(unmapped)".to_string() }
-                else { format!("->{}", LuauOpcode::from_u8(prep_mapped).name()) };
-            let loop_name = if loop_mapped == 255 { "(unmapped)".to_string() }
-                else { format!("->{}", LuauOpcode::from_u8(loop_mapped).name()) };
+            let prep_name = if prep_mapped == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(prep_mapped).name())
+            };
+            let loop_name = if loop_mapped == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(loop_mapped).name())
+            };
             eprintln!(
                 "  [{}] prep=0x{:02X} {}  loop=0x{:02X} {}  count={}",
                 idx, prep, prep_name, lop, loop_name, count
@@ -11107,30 +13647,57 @@ mod tests {
                 let op = insn_op(insn);
                 let d = insn_d(insn) as i32;
                 let a = insn_a(insn);
-                if d <= 0 { continue; }
-                if a >= proto.max_stack_size { continue; }
+                if d <= 0 {
+                    continue;
+                }
+                if a >= proto.max_stack_size {
+                    continue;
+                }
                 let target = (i as i32 + d + 1) as usize;
-                if target >= proto.code.len() { continue; }
+                if target >= proto.code.len() {
+                    continue;
+                }
                 let ti = proto.code[target];
                 let target_op = insn_op(ti);
                 let td = insn_d(ti) as i32;
-                if insn_a(ti) != a { continue; }
-                if td >= 0 { continue; }
+                if insn_a(ti) != a {
+                    continue;
+                }
+                if td >= 0 {
+                    continue;
+                }
                 let back = (target as i32) + td + 1;
-                if (back - (i as i32 + 1)).abs() > 1 { continue; }
+                if (back - (i as i32 + 1)).abs() > 1 {
+                    continue;
+                }
                 let key = (op, target_op);
                 *pc_no_aux.entry(key).or_insert(0) += 1;
             }
         }
         eprintln!("back-edge-only candidates: {}", pc_no_aux.len());
         let mut pn: Vec<_> = pc_no_aux.into_iter().collect();
-        pn.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.0.cmp(&b.0.0)).then_with(|| a.0.1.cmp(&b.0.1)));
+        pn.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0 .0.cmp(&b.0 .0))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        });
         for (idx, ((prep, lop), count)) in pn.iter().enumerate().take(20) {
             let pm = ctx.map[*prep as usize];
             let lm = ctx.map[*lop as usize];
-            let pn = if pm == 255 { "(unmapped)".to_string() } else { format!("->{}", LuauOpcode::from_u8(pm).name()) };
-            let ln = if lm == 255 { "(unmapped)".to_string() } else { format!("->{}", LuauOpcode::from_u8(lm).name()) };
-            eprintln!("  [{}] prep=0x{:02X} {}  loop=0x{:02X} {}  count={}", idx, prep, pn, lop, ln, count);
+            let pn = if pm == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(pm).name())
+            };
+            let ln = if lm == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(lm).name())
+            };
+            eprintln!(
+                "  [{}] prep=0x{:02X} {}  loop=0x{:02X} {}  count={}",
+                idx, prep, pn, lop, ln, count
+            );
         }
 
         // ==== Back-edge-off sweep: drop the ±1 back-edge filter, keep the AUX filter ====
@@ -11144,35 +13711,64 @@ mod tests {
                 let op = insn_op(insn);
                 let d = insn_d(insn) as i32;
                 let a = insn_a(insn);
-                if d <= 0 { continue; }
-                if a >= proto.max_stack_size { continue; }
+                if d <= 0 {
+                    continue;
+                }
+                if a >= proto.max_stack_size {
+                    continue;
+                }
                 let target = (i as i32 + d + 1) as usize;
-                if target >= proto.code.len() { continue; }
+                if target >= proto.code.len() {
+                    continue;
+                }
                 let ti = proto.code[target];
                 let target_op = insn_op(ti);
                 let td = insn_d(ti) as i32;
-                if insn_a(ti) != a { continue; }
-                if td >= 0 { continue; }
+                if insn_a(ti) != a {
+                    continue;
+                }
+                if td >= 0 {
+                    continue;
+                }
                 let has_aux_hint = if target + 1 < proto.code.len() {
                     let maybe_aux = proto.code[target + 1];
                     let count = maybe_aux & 0xFF;
                     let mid = maybe_aux & 0x7FFFFF00;
                     count >= 1 && count <= 15 && mid == 0
-                } else { false };
-                if has_aux_hint { continue; }
+                } else {
+                    false
+                };
+                if has_aux_hint {
+                    continue;
+                }
                 let key = (op, target_op);
                 *pc_no_be.entry(key).or_insert(0) += 1;
             }
         }
         eprintln!("aux-only candidates: {}", pc_no_be.len());
         let mut pe: Vec<_> = pc_no_be.into_iter().collect();
-        pe.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.0.cmp(&b.0.0)).then_with(|| a.0.1.cmp(&b.0.1)));
+        pe.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0 .0.cmp(&b.0 .0))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        });
         for (idx, ((prep, lop), count)) in pe.iter().enumerate().take(20) {
             let pm = ctx.map[*prep as usize];
             let lm = ctx.map[*lop as usize];
-            let pn = if pm == 255 { "(unmapped)".to_string() } else { format!("->{}", LuauOpcode::from_u8(pm).name()) };
-            let ln = if lm == 255 { "(unmapped)".to_string() } else { format!("->{}", LuauOpcode::from_u8(lm).name()) };
-            eprintln!("  [{}] prep=0x{:02X} {}  loop=0x{:02X} {}  count={}", idx, prep, pn, lop, ln, count);
+            let pn = if pm == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(pm).name())
+            };
+            let ln = if lm == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(lm).name())
+            };
+            eprintln!(
+                "  [{}] prep=0x{:02X} {}  loop=0x{:02X} {}  count={}",
+                idx, prep, pn, lop, ln, count
+            );
         }
 
         // ==== Unmapped byte frequency in AD backward-jump slots ====
@@ -11188,8 +13784,12 @@ mod tests {
                 let insn = proto.code[i];
                 let op = insn_op(insn);
                 let d = insn_d(insn) as i32;
-                if d >= 0 { continue; }
-                if ctx.map[op as usize] != 255 { continue; }
+                if d >= 0 {
+                    continue;
+                }
+                if ctx.map[op as usize] != 255 {
+                    continue;
+                }
                 *back_jump_freq.entry(op).or_insert(0) += 1;
             }
         }
@@ -11210,28 +13810,44 @@ mod tests {
                 let op = insn_op(insn);
                 let d = insn_d(insn) as i32;
                 let a = insn_a(insn);
-                if d <= 0 { continue; }
-                if a >= proto.max_stack_size { continue; }
+                if d <= 0 {
+                    continue;
+                }
+                if a >= proto.max_stack_size {
+                    continue;
+                }
                 let target = (i as i32 + d + 1) as usize;
-                if target >= proto.code.len() { continue; }
+                if target >= proto.code.len() {
+                    continue;
+                }
                 let ti = proto.code[target];
                 let target_op = insn_op(ti);
                 let ta = insn_a(ti);
                 let td = insn_d(ti) as i32;
-                if td >= 0 { continue; }
-                if a != ta { continue; }
-                if ctx.map[op as usize] != 255 { continue; }
-                if ctx.map[target_op as usize] != 255 { continue; }
+                if td >= 0 {
+                    continue;
+                }
+                if a != ta {
+                    continue;
+                }
+                if ctx.map[op as usize] != 255 {
+                    continue;
+                }
+                if ctx.map[target_op as usize] != 255 {
+                    continue;
+                }
                 let back = (target as i32) + td + 1;
                 let delta = (back - (i as i32 + 1)) as i64;
-                let entry = same_a_pairs.entry((op, target_op)).or_insert((0, i64::MAX, i64::MIN));
+                let entry = same_a_pairs
+                    .entry((op, target_op))
+                    .or_insert((0, i64::MAX, i64::MIN));
                 entry.0 += 1;
                 entry.1 = entry.1.min(delta);
                 entry.2 = entry.2.max(delta);
             }
         }
         let mut sap: Vec<_> = same_a_pairs.into_iter().collect();
-        sap.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        sap.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         eprintln!("same-A unmapped pair count: {}", sap.len());
         for ((prep, lop), (count, dmin, dmax)) in sap.iter().take(20) {
             eprintln!(
@@ -11251,30 +13867,46 @@ mod tests {
             std::collections::HashMap::new();
         // key = (prep_byte, loop_byte), value = (count, a_match_count, min_backedge_delta, max_backedge_delta)
         for (pi, proto) in chunk.protos.iter().enumerate() {
-            if proto.code.len() > 30 { continue; } // only small protos
+            if proto.code.len() > 30 {
+                continue;
+            } // only small protos
             for i in 0..proto.code.len() {
                 let insn = proto.code[i];
                 let op = insn_op(insn);
                 let d = insn_d(insn) as i32;
                 let a = insn_a(insn);
-                if d <= 0 { continue; }
+                if d <= 0 {
+                    continue;
+                }
                 let target = (i as i32 + d + 1) as usize;
-                if target >= proto.code.len() { continue; }
+                if target >= proto.code.len() {
+                    continue;
+                }
                 let ti = proto.code[target];
                 let target_op = insn_op(ti);
                 let ta = insn_a(ti);
                 let td = insn_d(ti) as i32;
-                if td >= 0 { continue; }
+                if td >= 0 {
+                    continue;
+                }
                 let back = (target as i32) + td + 1;
                 let delta = (back - (i as i32 + 1)) as i64;
                 let a_match = a == ta;
                 // Only list pairs where BOTH bytes are currently unmapped — candidates
                 // for real FORNPREP/FORNLOOP identification.
-                if ctx.map[op as usize] != 255 { continue; }
-                if ctx.map[target_op as usize] != 255 { continue; }
-                let entry = raw_pairs.entry((op, target_op)).or_insert((0, 0, i64::MAX, i64::MIN));
+                if ctx.map[op as usize] != 255 {
+                    continue;
+                }
+                if ctx.map[target_op as usize] != 255 {
+                    continue;
+                }
+                let entry = raw_pairs
+                    .entry((op, target_op))
+                    .or_insert((0, 0, i64::MAX, i64::MIN));
                 entry.0 += 1;
-                if a_match { entry.1 += 1; }
+                if a_match {
+                    entry.1 += 1;
+                }
                 entry.2 = entry.2.min(delta);
                 entry.3 = entry.3.max(delta);
                 if entry.0 <= 2 {
@@ -11286,7 +13918,7 @@ mod tests {
             }
         }
         let mut raw_list: Vec<_> = raw_pairs.into_iter().collect();
-        raw_list.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        raw_list.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         eprintln!("raw pair summary (small protos, both bytes unmapped):");
         for ((prep, lop), (count, a_match, dmin, dmax)) in raw_list.iter().take(30) {
             eprintln!(
@@ -11309,31 +13941,49 @@ mod tests {
                 let op = insn_op(insn);
                 let d = insn_d(insn) as i32;
                 let a = insn_a(insn);
-                if d <= 0 { continue; }
-                if a >= proto.max_stack_size { continue; }
+                if d <= 0 {
+                    continue;
+                }
+                if a >= proto.max_stack_size {
+                    continue;
+                }
                 let target = (i as i32 + d + 1) as usize;
-                if target >= proto.code.len() { continue; }
+                if target >= proto.code.len() {
+                    continue;
+                }
                 let ti = proto.code[target];
                 let target_op = insn_op(ti);
                 let td = insn_d(ti) as i32;
-                if insn_a(ti) != a { continue; }
-                if td >= 0 { continue; }
+                if insn_a(ti) != a {
+                    continue;
+                }
+                if td >= 0 {
+                    continue;
+                }
                 let key = (op, target_op);
                 *pair_cand_loose.entry(key).or_insert(0) += 1;
             }
         }
         eprintln!("loose pair candidates: {}", pair_cand_loose.len());
         let mut pl: Vec<_> = pair_cand_loose.into_iter().collect();
-        pl.sort_by(|a, b| b.1.cmp(&a.1)
-            .then_with(|| a.0.0.cmp(&b.0.0))
-            .then_with(|| a.0.1.cmp(&b.0.1)));
+        pl.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0 .0.cmp(&b.0 .0))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        });
         for (idx, ((prep, lop), count)) in pl.iter().enumerate().take(20) {
             let prep_mapped = ctx.map[*prep as usize];
             let loop_mapped = ctx.map[*lop as usize];
-            let prep_name = if prep_mapped == 255 { "(unmapped)".to_string() }
-                else { format!("->{}", LuauOpcode::from_u8(prep_mapped).name()) };
-            let loop_name = if loop_mapped == 255 { "(unmapped)".to_string() }
-                else { format!("->{}", LuauOpcode::from_u8(loop_mapped).name()) };
+            let prep_name = if prep_mapped == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(prep_mapped).name())
+            };
+            let loop_name = if loop_mapped == 255 {
+                "(unmapped)".to_string()
+            } else {
+                format!("->{}", LuauOpcode::from_u8(loop_mapped).name())
+            };
             eprintln!(
                 "  [{}] prep=0x{:02X} {}  loop=0x{:02X} {}  count={}",
                 idx, prep, prep_name, lop, loop_name, count
@@ -11363,7 +14013,10 @@ mod tests {
             eprintln!("no bytecode dumps available");
             return;
         }
-        eprintln!("=== Phase A.5: scan {} dump files for canonical FORNPREP/FORNLOOP pairs ===", files.len());
+        eprintln!(
+            "=== Phase A.5: scan {} dump files for canonical FORNPREP/FORNLOOP pairs ===",
+            files.len()
+        );
 
         #[derive(Debug)]
         struct Hit {
@@ -11389,20 +14042,34 @@ mod tests {
                     let op = insn_op(insn);
                     let d = insn_d(insn) as i32;
                     let a = insn_a(insn);
-                    if d < 1 { continue; }
-                    if a >= proto.max_stack_size { continue; }
+                    if d < 1 {
+                        continue;
+                    }
+                    if a >= proto.max_stack_size {
+                        continue;
+                    }
                     let target = (i as i32 + d + 1) as usize;
-                    if target >= proto.code.len() { continue; }
+                    if target >= proto.code.len() {
+                        continue;
+                    }
                     let ti = proto.code[target];
                     let target_op = insn_op(ti);
                     let td = insn_d(ti) as i32;
-                    if td >= 0 { continue; }
-                    if insn_a(ti) != a { continue; }
+                    if td >= 0 {
+                        continue;
+                    }
+                    if insn_a(ti) != a {
+                        continue;
+                    }
                     // Canonical back-edge: loop jumps to prep_pc + 1 (body start)
                     let back_target = (target as i32 + td + 1) as usize;
-                    if back_target != i + 1 { continue; }
+                    if back_target != i + 1 {
+                        continue;
+                    }
                     // Require bytes to be distinct (FORNPREP != FORNLOOP)
-                    if op == target_op { continue; }
+                    if op == target_op {
+                        continue;
+                    }
                     hits.push(Hit {
                         file: fname.clone(),
                         size: data.len(),
@@ -11417,7 +14084,10 @@ mod tests {
             }
         }
 
-        eprintln!("found {} canonical FORNPREP/FORNLOOP hits across all dumps", hits.len());
+        eprintln!(
+            "found {} canonical FORNPREP/FORNLOOP hits across all dumps",
+            hits.len()
+        );
         // Count occurrences per (file, prep_byte, loop_byte) tuple
         let mut by_file: HashMap<String, usize> = HashMap::new();
         let mut by_pair: HashMap<(u8, u8), usize> = HashMap::new();
@@ -11459,28 +14129,51 @@ mod tests {
                 Err(_) => continue,
             };
             let map = OpcodeMap::detect_with_prior(&chunk, &prior);
-            let fp_byte = map.heuristic_map.iter().position(|&v| v == LuauOpcode::ForNPrep as u8);
-            let fl_byte = map.heuristic_map.iter().position(|&v| v == LuauOpcode::ForNLoop as u8);
-            if fp_byte.is_some() { fornprep_hits += 1; }
-            if fl_byte.is_some() { fornloop_hits += 1; }
+            let fp_byte = map
+                .heuristic_map
+                .iter()
+                .position(|&v| v == LuauOpcode::ForNPrep as u8);
+            let fl_byte = map
+                .heuristic_map
+                .iter()
+                .position(|&v| v == LuauOpcode::ForNLoop as u8);
+            if fp_byte.is_some() {
+                fornprep_hits += 1;
+            }
+            if fl_byte.is_some() {
+                fornloop_hits += 1;
+            }
             if let (Some(fp), Some(fl)) = (fp_byte, fl_byte) {
                 both_hits.push((fname.clone(), data.len(), fp as u8, fl as u8));
             }
         }
-        eprintln!("FORNPREP mapped in {}/{} files, FORNLOOP in {}/{}",
-                  fornprep_hits, files.len(), fornloop_hits, files.len());
+        eprintln!(
+            "FORNPREP mapped in {}/{} files, FORNLOOP in {}/{}",
+            fornprep_hits,
+            files.len(),
+            fornloop_hits,
+            files.len()
+        );
         both_hits.sort_by_key(|h| h.1);
-        eprintln!("{} files have BOTH FORNPREP and FORNLOOP mapped:", both_hits.len());
+        eprintln!(
+            "{} files have BOTH FORNPREP and FORNLOOP mapped:",
+            both_hits.len()
+        );
         for (f, sz, fp, fl) in both_hits.iter().take(20) {
-            eprintln!("  {} ({} bytes): FORNPREP=0x{:02X}, FORNLOOP=0x{:02X}", f, sz, fp, fl);
+            eprintln!(
+                "  {} ({} bytes): FORNPREP=0x{:02X}, FORNLOOP=0x{:02X}",
+                f, sz, fp, fl
+            );
         }
 
         // Run second pass: DEEP sweep for FORNPREP/FORNLOOP using relaxed back-edge
         // Include pairs where back_target is ANY reasonable position (not just body_start)
         // AND exclude known FORG family bytes. Report pairs that are plausible.
         eprintln!("\n=== RELAXED pair scan (exclude FORG bytes, any back-edge direction) ===");
-        let forg_bytes: std::collections::HashSet<u8> = vec![0x17, 0x51, 0x64, 0x6E].into_iter().collect();
-        let mut relaxed_pairs: HashMap<(u8, u8), (usize, std::collections::HashSet<String>)> = HashMap::new();
+        let forg_bytes: std::collections::HashSet<u8> =
+            vec![0x17, 0x51, 0x64, 0x6E].into_iter().collect();
+        let mut relaxed_pairs: HashMap<(u8, u8), (usize, std::collections::HashSet<String>)> =
+            HashMap::new();
         for (fname, data) in &files {
             let chunk = match crate::parser::parse(data) {
                 Ok(c) => c,
@@ -11490,37 +14183,66 @@ mod tests {
                 for i in 0..proto.code.len() {
                     let insn = proto.code[i];
                     let op = insn_op(insn);
-                    if forg_bytes.contains(&op) { continue; }
+                    if forg_bytes.contains(&op) {
+                        continue;
+                    }
                     let d = insn_d(insn) as i32;
                     let a = insn_a(insn);
-                    if d < 1 { continue; }
-                    if a >= proto.max_stack_size { continue; }
+                    if d < 1 {
+                        continue;
+                    }
+                    if a >= proto.max_stack_size {
+                        continue;
+                    }
                     let target = (i as i32 + d + 1) as usize;
-                    if target >= proto.code.len() { continue; }
+                    if target >= proto.code.len() {
+                        continue;
+                    }
                     let ti = proto.code[target];
                     let target_op = insn_op(ti);
-                    if forg_bytes.contains(&target_op) { continue; }
+                    if forg_bytes.contains(&target_op) {
+                        continue;
+                    }
                     let td = insn_d(ti) as i32;
-                    if td >= 0 { continue; }
-                    if insn_a(ti) != a { continue; }
-                    if op == target_op { continue; }
+                    if td >= 0 {
+                        continue;
+                    }
+                    if insn_a(ti) != a {
+                        continue;
+                    }
+                    if op == target_op {
+                        continue;
+                    }
                     // Check back-edge is in-range (lands within the proto)
                     let back_target = (target as i32 + td + 1) as i64;
-                    if back_target < 0 || back_target as usize >= proto.code.len() { continue; }
+                    if back_target < 0 || back_target as usize >= proto.code.len() {
+                        continue;
+                    }
                     // Back-edge should roughly land at body_start (prep_pc+1) ± small skew
                     let delta = back_target - (i as i64 + 1);
-                    if delta.abs() > 16 { continue; } // allow small prologue
-                    let entry = relaxed_pairs.entry((op, target_op)).or_insert((0, std::collections::HashSet::new()));
+                    if delta.abs() > 16 {
+                        continue;
+                    } // allow small prologue
+                    let entry = relaxed_pairs
+                        .entry((op, target_op))
+                        .or_insert((0, std::collections::HashSet::new()));
                     entry.0 += 1;
                     entry.1.insert(fname.clone());
                 }
             }
         }
-        let mut rp: Vec<((u8, u8), (usize, std::collections::HashSet<String>))> = relaxed_pairs.into_iter().collect();
-        rp.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let mut rp: Vec<((u8, u8), (usize, std::collections::HashSet<String>))> =
+            relaxed_pairs.into_iter().collect();
+        rp.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         eprintln!("relaxed pair count: {}", rp.len());
         for ((p, l), (c, fs)) in rp.iter().take(15) {
-            eprintln!("  (0x{:02X}, 0x{:02X}) count={} in {} files", p, l, c, fs.len());
+            eprintln!(
+                "  (0x{:02X}, 0x{:02X}) count={} in {} files",
+                p,
+                l,
+                c,
+                fs.len()
+            );
         }
     }
 
@@ -11539,12 +14261,20 @@ mod tests {
             match ch {
                 '[' => nested += 1,
                 ']' => {
-                    if let Some(n) = cur.take() { nums.push(n.min(255) as u8); }
-                    if nested > 0 { nested -= 1; }
-                    if nested == 1 { break; } // first variant done
+                    if let Some(n) = cur.take() {
+                        nums.push(n.min(255) as u8);
+                    }
+                    if nested > 0 {
+                        nested -= 1;
+                    }
+                    if nested == 1 {
+                        break;
+                    } // first variant done
                 }
                 ',' => {
-                    if let Some(n) = cur.take() { nums.push(n.min(255) as u8); }
+                    if let Some(n) = cur.take() {
+                        nums.push(n.min(255) as u8);
+                    }
                 }
                 d if d.is_ascii_digit() => {
                     let v = d as u32 - '0' as u32;
@@ -11553,7 +14283,9 @@ mod tests {
                 _ => {}
             }
         }
-        if nums.len() != 256 { return None; }
+        if nums.len() != 256 {
+            return None;
+        }
         let mut map = [255u8; 256];
         map.copy_from_slice(&nums);
         Some(map)
@@ -11561,14 +14293,18 @@ mod tests {
 
     fn load_dumped_bytecode_files() -> Vec<(String, Vec<u8>)> {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap()
-            .parent().unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
             .join("target/release/bytecode_dumps");
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("luac") { continue; }
+                if path.extension().and_then(|e| e.to_str()) != Some("luac") {
+                    continue;
+                }
                 if let Ok(data) = std::fs::read(&path) {
                     let name = path.file_name().unwrap().to_string_lossy().to_string();
                     out.push((name, data));
@@ -11591,7 +14327,10 @@ mod tests {
     fn diag_find_real_newtable_forgloop_bytes() {
         let cache = match load_cached_opmap() {
             Some(m) => m,
-            None => { eprintln!("no cache available — skipping diagnostic"); return; }
+            None => {
+                eprintln!("no cache available — skipping diagnostic");
+                return;
+            }
         };
         let files = load_dumped_bytecode_files();
         if files.is_empty() {
@@ -11599,15 +14338,27 @@ mod tests {
             return;
         }
         eprintln!("loaded {} real bytecode files", files.len());
-        eprintln!("cache has {} mapped bytes", cache.iter().filter(|&&v| v != 255).count());
+        eprintln!(
+            "cache has {} mapped bytes",
+            cache.iter().filter(|&&v| v != 255).count()
+        );
 
         // byte -> (newtable_evidence_score, forgloop_evidence_score, total_appearances)
         let mut per_byte: HashMap<u8, (usize, usize, usize)> = HashMap::new();
 
         // Pre-compute cached shuffled bytes for ops we need
-        let settableks_byte = cache.iter().position(|&v| v == LuauOpcode::SetTableKS as u8).map(|i| i as u8);
-        let setlist_byte = cache.iter().position(|&v| v == LuauOpcode::SetList as u8).map(|i| i as u8);
-        let settablen_byte = cache.iter().position(|&v| v == LuauOpcode::SetTableN as u8).map(|i| i as u8);
+        let settableks_byte = cache
+            .iter()
+            .position(|&v| v == LuauOpcode::SetTableKS as u8)
+            .map(|i| i as u8);
+        let setlist_byte = cache
+            .iter()
+            .position(|&v| v == LuauOpcode::SetList as u8)
+            .map(|i| i as u8);
+        let settablen_byte = cache
+            .iter()
+            .position(|&v| v == LuauOpcode::SetTableN as u8)
+            .map(|i| i as u8);
 
         let mut parsed_count = 0usize;
         for (_fname, data) in &files {
@@ -11626,7 +14377,11 @@ mod tests {
                     let mapped = cache[op as usize];
                     if mapped != 255 {
                         let std_op = LuauOpcode::from_u8(mapped);
-                        let step = if std_op.has_aux() && i + 1 < code.len() { 2 } else { 1 };
+                        let step = if std_op.has_aux() && i + 1 < code.len() {
+                            2
+                        } else {
+                            1
+                        };
                         i += step;
                         continue;
                     }
@@ -11655,7 +14410,11 @@ mod tests {
                                 {
                                     fills += 1;
                                 }
-                                if f_std.has_aux() && j + 1 < code.len() { j += 2; } else { j += 1; }
+                                if f_std.has_aux() && j + 1 < code.len() {
+                                    j += 2;
+                                } else {
+                                    j += 1;
+                                }
                             } else {
                                 j += 1;
                             }
@@ -11689,29 +14448,40 @@ mod tests {
 
         eprintln!("parsed {} of {} files", parsed_count, files.len());
         // Sort candidates by NEWTABLE score
-        let mut nt_ranked: Vec<(u8, usize, usize, usize)> = per_byte.iter()
+        let mut nt_ranked: Vec<(u8, usize, usize, usize)> = per_byte
+            .iter()
             .map(|(&b, &(nt, fg, tot))| (b, nt, fg, tot))
             .filter(|(_, nt, _, _)| *nt > 0)
             .collect();
         nt_ranked.sort_by_key(|&(_, nt, _, _)| std::cmp::Reverse(nt));
-        eprintln!("\n=== TOP NEWTABLE CANDIDATES (unmapped bytes with SETTABLEKS fills after them) ===");
+        eprintln!(
+            "\n=== TOP NEWTABLE CANDIDATES (unmapped bytes with SETTABLEKS fills after them) ==="
+        );
         for (b, nt, fg, tot) in nt_ranked.iter().take(10) {
-            eprintln!("  byte 0x{:02X}: nt_score={}, fg_score={}, total_insn_positions={}", b, nt, fg, tot);
+            eprintln!(
+                "  byte 0x{:02X}: nt_score={}, fg_score={}, total_insn_positions={}",
+                b, nt, fg, tot
+            );
         }
 
         // Sort candidates by FORGLOOP score
-        let mut fg_ranked: Vec<(u8, usize, usize, usize)> = per_byte.iter()
+        let mut fg_ranked: Vec<(u8, usize, usize, usize)> = per_byte
+            .iter()
             .map(|(&b, &(nt, fg, tot))| (b, nt, fg, tot))
             .filter(|(_, _, fg, _)| *fg > 0)
             .collect();
         fg_ranked.sort_by_key(|&(_, _, fg, _)| std::cmp::Reverse(fg));
         eprintln!("\n=== TOP FORGLOOP CANDIDATES (unmapped bytes that are AD backward jumps with AUX count hint) ===");
         for (b, nt, fg, tot) in fg_ranked.iter().take(10) {
-            eprintln!("  byte 0x{:02X}: nt_score={}, fg_score={}, total_insn_positions={}", b, nt, fg, tot);
+            eprintln!(
+                "  byte 0x{:02X}: nt_score={}, fg_score={}, total_insn_positions={}",
+                b, nt, fg, tot
+            );
         }
 
         // Also dump the top 5 unmapped bytes by total appearances
-        let mut by_total: Vec<(u8, usize, usize, usize)> = per_byte.iter()
+        let mut by_total: Vec<(u8, usize, usize, usize)> = per_byte
+            .iter()
             .map(|(&b, &(nt, fg, tot))| (b, nt, fg, tot))
             .collect();
         by_total.sort_by_key(|&(_, _, _, tot)| std::cmp::Reverse(tot));
@@ -11740,12 +14510,18 @@ mod tests {
 
         // Seed with cache if available — this mirrors the production flow.
         let prior = load_cached_opmap().unwrap_or([255u8; 256]);
-        eprintln!("== Running full OpcodeMap::detect_with_prior on {} files, reporting byte 0xC6 fate ==", sized.len());
-        eprintln!("   (prior seeded from cache: {} entries)",
-                  prior.iter().filter(|&&v| v != 255).count());
+        eprintln!(
+            "== Running full OpcodeMap::detect_with_prior on {} files, reporting byte 0xC6 fate ==",
+            sized.len()
+        );
+        eprintln!(
+            "   (prior seeded from cache: {} entries)",
+            prior.iter().filter(|&&v| v != 255).count()
+        );
         let mut newtable_count = 0usize;
         let mut unmapped_count = 0usize;
-        let mut by_assignment: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+        let mut by_assignment: std::collections::HashMap<u8, usize> =
+            std::collections::HashMap::new();
         for (fname, data) in sized.iter().take(49) {
             let chunk = match crate::parser::parse(data) {
                 Ok(c) => c,
@@ -11766,7 +14542,13 @@ mod tests {
                 } else {
                     format!("{:?}", LuauOpcode::from_u8(mapping_0xc6))
                 };
-                eprintln!("  {:<40} size={:6}  0xC6 -> {} ({})", fname, data.len(), mapping_0xc6, name);
+                eprintln!(
+                    "  {:<40} size={:6}  0xC6 -> {} ({})",
+                    fname,
+                    data.len(),
+                    mapping_0xc6,
+                    name
+                );
             }
         }
         eprintln!("\n=== byte 0xC6 assignment distribution across all files ===");
@@ -11780,14 +14562,17 @@ mod tests {
             };
             eprintln!("  {} files: op {} ({})", count, op, name);
         }
-        eprintln!("\nSUMMARY: NEWTABLE assigned in {} files, UNMAPPED in {} files",
-                  newtable_count, unmapped_count);
+        eprintln!(
+            "\nSUMMARY: NEWTABLE assigned in {} files, UNMAPPED in {} files",
+            newtable_count, unmapped_count
+        );
 
         // Also trace what byte NEWTABLE ends up assigned to in the heuristic map
         let mut sized2 = load_dumped_bytecode_files();
         sized2.sort_by_key(|(_, d)| std::cmp::Reverse(d.len()));
         eprintln!("\n=== Where does NEWTABLE (std op 53) end up across all files? ===");
-        let mut newtable_byte_distribution: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+        let mut newtable_byte_distribution: std::collections::HashMap<u8, usize> =
+            std::collections::HashMap::new();
         // Also track per-file assignment for spotting patterns.
         let mut per_file: Vec<(String, usize, u8, usize)> = Vec::new(); // (name, size, nt_byte, insn_count)
         for (fname, data) in sized2.iter().take(49) {
@@ -11797,7 +14582,10 @@ mod tests {
             };
             let insn_count: usize = chunk.protos.iter().map(|p| p.code.len()).sum();
             let map = OpcodeMap::detect_with_prior(&chunk, &prior);
-            let nt_byte = map.heuristic_map.iter().position(|&v| v == LuauOpcode::NewTable as u8);
+            let nt_byte = map
+                .heuristic_map
+                .iter()
+                .position(|&v| v == LuauOpcode::NewTable as u8);
             let key = nt_byte.map(|b| b as u8).unwrap_or(255);
             *newtable_byte_distribution.entry(key).or_insert(0) += 1;
             per_file.push((fname.clone(), data.len(), key, insn_count));
@@ -11816,7 +14604,10 @@ mod tests {
         per_file.sort_by_key(|f| std::cmp::Reverse(f.1));
         for (fname, size, nt_byte, insns) in per_file.iter().take(49) {
             if *nt_byte != 0xC6 && *nt_byte != 255 {
-                eprintln!("  {:<44} size={:6} insns={:5} NT=0x{:02X}", fname, size, insns, nt_byte);
+                eprintln!(
+                    "  {:<44} size={:6} insns={:5} NT=0x{:02X}",
+                    fname, size, insns, nt_byte
+                );
             }
         }
     }
@@ -11830,7 +14621,10 @@ mod tests {
     fn diag_newtable_detector_scoring_on_largest_file() {
         let cache = match load_cached_opmap() {
             Some(m) => m,
-            None => { eprintln!("no cache"); return; }
+            None => {
+                eprintln!("no cache");
+                return;
+            }
         };
         let mut files = load_dumped_bytecode_files();
         files.sort_by_key(|(_, d)| std::cmp::Reverse(d.len()));
@@ -11845,10 +14639,16 @@ mod tests {
             }
             out.expect("no parseable file")
         };
-        eprintln!("== Running detect_newtable on {} ({} bytes, {} protos) ==",
-                  fname, data_len, chunk.protos.len());
+        eprintln!(
+            "== Running detect_newtable on {} ({} bytes, {} protos) ==",
+            fname,
+            data_len,
+            chunk.protos.len()
+        );
         eprintln!("  cache[14] (0x0E) = {} (expect 26=SETTABLEKS)", cache[14]);
-        let cached_settableks = cache.iter().position(|&v| v == LuauOpcode::SetTableKS as u8);
+        let cached_settableks = cache
+            .iter()
+            .position(|&v| v == LuauOpcode::SetTableKS as u8);
         eprintln!("  cached SETTABLEKS byte = {:?}", cached_settableks);
         let cached_newtable = cache.iter().position(|&v| v == LuauOpcode::NewTable as u8);
         eprintln!("  cached NEWTABLE byte   = {:?}", cached_newtable);
@@ -11861,32 +14661,57 @@ mod tests {
         ctx.compute_frequencies(&chunk);
         // Seed ctx with EVERYTHING from the heuristic_map EXCEPT NewTable.
         for (shuffled, &std_op) in full_map.heuristic_map.iter().enumerate() {
-            if std_op == 255 { continue; }
-            if std_op == LuauOpcode::NewTable as u8 { continue; }
+            if std_op == 255 {
+                continue;
+            }
+            if std_op == LuauOpcode::NewTable as u8 {
+                continue;
+            }
             ctx.map[shuffled] = std_op;
             ctx.assigned[std_op as usize] = true;
         }
         let seeded = ctx.map.iter().filter(|&&v| v != 255).count();
-        eprintln!("  seeded {} ops from cache-seeded per-file detect (excluding NewTable)", seeded);
+        eprintln!(
+            "  seeded {} ops from cache-seeded per-file detect (excluding NewTable)",
+            seeded
+        );
         // Show what NEWTABLE got assigned to (full map including any completion)
-        let nt_byte = full_map.shuffled_to_standard.iter().position(|&v| v == LuauOpcode::NewTable as u8);
+        let nt_byte = full_map
+            .shuffled_to_standard
+            .iter()
+            .position(|&v| v == LuauOpcode::NewTable as u8);
         eprintln!("  per-file detect FULL NewTable -> {:?}", nt_byte);
         // Also heuristic (pre-completion)
-        let nt_heur = full_map.heuristic_map.iter().position(|&v| v == LuauOpcode::NewTable as u8);
+        let nt_heur = full_map
+            .heuristic_map
+            .iter()
+            .position(|&v| v == LuauOpcode::NewTable as u8);
         eprintln!("  per-file detect HEURISTIC NewTable -> {:?}", nt_heur);
         // And what 0xC6 got assigned to
         let c6_heur = full_map.heuristic_map[0xC6];
         let c6_full = full_map.shuffled_to_standard[0xC6];
-        eprintln!("  0xC6 heuristic -> {} (full -> {})",
-                  if c6_heur == 255 { "UNMAPPED".to_string() } else { format!("{} ({:?})", c6_heur, LuauOpcode::from_u8(c6_heur)) },
-                  if c6_full == 255 { "UNMAPPED".to_string() } else { format!("{} ({:?})", c6_full, LuauOpcode::from_u8(c6_full)) });
+        eprintln!(
+            "  0xC6 heuristic -> {} (full -> {})",
+            if c6_heur == 255 {
+                "UNMAPPED".to_string()
+            } else {
+                format!("{} ({:?})", c6_heur, LuauOpcode::from_u8(c6_heur))
+            },
+            if c6_full == 255 {
+                "UNMAPPED".to_string()
+            } else {
+                format!("{} ({:?})", c6_full, LuauOpcode::from_u8(c6_full))
+            }
+        );
 
         // Now reimplement the scoring loop INLINE with instrumentation
         let settableks_op = ctx.find_shuffled(LuauOpcode::SetTableKS as u8);
         let setlist_op = ctx.find_shuffled(LuauOpcode::SetList as u8);
         let settablen_op = ctx.find_shuffled(LuauOpcode::SetTableN as u8);
-        eprintln!("  fill ops: settableks={:?} setlist={:?} settablen={:?}",
-                  settableks_op, setlist_op, settablen_op);
+        eprintln!(
+            "  fill ops: settableks={:?} setlist={:?} settablen={:?}",
+            settableks_op, setlist_op, settablen_op
+        );
         #[derive(Default, Debug)]
         struct Cand {
             total: usize,
@@ -11907,7 +14732,11 @@ mod tests {
                 let mapped = ctx.map[op as usize];
                 if mapped != 255 {
                     let s = LuauOpcode::from_u8(mapped);
-                    if s.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                    if s.has_aux() && i + 1 < code.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
                 let a = insn_a(insn);
@@ -11925,7 +14754,9 @@ mod tests {
                 let entry = candidates.entry(op).or_default();
                 entry.total += 1;
                 entry.distinct_protos.insert(pi);
-                if has_hint { entry.nonempty_hint_hits += 1; }
+                if has_hint {
+                    entry.nonempty_hint_hits += 1;
+                }
 
                 let mut fill_count = 0usize;
                 for j in (i + 2)..code.len() {
@@ -11937,7 +14768,9 @@ mod tests {
                         && fb == a
                     {
                         fill_count += 1;
-                        if fill_count >= 32 { break; }
+                        if fill_count >= 32 {
+                            break;
+                        }
                     }
                 }
                 if fill_count > 0 {
@@ -11955,9 +14788,13 @@ mod tests {
 
         // Rank and print
         let score_fn = |c: &Cand| -> usize {
-            c.nonempty_with_fills * 5 + c.proto_start + c.distinct_protos.len() * 2 + c.nonempty_hint_hits
+            c.nonempty_with_fills * 5
+                + c.proto_start
+                + c.distinct_protos.len() * 2
+                + c.nonempty_hint_hits
         };
-        let mut ranked: Vec<(u8, usize, &Cand)> = candidates.iter()
+        let mut ranked: Vec<(u8, usize, &Cand)> = candidates
+            .iter()
             .map(|(&b, c)| (b, score_fn(c), c))
             .collect();
         ranked.sort_by_key(|&(_, s, _)| std::cmp::Reverse(s));
@@ -11989,7 +14826,11 @@ mod tests {
                 let mapped = ctx.map[op as usize];
                 if mapped != 255 {
                     let s = LuauOpcode::from_u8(mapped);
-                    if s.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                    if s.has_aux() && i + 1 < code.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
                 let a = insn_a(insn);
@@ -12008,7 +14849,9 @@ mod tests {
                 let entry = candidates2.entry(op).or_default();
                 entry.total += 1;
                 entry.distinct_protos.insert(pi);
-                if has_hint { entry.nonempty_hint_hits += 1; }
+                if has_hint {
+                    entry.nonempty_hint_hits += 1;
+                }
 
                 let mut fill_count = 0usize;
                 for j in (i + 2)..code.len() {
@@ -12020,7 +14863,9 @@ mod tests {
                         && fb == a
                     {
                         fill_count += 1;
-                        if fill_count >= 32 { break; }
+                        if fill_count >= 32 {
+                            break;
+                        }
                     }
                 }
                 if fill_count > 0 {
@@ -12035,7 +14880,8 @@ mod tests {
                 i += 1;
             }
         }
-        let mut ranked2: Vec<(u8, usize, &Cand)> = candidates2.iter()
+        let mut ranked2: Vec<(u8, usize, &Cand)> = candidates2
+            .iter()
             .map(|(&b, c)| (b, score_fn(c), c))
             .collect();
         ranked2.sort_by_key(|&(_, s, _)| std::cmp::Reverse(s));
@@ -12047,16 +14893,27 @@ mod tests {
             );
         }
         if let Some(c6) = candidates2.get(&0xC6) {
-            eprintln!("\n0xC6 with strict filter: score={}, {:#?}", score_fn(c6), c6);
+            eprintln!(
+                "\n0xC6 with strict filter: score={}, {:#?}",
+                score_fn(c6),
+                c6
+            );
         }
 
         // Final validation: run the REAL detect_newtable on the cache-seeded ctx
         // and assert it picks 0xC6 for NEWTABLE (the known-correct answer for the
         // largest bytecode file).
         detect_newtable(&chunk, &mut ctx);
-        let nt_byte = ctx.map.iter().position(|&v| v == LuauOpcode::NewTable as u8);
+        let nt_byte = ctx
+            .map
+            .iter()
+            .position(|&v| v == LuauOpcode::NewTable as u8);
         eprintln!("\ndetect_newtable assigned NewTable -> {:?}", nt_byte);
-        assert_eq!(nt_byte, Some(0xC6), "detect_newtable should select 0xC6 for NEWTABLE in the largest file");
+        assert_eq!(
+            nt_byte,
+            Some(0xC6),
+            "detect_newtable should select 0xC6 for NEWTABLE in the largest file"
+        );
     }
 
     /// Sanity check: count RAW occurrences of specific bytes in the largest file,
@@ -12068,7 +14925,10 @@ mod tests {
     fn diag_raw_shape_histogram_for_candidates() {
         let cache = match load_cached_opmap() {
             Some(m) => m,
-            None => { eprintln!("no cache"); return; }
+            None => {
+                eprintln!("no cache");
+                return;
+            }
         };
         let mut files = load_dumped_bytecode_files();
         files.sort_by_key(|(_, d)| std::cmp::Reverse(d.len()));
@@ -12082,7 +14942,11 @@ mod tests {
             }
             out.expect("no parseable file")
         };
-        eprintln!("== RAW shape histogram on {} ({} protos) ==", fname, chunk.protos.len());
+        eprintln!(
+            "== RAW shape histogram on {} ({} protos) ==",
+            fname,
+            chunk.protos.len()
+        );
 
         // Compute frequency of EVERY byte at TRUE instruction positions (AUX-aware with cache)
         let mut byte_freq: [u32; 256] = [0; 256];
@@ -12106,17 +14970,31 @@ mod tests {
                 let b = insn_b(insn);
                 let c = insn_c(insn);
                 let d = insn_d(insn) as i32;
-                if c == 0 && a < proto.max_stack_size { byte_shape_c_zero[op] += 1; }
-                if b <= 15 && c == 0 && a < proto.max_stack_size { byte_shape_b_le15[op] += 1; }
-                if d < 0 && a < proto.max_stack_size { byte_shape_ad_backward[op] += 1; }
-                if d > 0 && a < proto.max_stack_size { byte_shape_ad_forward[op] += 1; }
-                if i <= 1 { byte_pos_zero[op] += 1; }
+                if c == 0 && a < proto.max_stack_size {
+                    byte_shape_c_zero[op] += 1;
+                }
+                if b <= 15 && c == 0 && a < proto.max_stack_size {
+                    byte_shape_b_le15[op] += 1;
+                }
+                if d < 0 && a < proto.max_stack_size {
+                    byte_shape_ad_backward[op] += 1;
+                }
+                if d > 0 && a < proto.max_stack_size {
+                    byte_shape_ad_forward[op] += 1;
+                }
+                if i <= 1 {
+                    byte_pos_zero[op] += 1;
+                }
 
                 // AUX step
                 let mapped = cache[op];
                 if mapped != 255 {
                     let s = LuauOpcode::from_u8(mapped);
-                    if s.has_aux() && i + 1 < code.len() { i += 2; } else { i += 1; }
+                    if s.has_aux() && i + 1 < code.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 } else {
                     i += 1;
                 }
@@ -12142,8 +15020,11 @@ mod tests {
         eprintln!("\n=== Focus bytes (suspected NewTable / ForGLoop candidates) ===");
         for &b in &[0xC6u8, 0xCF, 0x56, 0x39, 0x13, 0x23, 0x2A, 0x16, 0x28, 0xE7] {
             let i = b as usize;
-            let name = if cache[i] == 255 { "UNMAPPED".to_string() }
-                       else { format!("{:?}", LuauOpcode::from_u8(cache[i])) };
+            let name = if cache[i] == 255 {
+                "UNMAPPED".to_string()
+            } else {
+                format!("{:?}", LuauOpcode::from_u8(cache[i]))
+            };
             eprintln!(
                 "  0x{:02X} (cache={}): freq={} c0_shape={} newtable_shape={} ad_back={} ad_fwd={} pos_zero={}",
                 b, name, byte_freq[i], byte_shape_c_zero[i], byte_shape_b_le15[i],
@@ -12170,11 +15051,11 @@ mod tests {
     ///   PC 4  : return-ish          (this is the skip target; past the loop)
     fn build_single_numeric_for_proto(prep_byte: u8, loop_byte: u8) -> Chunk {
         let code = vec![
-            insn_ad(prep_byte, 0, 3),       // 0: FORNPREP (D=3 → loop at 3)
-            insn_abc(0xAA, 1, 0, 0),        // 1: body
-            insn_abc(0xAB, 1, 1, 0),        // 2: body
-            insn_ad(loop_byte, 0, -3),      // 3: FORNLOOP back to 1
-            insn_abc(0xCC, 0, 0, 0),        // 4: return-ish (skip target)
+            insn_ad(prep_byte, 0, 3),  // 0: FORNPREP (D=3 → loop at 3)
+            insn_abc(0xAA, 1, 0, 0),   // 1: body
+            insn_abc(0xAB, 1, 1, 0),   // 2: body
+            insn_ad(loop_byte, 0, -3), // 3: FORNLOOP back to 1
+            insn_abc(0xCC, 0, 0, 0),   // 4: return-ish (skip target)
         ];
         chunk_from_code(code, 4)
     }
@@ -12190,15 +15071,15 @@ mod tests {
     ///   PC 8  : return-ish          (also the skip target of the second prep)
     fn build_two_numeric_for_proto(prep_byte: u8, loop_byte: u8) -> Chunk {
         let code = vec![
-            insn_ad(prep_byte, 0, 3),       // 0: FORNPREP (D=3 → loop at 3)
-            insn_abc(0xAA, 1, 0, 0),        // 1: body
-            insn_abc(0xAB, 1, 1, 0),        // 2: body
-            insn_ad(loop_byte, 0, -3),      // 3: FORNLOOP back to 1
-            insn_ad(prep_byte, 0, 3),       // 4: FORNPREP (D=3 → loop at 7)
-            insn_abc(0xAA, 1, 0, 0),        // 5: body
-            insn_abc(0xAB, 1, 1, 0),        // 6: body
-            insn_ad(loop_byte, 0, -3),      // 7: FORNLOOP back to 5
-            insn_abc(0xCC, 0, 0, 0),        // 8: return-ish
+            insn_ad(prep_byte, 0, 3),  // 0: FORNPREP (D=3 → loop at 3)
+            insn_abc(0xAA, 1, 0, 0),   // 1: body
+            insn_abc(0xAB, 1, 1, 0),   // 2: body
+            insn_ad(loop_byte, 0, -3), // 3: FORNLOOP back to 1
+            insn_ad(prep_byte, 0, 3),  // 4: FORNPREP (D=3 → loop at 7)
+            insn_abc(0xAA, 1, 0, 0),   // 5: body
+            insn_abc(0xAB, 1, 1, 0),   // 6: body
+            insn_ad(loop_byte, 0, -3), // 7: FORNLOOP back to 5
+            insn_abc(0xCC, 0, 0, 0),   // 8: return-ish
         ];
         chunk_from_code(code, 4)
     }
@@ -12217,12 +15098,14 @@ mod tests {
         assert_eq!(
             ctx.map[prep_byte as usize],
             LuauOpcode::ForNPrep as u8,
-            "expected ForNPrep to be mapped to 0x{:02X}", prep_byte
+            "expected ForNPrep to be mapped to 0x{:02X}",
+            prep_byte
         );
         assert_eq!(
             ctx.map[loop_byte as usize],
             LuauOpcode::ForNLoop as u8,
-            "expected ForNLoop to be mapped to 0x{:02X}", loop_byte
+            "expected ForNLoop to be mapped to 0x{:02X}",
+            loop_byte
         );
     }
 
@@ -12239,11 +15122,11 @@ mod tests {
         // counter should never tick, so no assignment happens.
         let prep_byte: u8 = 0x39;
         let code = vec![
-            insn_ad(prep_byte, 0, 2),        // 0: looks like FORNPREP forward jump
-            insn_abc(0xAA, 1, 0, 0),         // 1: body
-            insn_abc(0xAB, 1, 1, 0),         // 2: body
-            insn_abc(0xBB, 2, 0, 0),         // 3: target is ABC (not a backward jump)
-            insn_abc(0xCC, 0, 0, 0),         // 4: return-ish
+            insn_ad(prep_byte, 0, 2), // 0: looks like FORNPREP forward jump
+            insn_abc(0xAA, 1, 0, 0),  // 1: body
+            insn_abc(0xAB, 1, 1, 0),  // 2: body
+            insn_abc(0xBB, 2, 0, 0),  // 3: target is ABC (not a backward jump)
+            insn_abc(0xCC, 0, 0, 0),  // 4: return-ish
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -12261,7 +15144,8 @@ mod tests {
         );
         assert_eq!(
             ctx.map[prep_byte as usize], 255,
-            "prep byte 0x{:02X} must remain unmapped — no half-pair allowed", prep_byte
+            "prep byte 0x{:02X} must remain unmapped — no half-pair allowed",
+            prep_byte
         );
     }
 
@@ -12282,12 +15166,14 @@ mod tests {
         assert_eq!(
             ctx.map[prep_byte as usize],
             LuauOpcode::ForNPrep as u8,
-            "single unique pair must map ForNPrep (0x{:02X})", prep_byte
+            "single unique pair must map ForNPrep (0x{:02X})",
+            prep_byte
         );
         assert_eq!(
             ctx.map[loop_byte as usize],
             LuauOpcode::ForNLoop as u8,
-            "single unique pair must map ForNLoop (0x{:02X})", loop_byte
+            "single unique pair must map ForNLoop (0x{:02X})",
+            loop_byte
         );
     }
 
@@ -12303,15 +15189,15 @@ mod tests {
         //   prep B=0x39, loop B=0x42  (candidate 2)
         // Both pairs have count 1, both pass structural filters.
         let code = vec![
-            insn_ad(0xA8, 0, 3),            // 0: FORNPREP-A (D=3 → loop at 3)
-            insn_abc(0xAA, 1, 0, 0),        // 1: body
-            insn_abc(0xAB, 1, 1, 0),        // 2: body
-            insn_ad(0x8B, 0, -3),           // 3: FORNLOOP-A back to 1
-            insn_ad(0x39, 0, 3),            // 4: FORNPREP-B (D=3 → loop at 7)
-            insn_abc(0xAA, 1, 0, 0),        // 5: body
-            insn_abc(0xAB, 1, 1, 0),        // 6: body
-            insn_ad(0x42, 0, -3),           // 7: FORNLOOP-B (different byte)
-            insn_abc(0xCC, 0, 0, 0),        // 8: return-ish
+            insn_ad(0xA8, 0, 3),     // 0: FORNPREP-A (D=3 → loop at 3)
+            insn_abc(0xAA, 1, 0, 0), // 1: body
+            insn_abc(0xAB, 1, 1, 0), // 2: body
+            insn_ad(0x8B, 0, -3),    // 3: FORNLOOP-A back to 1
+            insn_ad(0x39, 0, 3),     // 4: FORNPREP-B (D=3 → loop at 7)
+            insn_abc(0xAA, 1, 0, 0), // 5: body
+            insn_abc(0xAB, 1, 1, 0), // 6: body
+            insn_ad(0x42, 0, -3),    // 7: FORNLOOP-B (different byte)
+            insn_abc(0xCC, 0, 0, 0), // 8: return-ish
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -12398,73 +15284,73 @@ mod tests {
         // ALL variant 1 mappings from make_variant_1() in known_shuffles.rs,
         // EXCEPT 0xD4 (Minus=51) and 0x56 (Length=52) which are intentionally omitted.
         let mut prior = [255u8; 256];
-        prior[0xFE] = 0;   // Nop
-        prior[0xFD] = 1;   // Break
-        prior[0x08] = 2;   // LoadNil
-        prior[0x04] = 3;   // LoadB
-        // LoadN (4) omitted — variant 1 doesn't map it
-        prior[0x52] = 5;   // LoadK
-        prior[0x6F] = 6;   // Move
-        prior[0xFF] = 7;   // GetGlobal
-        prior[0x7D] = 8;   // SetGlobal
-        prior[0x02] = 9;   // GetUpval
-        prior[0xC6] = 10;  // SetUpval
-        prior[0x05] = 11;  // CloseUpvals
-        prior[0xA4] = 12;  // GetImport
-        prior[0x12] = 13;  // GetTable
-        prior[0xA9] = 14;  // SetTable
-        prior[0x4D] = 15;  // GetTableKS
-        prior[0x30] = 16;  // SetTableKS
-        // GetTableN(17), SetTableN(18), NewClosure(19) omitted — not in variant 1
-        prior[0xBC] = 20;  // NameCall
-        prior[0x9F] = 21;  // Call
-        prior[0x82] = 22;  // Return
-        prior[0x65] = 23;  // Jump
-        prior[0x6E] = 24;  // JumpBack
-        prior[0xFB] = 25;  // JumpIf
-        prior[0x0E] = 26;  // JumpIfNot
-        prior[0xF1] = 27;  // JumpIfEq
-        // JumpIfLE(28) omitted
-        prior[0x47] = 29;  // JumpIfLT
-        prior[0x9A] = 30;  // JumpIfNotEq
-        // JumpIfNotLE(31) omitted
-        prior[0xB7] = 32;  // JumpIfNotLT
-        prior[0x87] = 33;  // Add
-        // Sub(34)..Pow(38) omitted — not in variant 1
-        prior[0x11] = 39;  // AddK
-        prior[0x8C] = 40;  // SubK
-        // MulK(41) omitted — not in variant 1
-        // DivK(42) omitted
-        prior[0x1C] = 43;  // ModK
-        prior[0x78] = 44;  // PowK
-        prior[0x03] = 45;  // And
-        prior[0x09] = 46;  // Or
-        prior[0x01] = 47;  // AndK
-        // OrK(48) omitted
-        prior[0x73] = 49;  // Concat
-        prior[0x13] = 50;  // Not
-        // 0xD4 → Minus (51) intentionally omitted — augmenter should fill it
-        // 0x56 → Length (52) intentionally omitted — augmenter should fill it
-        prior[0x10] = 53;  // NewTable
-        prior[0xE2] = 54;  // DupTable
-        prior[0xD9] = 55;  // SetList
-        prior[0xA8] = 56;  // ForNPrep
-        prior[0x8B] = 57;  // ForNLoop
-        // ForGPrep(58) omitted
-        prior[0xC5] = 59;  // ForGLoop
-        // ForGPrepINext(60), Deprecated61(61), ForGPrepNext(62) omitted
-        prior[0xFA] = 63;  // NativeCall
-        prior[0x15] = 64;  // GetVarargs
-        prior[0xA3] = 65;  // PrepVarargs
-        // LoadKX(66), JumpX(67), FastCall(68) omitted
-        prior[0xFC] = 69;  // Coverage
-        prior[0x00] = 70;  // Capture
-        // SubRK(71), DivRK(72) omitted
-        prior[0x9E] = 73;  // FastCall1
-        prior[0x34] = 74;  // FastCall2
-        // FastCall2K(75)..JumpXEqKN(80) omitted
-        prior[0x60] = 81;  // JumpXEqKS
-        prior[0xC0] = 82;  // DupClosure
+        prior[0xFE] = 0; // Nop
+        prior[0xFD] = 1; // Break
+        prior[0x08] = 2; // LoadNil
+        prior[0x04] = 3; // LoadB
+                         // LoadN (4) omitted — variant 1 doesn't map it
+        prior[0x52] = 5; // LoadK
+        prior[0x6F] = 6; // Move
+        prior[0xFF] = 7; // GetGlobal
+        prior[0x7D] = 8; // SetGlobal
+        prior[0x02] = 9; // GetUpval
+        prior[0xC6] = 10; // SetUpval
+        prior[0x05] = 11; // CloseUpvals
+        prior[0xA4] = 12; // GetImport
+        prior[0x12] = 13; // GetTable
+        prior[0xA9] = 14; // SetTable
+        prior[0x4D] = 15; // GetTableKS
+        prior[0x30] = 16; // SetTableKS
+                          // GetTableN(17), SetTableN(18), NewClosure(19) omitted — not in variant 1
+        prior[0xBC] = 20; // NameCall
+        prior[0x9F] = 21; // Call
+        prior[0x82] = 22; // Return
+        prior[0x65] = 23; // Jump
+        prior[0x6E] = 24; // JumpBack
+        prior[0xFB] = 25; // JumpIf
+        prior[0x0E] = 26; // JumpIfNot
+        prior[0xF1] = 27; // JumpIfEq
+                          // JumpIfLE(28) omitted
+        prior[0x47] = 29; // JumpIfLT
+        prior[0x9A] = 30; // JumpIfNotEq
+                          // JumpIfNotLE(31) omitted
+        prior[0xB7] = 32; // JumpIfNotLT
+        prior[0x87] = 33; // Add
+                          // Sub(34)..Pow(38) omitted — not in variant 1
+        prior[0x11] = 39; // AddK
+        prior[0x8C] = 40; // SubK
+                          // MulK(41) omitted — not in variant 1
+                          // DivK(42) omitted
+        prior[0x1C] = 43; // ModK
+        prior[0x78] = 44; // PowK
+        prior[0x03] = 45; // And
+        prior[0x09] = 46; // Or
+        prior[0x01] = 47; // AndK
+                          // OrK(48) omitted
+        prior[0x73] = 49; // Concat
+        prior[0x13] = 50; // Not
+                          // 0xD4 → Minus (51) intentionally omitted — augmenter should fill it
+                          // 0x56 → Length (52) intentionally omitted — augmenter should fill it
+        prior[0x10] = 53; // NewTable
+        prior[0xE2] = 54; // DupTable
+        prior[0xD9] = 55; // SetList
+        prior[0xA8] = 56; // ForNPrep
+        prior[0x8B] = 57; // ForNLoop
+                          // ForGPrep(58) omitted
+        prior[0xC5] = 59; // ForGLoop
+                          // ForGPrepINext(60), Deprecated61(61), ForGPrepNext(62) omitted
+        prior[0xFA] = 63; // NativeCall
+        prior[0x15] = 64; // GetVarargs
+        prior[0xA3] = 65; // PrepVarargs
+                          // LoadKX(66), JumpX(67), FastCall(68) omitted
+        prior[0xFC] = 69; // Coverage
+        prior[0x00] = 70; // Capture
+                          // SubRK(71), DivRK(72) omitted
+        prior[0x9E] = 73; // FastCall1
+        prior[0x34] = 74; // FastCall2
+                          // FastCall2K(75)..JumpXEqKN(80) omitted
+        prior[0x60] = 81; // JumpXEqKS
+        prior[0xC0] = 82; // DupClosure
         prior
     }
 
@@ -12489,7 +15375,7 @@ mod tests {
         // We must include enough variant-1-matching bytes to make the augmenter
         // select variant 1 (prior handles that). The chunk itself just needs some
         // 0xD4 instructions in pure unary format.
-        let unary_byte: u8 = 0xD4;  // variant 1 maps this to Minus (51)
+        let unary_byte: u8 = 0xD4; // variant 1 maps this to Minus (51)
         let code = vec![
             // Unary: A=1, B=2, C=0 (valid for maxstack=8)
             insn_abc(unary_byte, 1, 2, 0),
@@ -12667,7 +15553,8 @@ mod tests {
         // 0xAB because 200 > max(20, 200/200+1=2) = 20.
         detect_jump(&chunk, &mut ctx);
         assert_ne!(
-            ctx.map[0xAB], LuauOpcode::JumpX as u8,
+            ctx.map[0xAB],
+            LuauOpcode::JumpX as u8,
             "detect_jump JumpX sublogic wrongly claimed LOADN-shaped byte 0xAB \
              (freq=200). JumpX is a rare long-jump escape hatch and must never \
              be assigned to high-frequency AD-format bytes. See \
@@ -12733,7 +15620,8 @@ mod tests {
         );
         detect_jump(&chunk, &mut ctx);
         assert_eq!(
-            ctx.map[0x5A], LuauOpcode::JumpX as u8,
+            ctx.map[0x5A],
+            LuauOpcode::JumpX as u8,
             "detect_jump should still detect real JumpX on 0x5A (freq=2, 2 \
              long-jump hits, well under jx_max). If this fails, Patch 4a's \
              cap is too aggressive and has over-corrected the fix."
@@ -12785,7 +15673,8 @@ mod tests {
         );
         detect_conditional_jumps(&chunk, &mut ctx);
         assert_ne!(
-            ctx.map[0xAB], LuauOpcode::JumpIfNot as u8,
+            ctx.map[0xAB],
+            LuauOpcode::JumpIfNot as u8,
             "detect_conditional_jumps wrongly claimed LOADN-shaped byte 0xAB \
              (freq=500, 7% of chunk) as JumpIfNot. JumpIfNot raw frequency is \
              empirically 0.3-2% of total instructions in Roblox bytecode; a \
@@ -12793,7 +15682,8 @@ mod tests {
              be a real JumpIfNot. See project_phase_b0_jumpx_diagnosis.md."
         );
         assert_ne!(
-            ctx.map[0xAB], LuauOpcode::JumpIf as u8,
+            ctx.map[0xAB],
+            LuauOpcode::JumpIf as u8,
             "detect_conditional_jumps wrongly claimed LOADN-shaped byte 0xAB \
              (freq=500) as JumpIf via the single-candidate fallback. The \
              Phase B0.1 freq cap must reject the byte from BOTH JumpIfNot \
@@ -12842,14 +15732,16 @@ mod tests {
 
         detect_conditional_jumps(&chunk, &mut ctx);
         assert_eq!(
-            ctx.map[0xC1], LuauOpcode::JumpIfNot as u8,
+            ctx.map[0xC1],
+            LuauOpcode::JumpIfNot as u8,
             "detect_conditional_jumps should still detect real JumpIfNot on \
              0xC1 (freq=20 ≤ cap=50, 20 conditional-shape hits). If this \
              fails, Phase B0.1's cap is too aggressive and has over-corrected \
              the fix."
         );
         assert_eq!(
-            ctx.map[0xC2], LuauOpcode::JumpIf as u8,
+            ctx.map[0xC2],
+            LuauOpcode::JumpIf as u8,
             "detect_conditional_jumps should still detect real JumpIf on \
              0xC2 (freq=10 ≤ cap=50, 10 conditional-shape hits)."
         );
@@ -12880,8 +15772,10 @@ mod tests {
         let mut code: Vec<u32> = Vec::with_capacity(800);
         for i in 0..800u32 {
             let a = ((i % 9) + 1) as u8; // a = 1..=9 (register)
-            // ~2% of instances have d<0 (matches real LOADN literal distribution)
-            let d: i16 = if i % 50 == 0 { -((i % 17) as i16 + 1) } else {
+                                         // ~2% of instances have d<0 (matches real LOADN literal distribution)
+            let d: i16 = if i % 50 == 0 {
+                -((i % 17) as i16 + 1)
+            } else {
                 ((i % 100) + 1) as i16
             };
             code.push(insn_ad(0xAB, a, d));
@@ -12894,12 +15788,15 @@ mod tests {
         // cap = max(20, 800/20) = max(20, 40) = 40. 0xAB freq 800 > 40 → rejected.
         let expected_cap: u32 = std::cmp::max(20u32, 800 / 20);
         assert_eq!(expected_cap, 40, "cap formula changed; update this test");
-        assert!(ctx.freq[0xAB] > expected_cap,
-            "test precondition: LoadN-shaped byte freq must exceed cap");
+        assert!(
+            ctx.freq[0xAB] > expected_cap,
+            "test precondition: LoadN-shaped byte freq must exceed cap"
+        );
 
         detect_jumpback(&chunk, &mut ctx);
         assert_ne!(
-            ctx.map[0xAB], LuauOpcode::JumpBack as u8,
+            ctx.map[0xAB],
+            LuauOpcode::JumpBack as u8,
             "detect_jumpback must NOT claim LoadN-shaped byte 0xAB. Phase B0.2 \
              Patch 6a's raw-frequency cap rejects any candidate whose raw \
              chunk frequency exceeds max(20, total_insns/20). If this fails, \
@@ -12936,7 +15833,9 @@ mod tests {
         // 2% are d<0 (matches real LOADN literal distribution).
         for i in 0..1880u32 {
             let a = ((i % 9) + 1) as u8;
-            let d: i16 = if i % 50 == 0 { -((i % 17) as i16 + 1) } else {
+            let d: i16 = if i % 50 == 0 {
+                -((i % 17) as i16 + 1)
+            } else {
                 ((i % 100) + 1) as i16
             };
             code.push(insn_ad(0xAB, a, d));
@@ -12956,14 +15855,16 @@ mod tests {
 
         detect_jumpback(&chunk, &mut ctx);
         assert_eq!(
-            ctx.map[0xE3], LuauOpcode::JumpBack as u8,
+            ctx.map[0xE3],
+            LuauOpcode::JumpBack as u8,
             "detect_jumpback should still detect real JumpBack at 0xE3 \
              (freq=20 ≤ cap=100, 20 backward-D hits) even when LoadN-shaped \
              noise at 0xAB is present at high frequency. If this fails, \
              Phase B0.2's cap is too aggressive and has over-corrected the fix."
         );
         assert_ne!(
-            ctx.map[0xAB], LuauOpcode::JumpBack as u8,
+            ctx.map[0xAB],
+            LuauOpcode::JumpBack as u8,
             "detect_jumpback must NOT claim LoadN-shaped noise byte 0xAB."
         );
     }
@@ -12984,16 +15885,24 @@ mod tests {
     #[ignore]
     fn diag_phase_b0_trace_0x8c() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap()
-            .parent().unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
             .join("inspect/ModuleScript.luac");
         let data = match std::fs::read(&path) {
             Ok(d) => d,
-            Err(e) => { eprintln!("cannot read {}: {}", path.display(), e); return; }
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path.display(), e);
+                return;
+            }
         };
         let chunk = match crate::parser::parse(&data) {
             Ok(c) => c,
-            Err(e) => { eprintln!("parse failed: {:?}", e); return; }
+            Err(e) => {
+                eprintln!("parse failed: {:?}", e);
+                return;
+            }
         };
         eprintln!("=== Phase B0 diag: trace 0x8C assignment on ModuleScript.luac ===");
         eprintln!("protos={} main={}", chunk.protos.len(), chunk.main_proto);
@@ -13004,14 +15913,22 @@ mod tests {
         for (pi, p) in chunk.protos.iter().enumerate() {
             let n = p.code.iter().filter(|&&w| insn_op(w) == 0x8C).count();
             total_8c += n;
-            if n > 0 { proto_8c.push((pi, n)); }
+            if n > 0 {
+                proto_8c.push((pi, n));
+            }
         }
         eprintln!("total 0x8C occurrences = {}", total_8c);
         eprintln!("top 10 protos by 0x8C count:");
         proto_8c.sort_by(|a, b| b.1.cmp(&a.1));
         for (pi, n) in proto_8c.iter().take(10) {
             let p = &chunk.protos[*pi];
-            eprintln!("  proto {} count={} stack={} K={}", pi, n, p.max_stack_size, p.constants.len());
+            eprintln!(
+                "  proto {} count={} stack={} K={}",
+                pi,
+                n,
+                p.max_stack_size,
+                p.constants.len()
+            );
         }
 
         // LOADN-shape check: for every 0x8C instruction, is A in-range and D a small int?
@@ -13030,7 +15947,10 @@ mod tests {
                 }
             }
         }
-        eprintln!("0x8C LOADN-shape: {} loadn-shaped / {} non-loadn-shaped", loadn_shape, not_loadn_shape);
+        eprintln!(
+            "0x8C LOADN-shape: {} loadn-shaped / {} non-loadn-shaped",
+            loadn_shape, not_loadn_shape
+        );
 
         // E-format check: does 0x8C look like JUMPX?
         let mut jumpx_valid = 0usize;
@@ -13044,106 +15964,221 @@ mod tests {
                     let target = i as i32 + e;
                     if target >= 0 && (target as usize) < p.code.len() {
                         jumpx_valid += 1;
-                        if e.abs() > 127 { jumpx_bigjump += 1; }
+                        if e.abs() > 127 {
+                            jumpx_bigjump += 1;
+                        }
                     }
                 }
             }
         }
-        eprintln!("0x8C JUMPX-shape: {} in-range / {} total, {} |E|>127",
-            jumpx_valid, jumpx_total, jumpx_bigjump);
+        eprintln!(
+            "0x8C JUMPX-shape: {} in-range / {} total, {} |E|>127",
+            jumpx_valid, jumpx_total, jumpx_bigjump
+        );
 
         // Now replay detection phase-by-phase and snapshot ctx.map[0x8C] after each.
         // This is an inline copy of detect_with_prior's tier order.
         let mut ctx = DetectCtx::new();
         ctx.compute_frequencies(&chunk);
-        eprintln!("0x8C raw frequency in compute_frequencies = {}", ctx.freq[0x8C]);
+        eprintln!(
+            "0x8C raw frequency in compute_frequencies = {}",
+            ctx.freq[0x8C]
+        );
 
         // Seed empty prior
         let mut phase_log: Vec<(&'static str, u8)> = Vec::new();
         let snap = |ctx: &DetectCtx| ctx.map[0x8C];
         let mut last = snap(&ctx);
 
-        let check = |ctx: &DetectCtx, phase: &'static str, last: &mut u8, log: &mut Vec<(&'static str, u8)>| {
+        let check = |ctx: &DetectCtx,
+                     phase: &'static str,
+                     last: &mut u8,
+                     log: &mut Vec<(&'static str, u8)>| {
             let cur = snap(ctx);
             if cur != *last {
-                eprintln!(">>> 0x8C FIRST ASSIGNED in {} -> std={} ({:?})",
-                    phase, cur, LuauOpcode::from_u8(cur));
+                eprintln!(
+                    ">>> 0x8C FIRST ASSIGNED in {} -> std={} ({:?})",
+                    phase,
+                    cur,
+                    LuauOpcode::from_u8(cur)
+                );
                 *last = cur;
                 log.push((phase, cur));
             }
         };
 
-        detect_return(&chunk, &mut ctx);          check(&ctx, "detect_return", &mut last, &mut phase_log);
-        detect_prepvarargs(&chunk, &mut ctx);     check(&ctx, "detect_prepvarargs", &mut last, &mut phase_log);
-        detect_getimport(&chunk, &mut ctx);       check(&ctx, "detect_getimport", &mut last, &mut phase_log);
-        detect_closure_capture(&chunk, &mut ctx); check(&ctx, "detect_closure_capture", &mut last, &mut phase_log);
-        detect_dupclosure(&chunk, &mut ctx);      check(&ctx, "detect_dupclosure", &mut last, &mut phase_log);
-        detect_duptable(&chunk, &mut ctx);        check(&ctx, "detect_duptable", &mut last, &mut phase_log);
-        detect_generic_for(&chunk, &mut ctx);     check(&ctx, "detect_generic_for", &mut last, &mut phase_log);
-        detect_forgprep_variants(&chunk, &mut ctx); check(&ctx, "detect_forgprep_variants", &mut last, &mut phase_log);
-        detect_numeric_for(&chunk, &mut ctx);     check(&ctx, "detect_numeric_for", &mut last, &mut phase_log);
-        detect_call(&chunk, &mut ctx);            check(&ctx, "detect_call", &mut last, &mut phase_log);
-        detect_namecall(&chunk, &mut ctx);        check(&ctx, "detect_namecall", &mut last, &mut phase_log);
-        detect_loadk(&chunk, &mut ctx);           check(&ctx, "detect_loadk", &mut last, &mut phase_log);
-        detect_move(&chunk, &mut ctx);            check(&ctx, "detect_move", &mut last, &mut phase_log);
-        detect_jump(&chunk, &mut ctx);            check(&ctx, "detect_jump (T3)", &mut last, &mut phase_log);
-        detect_table_ops(&chunk, &mut ctx);       check(&ctx, "detect_table_ops", &mut last, &mut phase_log);
-        detect_conditional_jumps(&chunk, &mut ctx); check(&ctx, "detect_conditional_jumps", &mut last, &mut phase_log);
-        detect_upvalue_ops(&chunk, &mut ctx);     check(&ctx, "detect_upvalue_ops", &mut last, &mut phase_log);
-        detect_comparison_jumps_aux(&chunk, &mut ctx); check(&ctx, "detect_comparison_jumps_aux", &mut last, &mut phase_log);
-        detect_jumpxeq(&chunk, &mut ctx);         check(&ctx, "detect_jumpxeq", &mut last, &mut phase_log);
-        detect_jumpback(&chunk, &mut ctx);        check(&ctx, "detect_jumpback", &mut last, &mut phase_log);
-        detect_newtable(&chunk, &mut ctx);        check(&ctx, "detect_newtable", &mut last, &mut phase_log);
-        detect_global_ops(&chunk, &mut ctx);      check(&ctx, "detect_global_ops", &mut last, &mut phase_log);
-        detect_fastcall(&chunk, &mut ctx);        check(&ctx, "detect_fastcall", &mut last, &mut phase_log);
-        detect_fastcall1(&chunk, &mut ctx);       check(&ctx, "detect_fastcall1", &mut last, &mut phase_log);
-        detect_fastcall2(&chunk, &mut ctx);       check(&ctx, "detect_fastcall2", &mut last, &mut phase_log);
-        detect_fastcall2k(&chunk, &mut ctx);      check(&ctx, "detect_fastcall2k", &mut last, &mut phase_log);
-        detect_setlist(&chunk, &mut ctx);         check(&ctx, "detect_setlist", &mut last, &mut phase_log);
-        detect_gettablen_settablen(&chunk, &mut ctx); check(&ctx, "detect_gettablen_settablen", &mut last, &mut phase_log);
-        detect_gettable_settable(&chunk, &mut ctx); check(&ctx, "detect_gettable_settable", &mut last, &mut phase_log);
-        detect_forgprep_variants(&chunk, &mut ctx); check(&ctx, "detect_forgprep_variants (re-run)", &mut last, &mut phase_log);
-        detect_loadb(&chunk, &mut ctx);           check(&ctx, "detect_loadb", &mut last, &mut phase_log);
-        detect_loadn(&chunk, &mut ctx);           check(&ctx, "detect_loadn", &mut last, &mut phase_log);
-        detect_loadnil(&chunk, &mut ctx);         check(&ctx, "detect_loadnil", &mut last, &mut phase_log);
-        detect_move(&chunk, &mut ctx);            check(&ctx, "detect_move (re-run)", &mut last, &mut phase_log);
-        detect_arith_sequence(&chunk, &mut ctx);  check(&ctx, "detect_arith_sequence", &mut last, &mut phase_log);
-        detect_arithmetic(&chunk, &mut ctx);      check(&ctx, "detect_arithmetic", &mut last, &mut phase_log);
-        detect_arithmetic_k(&chunk, &mut ctx);    check(&ctx, "detect_arithmetic_k", &mut last, &mut phase_log);
-        detect_register_arithmetic(&chunk, &mut ctx); check(&ctx, "detect_register_arithmetic", &mut last, &mut phase_log);
-        detect_unary_not_minus(&chunk, &mut ctx); check(&ctx, "detect_unary_not_minus", &mut last, &mut phase_log);
-        detect_unary_ops(&chunk, &mut ctx);       check(&ctx, "detect_unary_ops", &mut last, &mut phase_log);
-        detect_concat(&chunk, &mut ctx);          check(&ctx, "detect_concat", &mut last, &mut phase_log);
-        detect_getvarargs(&chunk, &mut ctx);      check(&ctx, "detect_getvarargs", &mut last, &mut phase_log);
-        detect_closeupvals(&chunk, &mut ctx);     check(&ctx, "detect_closeupvals", &mut last, &mut phase_log);
-        detect_and_or(&chunk, &mut ctx);          check(&ctx, "detect_and_or", &mut last, &mut phase_log);
-        detect_fastcall(&chunk, &mut ctx);        check(&ctx, "detect_fastcall (T6)", &mut last, &mut phase_log);
-        detect_fastcall1(&chunk, &mut ctx);       check(&ctx, "detect_fastcall1 (T6)", &mut last, &mut phase_log);
-        detect_fastcall2(&chunk, &mut ctx);       check(&ctx, "detect_fastcall2 (T6)", &mut last, &mut phase_log);
-        detect_fastcall2k(&chunk, &mut ctx);      check(&ctx, "detect_fastcall2k (T6)", &mut last, &mut phase_log);
-        detect_fastcall3(&chunk, &mut ctx);       check(&ctx, "detect_fastcall3", &mut last, &mut phase_log);
-        detect_idiv(&chunk, &mut ctx);            check(&ctx, "detect_idiv", &mut last, &mut phase_log);
-        detect_idivk(&chunk, &mut ctx);           check(&ctx, "detect_idivk", &mut last, &mut phase_log);
-        detect_subrk_divrk(&chunk, &mut ctx);     check(&ctx, "detect_subrk_divrk", &mut last, &mut phase_log);
-        detect_loadkx(&chunk, &mut ctx);          check(&ctx, "detect_loadkx", &mut last, &mut phase_log);
-        detect_elimination_pass(&chunk, &mut ctx); check(&ctx, "detect_elimination_pass", &mut last, &mut phase_log);
+        detect_return(&chunk, &mut ctx);
+        check(&ctx, "detect_return", &mut last, &mut phase_log);
+        detect_prepvarargs(&chunk, &mut ctx);
+        check(&ctx, "detect_prepvarargs", &mut last, &mut phase_log);
+        detect_getimport(&chunk, &mut ctx);
+        check(&ctx, "detect_getimport", &mut last, &mut phase_log);
+        detect_closure_capture(&chunk, &mut ctx);
+        check(&ctx, "detect_closure_capture", &mut last, &mut phase_log);
+        detect_dupclosure(&chunk, &mut ctx);
+        check(&ctx, "detect_dupclosure", &mut last, &mut phase_log);
+        detect_duptable(&chunk, &mut ctx);
+        check(&ctx, "detect_duptable", &mut last, &mut phase_log);
+        detect_generic_for(&chunk, &mut ctx);
+        check(&ctx, "detect_generic_for", &mut last, &mut phase_log);
+        detect_forgprep_variants(&chunk, &mut ctx);
+        check(&ctx, "detect_forgprep_variants", &mut last, &mut phase_log);
+        detect_numeric_for(&chunk, &mut ctx);
+        check(&ctx, "detect_numeric_for", &mut last, &mut phase_log);
+        detect_call(&chunk, &mut ctx);
+        check(&ctx, "detect_call", &mut last, &mut phase_log);
+        detect_namecall(&chunk, &mut ctx);
+        check(&ctx, "detect_namecall", &mut last, &mut phase_log);
+        detect_loadk(&chunk, &mut ctx);
+        check(&ctx, "detect_loadk", &mut last, &mut phase_log);
+        detect_move(&chunk, &mut ctx);
+        check(&ctx, "detect_move", &mut last, &mut phase_log);
+        detect_jump(&chunk, &mut ctx);
+        check(&ctx, "detect_jump (T3)", &mut last, &mut phase_log);
+        detect_table_ops(&chunk, &mut ctx);
+        check(&ctx, "detect_table_ops", &mut last, &mut phase_log);
+        detect_conditional_jumps(&chunk, &mut ctx);
+        check(&ctx, "detect_conditional_jumps", &mut last, &mut phase_log);
+        detect_upvalue_ops(&chunk, &mut ctx);
+        check(&ctx, "detect_upvalue_ops", &mut last, &mut phase_log);
+        detect_comparison_jumps_aux(&chunk, &mut ctx);
+        check(
+            &ctx,
+            "detect_comparison_jumps_aux",
+            &mut last,
+            &mut phase_log,
+        );
+        detect_jumpxeq(&chunk, &mut ctx);
+        check(&ctx, "detect_jumpxeq", &mut last, &mut phase_log);
+        detect_jumpback(&chunk, &mut ctx);
+        check(&ctx, "detect_jumpback", &mut last, &mut phase_log);
+        detect_newtable(&chunk, &mut ctx);
+        check(&ctx, "detect_newtable", &mut last, &mut phase_log);
+        detect_global_ops(&chunk, &mut ctx);
+        check(&ctx, "detect_global_ops", &mut last, &mut phase_log);
+        detect_fastcall(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall", &mut last, &mut phase_log);
+        detect_fastcall1(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall1", &mut last, &mut phase_log);
+        detect_fastcall2(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall2", &mut last, &mut phase_log);
+        detect_fastcall2k(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall2k", &mut last, &mut phase_log);
+        detect_setlist(&chunk, &mut ctx);
+        check(&ctx, "detect_setlist", &mut last, &mut phase_log);
+        detect_gettablen_settablen(&chunk, &mut ctx);
+        check(
+            &ctx,
+            "detect_gettablen_settablen",
+            &mut last,
+            &mut phase_log,
+        );
+        detect_gettable_settable(&chunk, &mut ctx);
+        check(&ctx, "detect_gettable_settable", &mut last, &mut phase_log);
+        detect_forgprep_variants(&chunk, &mut ctx);
+        check(
+            &ctx,
+            "detect_forgprep_variants (re-run)",
+            &mut last,
+            &mut phase_log,
+        );
+        detect_loadb(&chunk, &mut ctx);
+        check(&ctx, "detect_loadb", &mut last, &mut phase_log);
+        detect_loadn(&chunk, &mut ctx);
+        check(&ctx, "detect_loadn", &mut last, &mut phase_log);
+        detect_loadnil(&chunk, &mut ctx);
+        check(&ctx, "detect_loadnil", &mut last, &mut phase_log);
+        detect_move(&chunk, &mut ctx);
+        check(&ctx, "detect_move (re-run)", &mut last, &mut phase_log);
+        detect_arith_sequence(&chunk, &mut ctx);
+        check(&ctx, "detect_arith_sequence", &mut last, &mut phase_log);
+        detect_arithmetic(&chunk, &mut ctx);
+        check(&ctx, "detect_arithmetic", &mut last, &mut phase_log);
+        detect_arithmetic_k(&chunk, &mut ctx);
+        check(&ctx, "detect_arithmetic_k", &mut last, &mut phase_log);
+        detect_register_arithmetic(&chunk, &mut ctx);
+        check(
+            &ctx,
+            "detect_register_arithmetic",
+            &mut last,
+            &mut phase_log,
+        );
+        detect_unary_not_minus(&chunk, &mut ctx);
+        check(&ctx, "detect_unary_not_minus", &mut last, &mut phase_log);
+        detect_unary_ops(&chunk, &mut ctx);
+        check(&ctx, "detect_unary_ops", &mut last, &mut phase_log);
+        detect_concat(&chunk, &mut ctx);
+        check(&ctx, "detect_concat", &mut last, &mut phase_log);
+        detect_getvarargs(&chunk, &mut ctx);
+        check(&ctx, "detect_getvarargs", &mut last, &mut phase_log);
+        detect_closeupvals(&chunk, &mut ctx);
+        check(&ctx, "detect_closeupvals", &mut last, &mut phase_log);
+        detect_and_or(&chunk, &mut ctx);
+        check(&ctx, "detect_and_or", &mut last, &mut phase_log);
+        detect_fastcall(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall (T6)", &mut last, &mut phase_log);
+        detect_fastcall1(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall1 (T6)", &mut last, &mut phase_log);
+        detect_fastcall2(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall2 (T6)", &mut last, &mut phase_log);
+        detect_fastcall2k(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall2k (T6)", &mut last, &mut phase_log);
+        detect_fastcall3(&chunk, &mut ctx);
+        check(&ctx, "detect_fastcall3", &mut last, &mut phase_log);
+        detect_idiv(&chunk, &mut ctx);
+        check(&ctx, "detect_idiv", &mut last, &mut phase_log);
+        detect_idivk(&chunk, &mut ctx);
+        check(&ctx, "detect_idivk", &mut last, &mut phase_log);
+        detect_subrk_divrk(&chunk, &mut ctx);
+        check(&ctx, "detect_subrk_divrk", &mut last, &mut phase_log);
+        detect_loadkx(&chunk, &mut ctx);
+        check(&ctx, "detect_loadkx", &mut last, &mut phase_log);
+        detect_elimination_pass(&chunk, &mut ctx);
+        check(&ctx, "detect_elimination_pass", &mut last, &mut phase_log);
 
         eprintln!("--- phase 0x8C state after Tier 6 ---");
-        eprintln!("ctx.map[0x8C] = {} ({:?})", ctx.map[0x8C], LuauOpcode::from_u8(ctx.map[0x8C]));
+        eprintln!(
+            "ctx.map[0x8C] = {} ({:?})",
+            ctx.map[0x8C],
+            LuauOpcode::from_u8(ctx.map[0x8C])
+        );
 
-        validate_frequency_plausibility(&chunk, &mut ctx); check(&ctx, "validate_frequency_plausibility", &mut last, &mut phase_log);
-        validate_aux_alignment(&chunk, &mut ctx); check(&ctx, "validate_aux_alignment", &mut last, &mut phase_log);
+        validate_frequency_plausibility(&chunk, &mut ctx);
+        check(
+            &ctx,
+            "validate_frequency_plausibility",
+            &mut last,
+            &mut phase_log,
+        );
+        validate_aux_alignment(&chunk, &mut ctx);
+        check(&ctx, "validate_aux_alignment", &mut last, &mut phase_log);
 
         // Don't re-run all the second/third passes; just call detect_frequency_rank_matching and
         // permutation_complete which are the final fallbacks.
         // Simulate the SECOND pass from detect_with_prior (line ~399-456)
-        if ctx.find_shuffled(LuauOpcode::Return as u8).is_none() { detect_return(&chunk, &mut ctx); }
-        if ctx.find_shuffled(LuauOpcode::Call as u8).is_none() { detect_call(&chunk, &mut ctx); }
-        if ctx.find_shuffled(LuauOpcode::NameCall as u8).is_none() { detect_namecall(&chunk, &mut ctx); }
-        if ctx.find_shuffled(LuauOpcode::Move as u8).is_none() { detect_move(&chunk, &mut ctx); }
-        if ctx.find_shuffled(LuauOpcode::GetTableKS as u8).is_none() || ctx.find_shuffled(LuauOpcode::SetTableKS as u8).is_none() { detect_table_ops(&chunk, &mut ctx); }
-        if ctx.find_shuffled(LuauOpcode::GetUpval as u8).is_none() { detect_upvalue_ops(&chunk, &mut ctx); }
-        if ctx.find_shuffled(LuauOpcode::Jump as u8).is_none() { detect_jump(&chunk, &mut ctx); }
+        if ctx.find_shuffled(LuauOpcode::Return as u8).is_none() {
+            detect_return(&chunk, &mut ctx);
+        }
+        if ctx.find_shuffled(LuauOpcode::Call as u8).is_none() {
+            detect_call(&chunk, &mut ctx);
+        }
+        if ctx.find_shuffled(LuauOpcode::NameCall as u8).is_none() {
+            detect_namecall(&chunk, &mut ctx);
+        }
+        if ctx.find_shuffled(LuauOpcode::Move as u8).is_none() {
+            detect_move(&chunk, &mut ctx);
+        }
+        if ctx.find_shuffled(LuauOpcode::GetTableKS as u8).is_none()
+            || ctx.find_shuffled(LuauOpcode::SetTableKS as u8).is_none()
+        {
+            detect_table_ops(&chunk, &mut ctx);
+        }
+        if ctx.find_shuffled(LuauOpcode::GetUpval as u8).is_none() {
+            detect_upvalue_ops(&chunk, &mut ctx);
+        }
+        if ctx.find_shuffled(LuauOpcode::Jump as u8).is_none() {
+            detect_jump(&chunk, &mut ctx);
+        }
         check(&ctx, "2nd pass (gated re-runs)", &mut last, &mut phase_log);
 
         // THIRD PASS from detect_with_prior (line ~458-514): unconditionally re-run
@@ -13159,7 +16194,13 @@ mod tests {
         detect_call(&chunk, &mut ctx);
         detect_namecall(&chunk, &mut ctx);
         detect_loadk(&chunk, &mut ctx);
-        detect_jump(&chunk, &mut ctx);            check(&ctx, "3rd pass: detect_jump (unconditional)", &mut last, &mut phase_log);
+        detect_jump(&chunk, &mut ctx);
+        check(
+            &ctx,
+            "3rd pass: detect_jump (unconditional)",
+            &mut last,
+            &mut phase_log,
+        );
         detect_table_ops(&chunk, &mut ctx);
         detect_conditional_jumps(&chunk, &mut ctx);
         detect_upvalue_ops(&chunk, &mut ctx);
@@ -13177,7 +16218,8 @@ mod tests {
         detect_jumpback(&chunk, &mut ctx);
         detect_forgprep_variants(&chunk, &mut ctx);
         detect_loadb(&chunk, &mut ctx);
-        detect_loadn(&chunk, &mut ctx);           check(&ctx, "3rd pass: detect_loadn", &mut last, &mut phase_log);
+        detect_loadn(&chunk, &mut ctx);
+        check(&ctx, "3rd pass: detect_loadn", &mut last, &mut phase_log);
         detect_loadnil(&chunk, &mut ctx);
         detect_move(&chunk, &mut ctx);
         detect_arith_sequence(&chunk, &mut ctx);
@@ -13200,31 +16242,68 @@ mod tests {
         detect_subrk_divrk(&chunk, &mut ctx);
         detect_loadkx(&chunk, &mut ctx);
 
-        detect_frequency_rank_matching(&chunk, &mut ctx); check(&ctx, "detect_frequency_rank_matching", &mut last, &mut phase_log);
+        detect_frequency_rank_matching(&chunk, &mut ctx);
+        check(
+            &ctx,
+            "detect_frequency_rank_matching",
+            &mut last,
+            &mut phase_log,
+        );
         // Snapshot heuristic map BEFORE permutation_complete
         let heuristic_8c = ctx.map[0x8C];
-        permutation_complete(&chunk, &mut ctx);   check(&ctx, "permutation_complete", &mut last, &mut phase_log);
+        permutation_complete(&chunk, &mut ctx);
+        check(&ctx, "permutation_complete", &mut last, &mut phase_log);
         let final_8c = ctx.map[0x8C];
 
         eprintln!("--- summary (partial trace, 1st pass only) ---");
-        eprintln!("heuristic_map[0x8C] = {} ({:?})", heuristic_8c, LuauOpcode::from_u8(heuristic_8c));
-        eprintln!("final_map[0x8C]     = {} ({:?})", final_8c, LuauOpcode::from_u8(final_8c));
+        eprintln!(
+            "heuristic_map[0x8C] = {} ({:?})",
+            heuristic_8c,
+            LuauOpcode::from_u8(heuristic_8c)
+        );
+        eprintln!(
+            "final_map[0x8C]     = {} ({:?})",
+            final_8c,
+            LuauOpcode::from_u8(final_8c)
+        );
         eprintln!("phase log (changes only, 1st pass): {:?}", phase_log);
 
         // --- Now run the REAL detect_with_prior(chunk, [255;256]) for the true final state ---
         let real = OpcodeMap::detect_with_prior(&chunk, &[255u8; 256]);
         eprintln!("--- full detect_with_prior result ---");
-        eprintln!("heuristic_map[0x8C] = {} ({:?})", real.heuristic_map[0x8C], LuauOpcode::from_u8(real.heuristic_map[0x8C]));
-        eprintln!("final  map  [0x8C] = {} ({:?})", real.shuffled_to_standard[0x8C], LuauOpcode::from_u8(real.shuffled_to_standard[0x8C]));
-        let loadn_byte = (0..=255u8).find(|&b| real.shuffled_to_standard[b as usize] == LuauOpcode::LoadN as u8);
-        let jumpx_byte = (0..=255u8).find(|&b| real.shuffled_to_standard[b as usize] == LuauOpcode::JumpX as u8);
-        eprintln!("LoadN mapped to byte = {:?}", loadn_byte.map(|b| format!("0x{:02X}", b)));
-        eprintln!("JumpX mapped to byte = {:?}", jumpx_byte.map(|b| format!("0x{:02X}", b)));
+        eprintln!(
+            "heuristic_map[0x8C] = {} ({:?})",
+            real.heuristic_map[0x8C],
+            LuauOpcode::from_u8(real.heuristic_map[0x8C])
+        );
+        eprintln!(
+            "final  map  [0x8C] = {} ({:?})",
+            real.shuffled_to_standard[0x8C],
+            LuauOpcode::from_u8(real.shuffled_to_standard[0x8C])
+        );
+        let loadn_byte =
+            (0..=255u8).find(|&b| real.shuffled_to_standard[b as usize] == LuauOpcode::LoadN as u8);
+        let jumpx_byte =
+            (0..=255u8).find(|&b| real.shuffled_to_standard[b as usize] == LuauOpcode::JumpX as u8);
+        eprintln!(
+            "LoadN mapped to byte = {:?}",
+            loadn_byte.map(|b| format!("0x{:02X}", b))
+        );
+        eprintln!(
+            "JumpX mapped to byte = {:?}",
+            jumpx_byte.map(|b| format!("0x{:02X}", b))
+        );
         if let Some(b) = loadn_byte {
-            eprintln!("raw freq of LoadN-byte 0x{:02X} = {}", b, ctx.freq[b as usize]);
+            eprintln!(
+                "raw freq of LoadN-byte 0x{:02X} = {}",
+                b, ctx.freq[b as usize]
+            );
         }
         if let Some(b) = jumpx_byte {
-            eprintln!("raw freq of JumpX-byte 0x{:02X} = {}", b, ctx.freq[b as usize]);
+            eprintln!(
+                "raw freq of JumpX-byte 0x{:02X} = {}",
+                b, ctx.freq[b as usize]
+            );
         }
 
         // Replay detect_jump's JumpX sublogic on the SAME ctx state that existed
@@ -13235,7 +16314,9 @@ mod tests {
         for proto in &chunk.protos {
             for (i, &insn) in proto.code.iter().enumerate() {
                 let op = insn_op(insn);
-                if real.shuffled_to_standard[op as usize] != 255 { continue; }
+                if real.shuffled_to_standard[op as usize] != 255 {
+                    continue;
+                }
                 let e = (insn >> 8) as i32;
                 let e_signed = if e >= (1 << 23) { e - (1 << 24) } else { e };
                 let target = i as i32 + e_signed;
@@ -13254,7 +16335,10 @@ mod tests {
         jx_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         eprintln!("unmapped bytes ranked by JumpX-sublogic hits (post-3rd-pass unmapped set):");
         for (b, valid, _total) in jx_hits.iter().take(10) {
-            eprintln!("  0x{:02X}: valid_JumpX_hits={} raw_freq={}", b, valid, ctx.freq[*b as usize]);
+            eprintln!(
+                "  0x{:02X}: valid_JumpX_hits={} raw_freq={}",
+                b, valid, ctx.freq[*b as usize]
+            );
         }
     }
 
@@ -13274,20 +16358,33 @@ mod tests {
     #[ignore]
     fn diag_phase_b01_trace_condjump_0x8c() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap()
-            .parent().unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
             .join("inspect/ModuleScript.luac");
         let data = match std::fs::read(&path) {
             Ok(d) => d,
-            Err(e) => { eprintln!("cannot read {}: {}", path.display(), e); return; }
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path.display(), e);
+                return;
+            }
         };
         let chunk = match crate::parser::parse(&data) {
             Ok(c) => c,
-            Err(e) => { eprintln!("parse failed: {:?}", e); return; }
+            Err(e) => {
+                eprintln!("parse failed: {:?}", e);
+                return;
+            }
         };
-        eprintln!("=== Phase B0.1 diag: detect_conditional_jumps candidate list on ModuleScript.luac ===");
-        eprintln!("protos={} total_insns={}", chunk.protos.len(),
-            chunk.protos.iter().map(|p| p.code.len()).sum::<usize>());
+        eprintln!(
+            "=== Phase B0.1 diag: detect_conditional_jumps candidate list on ModuleScript.luac ==="
+        );
+        eprintln!(
+            "protos={} total_insns={}",
+            chunk.protos.len(),
+            chunk.protos.iter().map(|p| p.code.len()).sum::<usize>()
+        );
 
         // Run every detector that fires BEFORE detect_conditional_jumps in Tier 3.
         let mut ctx = DetectCtx::new();
@@ -13310,8 +16407,11 @@ mod tests {
 
         let total_insns: u32 = ctx.total_insns;
         eprintln!("total_insns (from ctx) = {}", total_insns);
-        eprintln!("ctx.map[0x8C] BEFORE detect_conditional_jumps = {} ({:?})",
-            ctx.map[0x8C], LuauOpcode::from_u8(ctx.map[0x8C]));
+        eprintln!(
+            "ctx.map[0x8C] BEFORE detect_conditional_jumps = {} ({:?})",
+            ctx.map[0x8C],
+            LuauOpcode::from_u8(ctx.map[0x8C])
+        );
 
         // Build an "aux positions" grid for known-AUX mapped ops.
         let mut aux_positions: Vec<Vec<bool>> = Vec::with_capacity(chunk.protos.len());
@@ -13351,47 +16451,70 @@ mod tests {
             let aux = &aux_positions[proto_idx];
             for (i, &insn) in proto.code.iter().enumerate() {
                 let op = insn_op(insn);
-                if ctx.is_mapped(op) { continue; }
+                if ctx.is_mapped(op) {
+                    continue;
+                }
                 let a = insn_a(insn);
                 let d = insn_d(insn) as i32;
                 let target = i as i32 + d;
                 let e = stats.entry(op).or_default();
                 e.raw_freq = ctx.freq[op as usize];
                 // Conditional-jump filter from detect_conditional_jumps
-                if a > 0 && a < proto.max_stack_size && d > 0
-                    && target >= 0 && (target as usize) < proto.code.len()
+                if a > 0
+                    && a < proto.max_stack_size
+                    && d > 0
+                    && target >= 0
+                    && (target as usize) < proto.code.len()
                 {
                     e.cond_hits += 1;
                     e.distinct_d.insert(d);
-                    if e.forward_d_max == 0 || d > e.forward_d_max { e.forward_d_max = d; }
-                    if e.forward_d_min == 0 || d < e.forward_d_min { e.forward_d_min = d; }
+                    if e.forward_d_max == 0 || d > e.forward_d_max {
+                        e.forward_d_max = d;
+                    }
+                    if e.forward_d_min == 0 || d < e.forward_d_min {
+                        e.forward_d_min = d;
+                    }
                     if (target as usize) < aux.len() && aux[target as usize] {
                         e.aux_landings += 1;
                     }
                 }
-                if a > 0 && a < proto.max_stack_size && d < 0
-                    && (i as i32 + d) >= 0
-                {
+                if a > 0 && a < proto.max_stack_size && d < 0 && (i as i32 + d) >= 0 {
                     e.backward_d += 1;
                 }
             }
         }
         // Sort by conditional_hits desc, byte asc
-        let mut sorted: Vec<(u8, CandStats)> = stats.into_iter()
+        let mut sorted: Vec<(u8, CandStats)> = stats
+            .into_iter()
             .filter(|(_, s)| s.cond_hits >= 3)
             .collect();
-        sorted.sort_by(|a, b| b.1.cond_hits.cmp(&a.1.cond_hits).then_with(|| a.0.cmp(&b.0)));
+        sorted.sort_by(|a, b| {
+            b.1.cond_hits
+                .cmp(&a.1.cond_hits)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         eprintln!("top 15 candidates for detect_conditional_jumps (by cond_hits):");
         eprintln!("  byte | cond_hits | raw_freq | raw_freq_% | distinct_D | backward_D | aux_lands | fwd_D_range | distinct_D_%");
         for (op, s) in sorted.iter().take(15) {
             let pct = (s.raw_freq as f64 / total_insns as f64) * 100.0;
-            let distinct_pct = if s.cond_hits == 0 { 0.0 } else {
+            let distinct_pct = if s.cond_hits == 0 {
+                0.0
+            } else {
                 (s.distinct_d.len() as f64 / s.cond_hits as f64) * 100.0
             };
-            eprintln!("  0x{:02X} | {:9} | {:8} | {:9.2}% | {:10} | {:10} | {:9} | [{}, {}] | {:.1}%",
-                op, s.cond_hits, s.raw_freq, pct,
-                s.distinct_d.len(), s.backward_d, s.aux_landings,
-                s.forward_d_min, s.forward_d_max, distinct_pct);
+            eprintln!(
+                "  0x{:02X} | {:9} | {:8} | {:9.2}% | {:10} | {:10} | {:9} | [{}, {}] | {:.1}%",
+                op,
+                s.cond_hits,
+                s.raw_freq,
+                pct,
+                s.distinct_d.len(),
+                s.backward_d,
+                s.aux_landings,
+                s.forward_d_min,
+                s.forward_d_max,
+                distinct_pct
+            );
         }
     }
 
@@ -13404,16 +16527,24 @@ mod tests {
     #[ignore]
     fn diag_phase_b02_trace_jumpback_0x8c() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap()
-            .parent().unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
             .join("inspect/ModuleScript.luac");
         let data = match std::fs::read(&path) {
             Ok(d) => d,
-            Err(e) => { eprintln!("cannot read {}: {}", path.display(), e); return; }
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path.display(), e);
+                return;
+            }
         };
         let chunk = match crate::parser::parse(&data) {
             Ok(c) => c,
-            Err(e) => { eprintln!("parse failed: {:?}", e); return; }
+            Err(e) => {
+                eprintln!("parse failed: {:?}", e);
+                return;
+            }
         };
         eprintln!("=== Phase B0.2 diag: detect_jumpback candidate list on ModuleScript.luac ===");
         let total_insns: usize = chunk.protos.iter().map(|p| p.code.len()).sum();
@@ -13442,25 +16573,31 @@ mod tests {
         detect_comparison_jumps_aux(&chunk, &mut ctx);
         detect_jumpxeq(&chunk, &mut ctx);
 
-        eprintln!("ctx.map[0x8C] BEFORE detect_jumpback = {} ({:?})",
-            ctx.map[0x8C], LuauOpcode::from_u8(ctx.map[0x8C]));
+        eprintln!(
+            "ctx.map[0x8C] BEFORE detect_jumpback = {} ({:?})",
+            ctx.map[0x8C],
+            LuauOpcode::from_u8(ctx.map[0x8C])
+        );
         eprintln!("ctx.freq[0x8C] = {}", ctx.freq[0x8C]);
 
         // Mirror detect_jumpback's candidate-build loop: d < 0 && target in bounds.
         #[derive(Default, Clone)]
         struct JbCandStats {
-            backward_hits: usize,  // matches detect_jumpback filter
+            backward_hits: usize, // matches detect_jumpback filter
             raw_freq: u32,
-            total_d_neg: usize,    // count of any d<0 regardless of target check
-            total_d_pos: usize,    // positive d (LoadN literals)
-            total_d_zero: usize,   // d=0
+            total_d_neg: usize,  // count of any d<0 regardless of target check
+            total_d_pos: usize,  // positive d (LoadN literals)
+            total_d_zero: usize, // d=0
         }
-        let mut stats: std::collections::HashMap<u8, JbCandStats> = std::collections::HashMap::new();
+        let mut stats: std::collections::HashMap<u8, JbCandStats> =
+            std::collections::HashMap::new();
         for proto in &chunk.protos {
             let code_len = proto.code.len() as i32;
             for (i, &insn) in proto.code.iter().enumerate() {
                 let op = insn_op(insn);
-                if ctx.is_mapped(op) { continue; }
+                if ctx.is_mapped(op) {
+                    continue;
+                }
                 let d = insn_d(insn) as i32;
                 let target = i as i32 + d + 1;
                 let e = stats.entry(op).or_default();
@@ -13476,20 +16613,37 @@ mod tests {
             }
         }
         // Sort by backward_hits desc, byte asc
-        let mut sorted: Vec<(u8, JbCandStats)> = stats.into_iter()
+        let mut sorted: Vec<(u8, JbCandStats)> = stats
+            .into_iter()
             .filter(|(_, s)| s.backward_hits >= 1)
             .collect();
-        sorted.sort_by(|a, b| b.1.backward_hits.cmp(&a.1.backward_hits).then_with(|| a.0.cmp(&b.0)));
+        sorted.sort_by(|a, b| {
+            b.1.backward_hits
+                .cmp(&a.1.backward_hits)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         eprintln!("top 15 candidates for detect_jumpback (by backward_hits):");
-        eprintln!("  byte | bwd_hits | raw_freq | raw_freq_% | d_neg | d_zero | d_pos | neg_pct_of_freq");
+        eprintln!(
+            "  byte | bwd_hits | raw_freq | raw_freq_% | d_neg | d_zero | d_pos | neg_pct_of_freq"
+        );
         for (op, s) in sorted.iter().take(15) {
             let pct = (s.raw_freq as f64 / total_insns as f64) * 100.0;
-            let neg_pct = if s.raw_freq == 0 { 0.0 } else {
+            let neg_pct = if s.raw_freq == 0 {
+                0.0
+            } else {
                 (s.total_d_neg as f64 / s.raw_freq as f64) * 100.0
             };
-            eprintln!("  0x{:02X} | {:8} | {:8} | {:9.2}% | {:5} | {:6} | {:5} | {:.2}%",
-                op, s.backward_hits, s.raw_freq, pct,
-                s.total_d_neg, s.total_d_zero, s.total_d_pos, neg_pct);
+            eprintln!(
+                "  0x{:02X} | {:8} | {:8} | {:9.2}% | {:5} | {:6} | {:5} | {:.2}%",
+                op,
+                s.backward_hits,
+                s.raw_freq,
+                pct,
+                s.total_d_neg,
+                s.total_d_zero,
+                s.total_d_pos,
+                neg_pct
+            );
         }
     }
 
@@ -13583,7 +16737,8 @@ mod tests {
         assert_eq!(
             ctx.map[loadkx_byte as usize],
             LuauOpcode::LoadKX as u8,
-            "detect_loadkx failed to map single-occurrence LoadKX byte 0x{:02X}", loadkx_byte
+            "detect_loadkx failed to map single-occurrence LoadKX byte 0x{:02X}",
+            loadkx_byte
         );
     }
 
@@ -13624,7 +16779,9 @@ mod tests {
         let constants: Vec<Constant> = (0..200).map(|_| Constant::Nil).collect();
         let mut code: Vec<u32> = Vec::new();
         // Seed LOADK
-        for _ in 0..5 { code.push(loadk_byte as u32); }
+        for _ in 0..5 {
+            code.push(loadk_byte as u32);
+        }
         // Impure byte: 3 with D=0 (valid AUX), 2 with D≠0 → purity check fails
         for j in 0..5 {
             let d_bits: u32 = if j < 3 { 0 } else { 1u32 << 16 }; // D=0 for first 3, D=1 for last 2
@@ -13637,12 +16794,23 @@ mod tests {
             code.push((80 + k) as u32); // AUX valid
         }
         let chunk = Chunk {
-            version: 6, types_version: 0, strings: Vec::new(),
+            version: 6,
+            types_version: 0,
+            strings: Vec::new(),
             protos: vec![crate::parser::types::Proto {
-                max_stack_size: 16, num_params: 0, num_upvalues: 0,
-                is_vararg: false, flags: 0, typeinfo: None,
-                code, constants, child_protos: Vec::new(),
-                line_defined: 0, debug_name: None, line_info: None, debug_info: None,
+                max_stack_size: 16,
+                num_params: 0,
+                num_upvalues: 0,
+                is_vararg: false,
+                flags: 0,
+                typeinfo: None,
+                code,
+                constants,
+                child_protos: Vec::new(),
+                line_defined: 0,
+                debug_name: None,
+                line_info: None,
+                debug_info: None,
             }],
             main_proto: 0,
         };
@@ -13653,12 +16821,14 @@ mod tests {
         assert_ne!(
             ctx.map[impure_byte as usize],
             LuauOpcode::LoadKX as u8,
-            "detect_loadkx must NOT map impure-D byte 0x{:02X} to LoadKX", impure_byte
+            "detect_loadkx must NOT map impure-D byte 0x{:02X} to LoadKX",
+            impure_byte
         );
         assert_eq!(
             ctx.map[real_kx_byte as usize],
             LuauOpcode::LoadKX as u8,
-            "detect_loadkx must map pure-D=0 byte 0x{:02X} to LoadKX", real_kx_byte
+            "detect_loadkx must map pure-D=0 byte 0x{:02X} to LoadKX",
+            real_kx_byte
         );
     }
 
@@ -13673,18 +16843,31 @@ mod tests {
         // Proto with 100 constants; candidate byte has D=0 but AUX = 200 (>= 100 = out of range)
         let constants: Vec<Constant> = (0..100).map(|_| Constant::Nil).collect();
         let mut code: Vec<u32> = Vec::new();
-        for _ in 0..5 { code.push(loadk_byte as u32); }
+        for _ in 0..5 {
+            code.push(loadk_byte as u32);
+        }
         for _ in 0..5 {
             code.push((candidate_byte as u32) | (1u32 << 8)); // A=1, D=0
             code.push(200u32); // AUX = 200 >= 100 = out of range → NOT a valid LOADKX hit
         }
         let chunk = Chunk {
-            version: 6, types_version: 0, strings: Vec::new(),
+            version: 6,
+            types_version: 0,
+            strings: Vec::new(),
             protos: vec![crate::parser::types::Proto {
-                max_stack_size: 16, num_params: 0, num_upvalues: 0,
-                is_vararg: false, flags: 0, typeinfo: None,
-                code, constants, child_protos: Vec::new(),
-                line_defined: 0, debug_name: None, line_info: None, debug_info: None,
+                max_stack_size: 16,
+                num_params: 0,
+                num_upvalues: 0,
+                is_vararg: false,
+                flags: 0,
+                typeinfo: None,
+                code,
+                constants,
+                child_protos: Vec::new(),
+                line_defined: 0,
+                debug_name: None,
+                line_info: None,
+                debug_info: None,
             }],
             main_proto: 0,
         };
@@ -13713,9 +16896,9 @@ mod tests {
     #[test]
     fn b17_detect_loadkx_aux_aware_scan_not_poisoned() {
         use crate::parser::types::Constant;
-        let loadk_byte: u8 = 0x6F;   // LOADK shuffled byte
+        let loadk_byte: u8 = 0x6F; // LOADK shuffled byte
         let getglobal_byte: u8 = 0x22; // GetGlobal shuffled byte (will be mapped)
-        let loadkx_byte: u8 = 0xC1;  // LoadKX shuffled byte (the target we want to detect)
+        let loadkx_byte: u8 = 0xC1; // LoadKX shuffled byte (the target we want to detect)
 
         let const_count = 300usize;
         let constants: Vec<Constant> = (0..const_count).map(|_| Constant::Nil).collect();
@@ -13740,9 +16923,9 @@ mod tests {
         for _ in 0..10 {
             let getglobal_insn = getglobal_byte as u32 | (5u32 << 8); // A=5, D=0
             let aux_string_idx: u32 = 193; // 0x000000C1 — low byte = loadkx_byte!
-            code.push(getglobal_insn);  // mapped, has_aux → next word is AUX data
-            code.push(aux_string_idx);  // AUX: string index 193
-            code.push(filler_d1);       // word after AUX — D≠0, will be seen as instruction
+            code.push(getglobal_insn); // mapped, has_aux → next word is AUX data
+            code.push(aux_string_idx); // AUX: string index 193
+            code.push(filler_d1); // word after AUX — D≠0, will be seen as instruction
         }
 
         // Real LoadKX instructions: 9 occurrences with D=0, A=2, valid const index.
@@ -13829,14 +17012,14 @@ mod tests {
         // Build the synthetic ipairs loop using the FORWARD-EXIT model (Phase B0.15).
         // ForGLoopINext is at the TOP of the body; D is an unsigned forward exit offset.
         let code = vec![
-            insn_ad(forgprep_inext_byte, 0, 2),  // PC 0: ForGPrepINext, A=0, D=+2 → jumps to PC=3
-            insn_abc(0xAA, 1, 0, 0),              // PC 1: body filler (reached on loop-back)
-            insn_abc(0xBB, 1, 1, 0),              // PC 2: body filler
-            insn_ad(forgloopinext_byte, 0, 3),    // PC 3: ForGLoopINext, A=0, D=+3 (exit to PC=7)
-            insn_abc(0xAA, 1, 0, 0),              // PC 4: body (fall-through from ForGLoopINext)
-            insn_abc(0xBB, 1, 1, 0),              // PC 5: body
-            insn_abc(0xDD, 0, 0, 0),              // PC 6: JUMPBACK to PC=3
-            insn_abc(0xCC, 0, 0, 0),              // PC 7: post-loop (exit target = 3+3+1=7)
+            insn_ad(forgprep_inext_byte, 0, 2), // PC 0: ForGPrepINext, A=0, D=+2 → jumps to PC=3
+            insn_abc(0xAA, 1, 0, 0),            // PC 1: body filler (reached on loop-back)
+            insn_abc(0xBB, 1, 1, 0),            // PC 2: body filler
+            insn_ad(forgloopinext_byte, 0, 3),  // PC 3: ForGLoopINext, A=0, D=+3 (exit to PC=7)
+            insn_abc(0xAA, 1, 0, 0),            // PC 4: body (fall-through from ForGLoopINext)
+            insn_abc(0xBB, 1, 1, 0),            // PC 5: body
+            insn_abc(0xDD, 0, 0, 0),            // PC 6: JUMPBACK to PC=3
+            insn_abc(0xCC, 0, 0, 0),            // PC 7: post-loop (exit target = 3+3+1=7)
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -13884,7 +17067,7 @@ mod tests {
         let total = 61187 + 1; // exit_target=61187 ≤ total=61188 ✓
         let mut code = vec![0u32; total];
         code[0] = insn_ad(forgprep_inext_byte, 2, 1); // ForGPrepINext, A=2, D=1 → target=2
-        // PC=1: body filler
+                                                      // PC=1: body filler
         code[1] = insn_abc(0xAA, 1, 0, 0);
         // PC=2: ForGLoopINext, A=2, D_signed=-4352 (= D_unsigned=61184, exit=61187)
         code[2] = insn_ad(forgloopinext_byte, 2, -4352i16);
@@ -13914,14 +17097,14 @@ mod tests {
         // Layout: FORGPREP_INEXT at PC=0 points to PC=3.
         // The instruction at PC=3 has a DIFFERENT A register (A=1 ≠ prep A=0).
         let code = vec![
-            insn_ad(forgprep_inext_byte, 0, 2),  // PC 0: ForGPrepINext A=0 D=+2
-            insn_abc(0xAA, 1, 0, 0),              // PC 1: body filler
-            insn_abc(0xBB, 1, 1, 0),              // PC 2: body filler
-            insn_ad(bad_byte, 1, 3),              // PC 3: A=1 ≠ 0, should be rejected (exit=PC7)
-            insn_abc(0xAA, 1, 0, 0),              // PC 4: body
-            insn_abc(0xBB, 1, 1, 0),              // PC 5: body
-            insn_abc(0xDD, 0, 0, 0),              // PC 6: loop-back
-            insn_abc(0xCC, 0, 0, 0),              // PC 7: post-loop
+            insn_ad(forgprep_inext_byte, 0, 2), // PC 0: ForGPrepINext A=0 D=+2
+            insn_abc(0xAA, 1, 0, 0),            // PC 1: body filler
+            insn_abc(0xBB, 1, 1, 0),            // PC 2: body filler
+            insn_ad(bad_byte, 1, 3),            // PC 3: A=1 ≠ 0, should be rejected (exit=PC7)
+            insn_abc(0xAA, 1, 0, 0),            // PC 4: body
+            insn_abc(0xBB, 1, 1, 0),            // PC 5: body
+            insn_abc(0xDD, 0, 0, 0),            // PC 6: loop-back
+            insn_abc(0xCC, 0, 0, 0),            // PC 7: post-loop
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -13935,7 +17118,8 @@ mod tests {
         assert_ne!(
             ctx.map[bad_byte as usize],
             LuauOpcode::Deprecated61 as u8,
-            "detect_forgloopinext wrongly mapped 0x{:02X} despite A-register mismatch", bad_byte
+            "detect_forgloopinext wrongly mapped 0x{:02X} despite A-register mismatch",
+            bad_byte
         );
         assert!(
             !ctx.assigned[LuauOpcode::Deprecated61 as usize],
@@ -13960,28 +17144,28 @@ mod tests {
     fn diag_b18_animate_detection_trace() {
         // 81-entry prior from opmap_cache.json (256 entries, positions 0-255)
         let prior256: [u8; 256] = [
-            11, 76, 3, 2, 45, 46, 64, 4, 255, 10, 47, 9, 18, 80, 52, 255,
-            42, 255, 70, 39, 255, 41, 255, 58, 55, 255, 255, 255, 73, 255, 255, 255,
-            255, 78, 48, 255, 255, 255, 49, 255, 255, 74, 255, 23, 255, 255, 255, 255,
-            15, 255, 255, 255, 68, 255, 255, 255, 255, 13, 255, 255, 255, 255, 44, 255,
-            255, 255, 255, 36, 255, 255, 255, 30, 24, 255, 255, 255, 79, 7, 255, 255,
-            255, 14, 26, 255, 255, 255, 255, 255, 255, 255, 255, 37, 255, 255, 255, 255,
-            32, 255, 255, 255, 60, 25, 255, 255, 255, 255, 34, 255, 255, 255, 59, 5,
-            255, 255, 255, 255, 255, 255, 255, 255, 40, 255, 255, 255, 255, 8, 255, 255,
-            255, 20, 22, 255, 255, 255, 255, 17, 255, 255, 255, 57, 51, 255, 255, 255,
-            255, 255, 255, 255, 255, 38, 255, 255, 255, 255, 28, 255, 255, 255, 81, 33,
-            255, 255, 255, 65, 12, 255, 255, 255, 56, 6, 255, 255, 255, 255, 255, 255,
-            255, 255, 77, 255, 255, 255, 255, 31, 255, 255, 255, 62, 16, 255, 255, 255,
-            82, 255, 255, 255, 255, 75, 35, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-            255, 255, 255, 255, 53, 255, 255, 255, 72, 19, 255, 255, 255, 255, 50, 255,
-            255, 255, 54, 255, 255, 255, 255, 255, 255, 255, 255, 255, 43, 255, 255, 255,
-            83, 29, 255, 255, 255, 71, 255, 255, 255, 255, 63, 21, 69, 1, 0, 27,
+            11, 76, 3, 2, 45, 46, 64, 4, 255, 10, 47, 9, 18, 80, 52, 255, 42, 255, 70, 39, 255, 41,
+            255, 58, 55, 255, 255, 255, 73, 255, 255, 255, 255, 78, 48, 255, 255, 255, 49, 255,
+            255, 74, 255, 23, 255, 255, 255, 255, 15, 255, 255, 255, 68, 255, 255, 255, 255, 13,
+            255, 255, 255, 255, 44, 255, 255, 255, 255, 36, 255, 255, 255, 30, 24, 255, 255, 255,
+            79, 7, 255, 255, 255, 14, 26, 255, 255, 255, 255, 255, 255, 255, 255, 37, 255, 255,
+            255, 255, 32, 255, 255, 255, 60, 25, 255, 255, 255, 255, 34, 255, 255, 255, 59, 5, 255,
+            255, 255, 255, 255, 255, 255, 255, 40, 255, 255, 255, 255, 8, 255, 255, 255, 20, 22,
+            255, 255, 255, 255, 17, 255, 255, 255, 57, 51, 255, 255, 255, 255, 255, 255, 255, 255,
+            38, 255, 255, 255, 255, 28, 255, 255, 255, 81, 33, 255, 255, 255, 65, 12, 255, 255,
+            255, 56, 6, 255, 255, 255, 255, 255, 255, 255, 255, 77, 255, 255, 255, 255, 31, 255,
+            255, 255, 62, 16, 255, 255, 255, 82, 255, 255, 255, 255, 75, 35, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 53, 255, 255, 255, 72, 19, 255, 255, 255,
+            255, 50, 255, 255, 255, 54, 255, 255, 255, 255, 255, 255, 255, 255, 255, 43, 255, 255,
+            255, 83, 29, 255, 255, 255, 71, 255, 255, 255, 255, 63, 21, 69, 1, 0, 27,
         ];
 
         // Path to Animate.lua bytecode dump
         let dump_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap()
-            .parent().unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
             .join("target/release/bytecode_dumps/0603c30108476574_17957b.luac");
 
         let data = match std::fs::read(&dump_path) {
@@ -13995,13 +17179,18 @@ mod tests {
 
         let chunk = match crate::parser::parse(&data) {
             Ok(c) => c,
-            Err(e) => { eprintln!("parse failed: {:?}", e); return; }
+            Err(e) => {
+                eprintln!("parse failed: {:?}", e);
+                return;
+            }
         };
 
         eprintln!("=== B0.18 Animate.lua detection trace ===");
-        eprintln!("protos={} total_words={}",
+        eprintln!(
+            "protos={} total_words={}",
             chunk.protos.len(),
-            chunk.protos.iter().map(|p| p.code.len()).sum::<usize>());
+            chunk.protos.iter().map(|p| p.code.len()).sum::<usize>()
+        );
 
         // ── 1. ForGPrepINext (0x64) → target analysis ──────────────────────────
         let forgprep_inext_byte: u8 = 0x64;
@@ -14012,22 +17201,40 @@ mod tests {
         for (pi, proto) in chunk.protos.iter().enumerate() {
             for i in 0..proto.code.len() {
                 let insn = proto.code[i];
-                if insn_op(insn) != forgprep_inext_byte { continue; }
+                if insn_op(insn) != forgprep_inext_byte {
+                    continue;
+                }
                 fgpi_count += 1;
                 let a = insn_a(insn);
                 let d = insn_d(insn) as i32;
                 let a_ok = a < proto.max_stack_size;
                 let d_ok = d > 0;
-                if d_ok { fgpi_d_ok += 1; }
+                if d_ok {
+                    fgpi_d_ok += 1;
+                }
 
                 let target = (i as i32 + d + 1) as usize;
                 let target_in_range = target < proto.code.len();
-                let target_op = if target_in_range { insn_op(proto.code[target]) } else { 255 };
-                let target_a = if target_in_range { insn_a(proto.code[target]) } else { 255 };
-                let target_d = if target_in_range { insn_d(proto.code[target]) } else { 0 };
+                let target_op = if target_in_range {
+                    insn_op(proto.code[target])
+                } else {
+                    255
+                };
+                let target_a = if target_in_range {
+                    insn_a(proto.code[target])
+                } else {
+                    255
+                };
+                let target_d = if target_in_range {
+                    insn_d(proto.code[target])
+                } else {
+                    0
+                };
                 let target_d_u = target_d as u16 as usize;
 
-                if target_op == 0x35 { fgpi_target_0x35 += 1; }
+                if target_op == 0x35 {
+                    fgpi_target_0x35 += 1;
+                }
 
                 // Show first 20 ForGPrepINext instructions in detail
                 if fgpi_count <= 20 {
@@ -14038,8 +17245,10 @@ mod tests {
                 }
             }
         }
-        eprintln!("Total ForGPrepINext(0x64) = {}, d>0 = {}, target=0x35 = {}",
-            fgpi_count, fgpi_d_ok, fgpi_target_0x35);
+        eprintln!(
+            "Total ForGPrepINext(0x64) = {}, d>0 = {}, target=0x35 = {}",
+            fgpi_count, fgpi_d_ok, fgpi_target_0x35
+        );
 
         // ── 2. Raw frequency of 0x35, 0xC1, 0x2A ──────────────────────────────
         eprintln!("\n--- Raw frequency (all words including AUX) ---");
@@ -14051,8 +17260,10 @@ mod tests {
                 total_words += 1;
             }
         }
-        eprintln!("total_words={} freq[0x35]={} freq[0xC1]={} freq[0x2A]={}",
-            total_words, freq[0x35], freq[0xC1], freq[0x2A]);
+        eprintln!(
+            "total_words={} freq[0x35]={} freq[0xC1]={} freq[0x2A]={}",
+            total_words, freq[0x35], freq[0xC1], freq[0x2A]
+        );
 
         // ── 3. Instruction-position frequency (AUX-aware) for 0x35, 0xC1 ──────
         eprintln!("\n--- AUX-aware instruction-position scan ---");
@@ -14065,15 +17276,21 @@ mod tests {
                 let canonical = prior256[op as usize];
                 if canonical != 255 {
                     let luau_op = crate::parser::opcodes::LuauOpcode::from_u8(canonical);
-                    if luau_op.has_aux() { i += 2; } else { i += 1; }
+                    if luau_op.has_aux() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 } else {
                     insn_pos_freq[op as usize] += 1;
                     i += 1;
                 }
             }
         }
-        eprintln!("insn_pos_freq[0x35]={} insn_pos_freq[0xC1]={} insn_pos_freq[0x2A]={}",
-            insn_pos_freq[0x35], insn_pos_freq[0xC1], insn_pos_freq[0x2A]);
+        eprintln!(
+            "insn_pos_freq[0x35]={} insn_pos_freq[0xC1]={} insn_pos_freq[0x2A]={}",
+            insn_pos_freq[0x35], insn_pos_freq[0xC1], insn_pos_freq[0x2A]
+        );
 
         // ── 4. LoadKX (0xC1) purity trace ─────────────────────────────────────
         eprintln!("\n--- LoadKX (0xC1) purity trace ---");
@@ -14086,11 +17303,16 @@ mod tests {
             for i in 0..code_len {
                 let insn = proto.code[i];
                 let op = insn_op(insn);
-                if skip_next { skip_next = false; continue; }
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
                 let canonical = prior256[op as usize];
                 if canonical != 255 {
                     let luau_op = crate::parser::opcodes::LuauOpcode::from_u8(canonical);
-                    if luau_op.has_aux() { skip_next = true; }
+                    if luau_op.has_aux() {
+                        skip_next = true;
+                    }
                     continue;
                 }
                 if op == 0xC1 {
@@ -14112,45 +17334,82 @@ mod tests {
                 }
             }
         }
-        eprintln!("LoadKX(0xC1): total={} d0_valid={} purity={}",
-            lkx_total, lkx_d0_valid,
-            if lkx_total > 0 { lkx_d0_valid == lkx_total } else { false });
+        eprintln!(
+            "LoadKX(0xC1): total={} d0_valid={} purity={}",
+            lkx_total,
+            lkx_d0_valid,
+            if lkx_total > 0 {
+                lkx_d0_valid == lkx_total
+            } else {
+                false
+            }
+        );
 
         // ── 5. Run detect_with_prior and report results ──────────────────────
         eprintln!("\n--- detect_with_prior(prior256) result ---");
         let result = OpcodeMap::detect_with_prior(&chunk, &prior256);
         let h_count = result.heuristic_map.iter().filter(|&&v| v != 255).count();
-        let f_count = result.shuffled_to_standard.iter().filter(|&&v| v != 255).count();
+        let f_count = result
+            .shuffled_to_standard
+            .iter()
+            .filter(|&&v| v != 255)
+            .count();
         eprintln!("heuristic_map: {} opcodes detected", h_count);
         eprintln!("full_map: {} opcodes detected", f_count);
-        eprintln!("heuristic_map[0x35]={} ({:?})", result.heuristic_map[0x35],
-            crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[0x35]));
-        eprintln!("heuristic_map[0xC1]={} ({:?})", result.heuristic_map[0xC1],
-            crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[0xC1]));
-        eprintln!("heuristic_map[0x2A]={} ({:?})", result.heuristic_map[0x2A],
-            crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[0x2A]));
-        eprintln!("full_map[0x35]={} ({:?})", result.shuffled_to_standard[0x35],
-            crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[0x35]));
-        eprintln!("full_map[0xC1]={} ({:?})", result.shuffled_to_standard[0xC1],
-            crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[0xC1]));
-        eprintln!("full_map[0x2A]={} ({:?})", result.shuffled_to_standard[0x2A],
-            crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[0x2A]));
+        eprintln!(
+            "heuristic_map[0x35]={} ({:?})",
+            result.heuristic_map[0x35],
+            crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[0x35])
+        );
+        eprintln!(
+            "heuristic_map[0xC1]={} ({:?})",
+            result.heuristic_map[0xC1],
+            crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[0xC1])
+        );
+        eprintln!(
+            "heuristic_map[0x2A]={} ({:?})",
+            result.heuristic_map[0x2A],
+            crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[0x2A])
+        );
+        eprintln!(
+            "full_map[0x35]={} ({:?})",
+            result.shuffled_to_standard[0x35],
+            crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[0x35])
+        );
+        eprintln!(
+            "full_map[0xC1]={} ({:?})",
+            result.shuffled_to_standard[0xC1],
+            crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[0xC1])
+        );
+        eprintln!(
+            "full_map[0x2A]={} ({:?})",
+            result.shuffled_to_standard[0x2A],
+            crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[0x2A])
+        );
 
         // Show all NEW entries (not in prior256)
         eprintln!("\n--- New entries added beyond prior ---");
         for i in 0..256usize {
             if result.heuristic_map[i] != 255 && prior256[i] == 255 {
-                eprintln!("  heuristic: 0x{:02X} -> {} ({:?})",
-                    i, result.heuristic_map[i],
-                    crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[i]));
+                eprintln!(
+                    "  heuristic: 0x{:02X} -> {} ({:?})",
+                    i,
+                    result.heuristic_map[i],
+                    crate::parser::opcodes::LuauOpcode::from_u8(result.heuristic_map[i])
+                );
             }
         }
         for i in 0..256usize {
-            if result.shuffled_to_standard[i] != 255 && prior256[i] == 255 &&
-               result.heuristic_map[i] == 255 {
-                eprintln!("  permutation_complete only: 0x{:02X} -> {} ({:?})",
-                    i, result.shuffled_to_standard[i],
-                    crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[i]));
+            if result.shuffled_to_standard[i] != 255
+                && prior256[i] == 255
+                && result.heuristic_map[i] == 255
+            {
+                eprintln!(
+                    "  permutation_complete only: 0x{:02X} -> {} ({:?})",
+                    i,
+                    result.shuffled_to_standard[i],
+                    crate::parser::opcodes::LuauOpcode::from_u8(result.shuffled_to_standard[i])
+                );
             }
         }
 
@@ -14158,26 +17417,49 @@ mod tests {
         eprintln!("\n--- Fresh detect (no prior) ---");
         let fresh = OpcodeMap::detect(&chunk);
         let fresh_h = fresh.heuristic_map.iter().filter(|&&v| v != 255).count();
-        let fresh_f = fresh.shuffled_to_standard.iter().filter(|&&v| v != 255).count();
+        let fresh_f = fresh
+            .shuffled_to_standard
+            .iter()
+            .filter(|&&v| v != 255)
+            .count();
         eprintln!("heuristic: {} opcodes, full: {} opcodes", fresh_h, fresh_f);
-        eprintln!("fresh heuristic[0x35]={} ({:?})", fresh.heuristic_map[0x35],
-            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0x35]));
-        eprintln!("fresh heuristic[0xC1]={} ({:?})", fresh.heuristic_map[0xC1],
-            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0xC1]));
-        eprintln!("fresh heuristic[0x2A]={} ({:?})", fresh.heuristic_map[0x2A],
-            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0x2A]));
-        eprintln!("fresh heuristic[0x64]={} ({:?})", fresh.heuristic_map[0x64],
-            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0x64]));
+        eprintln!(
+            "fresh heuristic[0x35]={} ({:?})",
+            fresh.heuristic_map[0x35],
+            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0x35])
+        );
+        eprintln!(
+            "fresh heuristic[0xC1]={} ({:?})",
+            fresh.heuristic_map[0xC1],
+            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0xC1])
+        );
+        eprintln!(
+            "fresh heuristic[0x2A]={} ({:?})",
+            fresh.heuristic_map[0x2A],
+            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0x2A])
+        );
+        eprintln!(
+            "fresh heuristic[0x64]={} ({:?})",
+            fresh.heuristic_map[0x64],
+            crate::parser::opcodes::LuauOpcode::from_u8(fresh.heuristic_map[0x64])
+        );
         // Show full fresh heuristic map
         eprintln!("--- Full fresh heuristic map ---");
-        let mut fresh_mappings: Vec<(u8, u8)> = fresh.heuristic_map.iter().enumerate()
+        let mut fresh_mappings: Vec<(u8, u8)> = fresh
+            .heuristic_map
+            .iter()
+            .enumerate()
             .filter(|(_, &v)| v != 255)
             .map(|(i, &v)| (i as u8, v))
             .collect();
         fresh_mappings.sort_by_key(|&(_, std)| std);
         for (sh, st) in &fresh_mappings {
-            eprintln!("  0x{:02X} -> {:2} ({:?})", sh, st,
-                crate::parser::opcodes::LuauOpcode::from_u8(*st));
+            eprintln!(
+                "  0x{:02X} -> {:2} ({:?})",
+                sh,
+                st,
+                crate::parser::opcodes::LuauOpcode::from_u8(*st)
+            );
         }
         // ── Extra: trace 0x51 (ForGPrepINext in fresh) instructions ────────────
         eprintln!("\n--- 0x51 (ForGPrepINext per fresh) instructions ---");
@@ -14185,15 +17467,29 @@ mod tests {
         for (pi, proto) in chunk.protos.iter().enumerate() {
             for i in 0..proto.code.len() {
                 let insn = proto.code[i];
-                if insn_op(insn) != 0x51 { continue; }
+                if insn_op(insn) != 0x51 {
+                    continue;
+                }
                 cnt51 += 1;
                 let a = insn_a(insn);
                 let d = insn_d(insn) as i32;
                 let target = (i as i32 + d + 1) as usize;
                 let in_range = target < proto.code.len();
-                let tgt_op = if in_range { insn_op(proto.code[target]) } else { 255 };
-                let tgt_a = if in_range { insn_a(proto.code[target]) } else { 255 };
-                let tgt_d = if in_range { insn_d(proto.code[target]) as u16 as usize } else { 0 };
+                let tgt_op = if in_range {
+                    insn_op(proto.code[target])
+                } else {
+                    255
+                };
+                let tgt_a = if in_range {
+                    insn_a(proto.code[target])
+                } else {
+                    255
+                };
+                let tgt_d = if in_range {
+                    insn_d(proto.code[target]) as u16 as usize
+                } else {
+                    0
+                };
                 if cnt51 <= 30 {
                     eprintln!("  proto={} pc={} A={} D={} -> target={}/{} tgt_op=0x{:02X} tgt_a={} tgt_d_u={} mapped_in_fresh={}",
                         pi, i, a, d, target, proto.code.len(), tgt_op, tgt_a, tgt_d,
@@ -14209,9 +17505,14 @@ mod tests {
             let p = prior256[i];
             let f = fresh.heuristic_map[i];
             if p != 255 && f != 255 && p != f {
-                eprintln!("  CONFLICT 0x{:02X}: prior={} ({:?}) vs fresh={} ({:?})",
-                    i, p, crate::parser::opcodes::LuauOpcode::from_u8(p),
-                    f, crate::parser::opcodes::LuauOpcode::from_u8(f));
+                eprintln!(
+                    "  CONFLICT 0x{:02X}: prior={} ({:?}) vs fresh={} ({:?})",
+                    i,
+                    p,
+                    crate::parser::opcodes::LuauOpcode::from_u8(p),
+                    f,
+                    crate::parser::opcodes::LuauOpcode::from_u8(f)
+                );
             }
         }
     }
@@ -14247,7 +17548,8 @@ mod tests {
         assert_eq!(
             ctx.map[call_byte as usize],
             LuauOpcode::Call as u8,
-            "detect_call failed to map frequent CALL-shaped byte 0x{:02X}", call_byte
+            "detect_call failed to map frequent CALL-shaped byte 0x{:02X}",
+            call_byte
         );
         assert!(ctx.assigned[LuauOpcode::Call as usize]);
     }
@@ -14270,7 +17572,8 @@ mod tests {
 
         assert_eq!(
             ctx.map[fake_byte as usize], 255,
-            "detect_call wrongly claimed C-always-0 byte 0x{:02X} as CALL", fake_byte
+            "detect_call wrongly claimed C-always-0 byte 0x{:02X} as CALL",
+            fake_byte
         );
         assert!(!ctx.assigned[LuauOpcode::Call as usize]);
     }
@@ -14285,9 +17588,9 @@ mod tests {
         let call_byte: u8 = 0xC0;
         let code = vec![
             insn_abc(namecall_byte, 2, 1, 0), // 0: NAMECALL A=2 B=1(self)
-            0x00000000,                        // 1: AUX = const idx 0 (string)
-            insn_abc(call_byte, 2, 2, 1),      // 2: CALL A=2
-            insn_abc(0xDD, 0, 0, 0),           // 3: filler
+            0x00000000,                       // 1: AUX = const idx 0 (string)
+            insn_abc(call_byte, 2, 2, 1),     // 2: CALL A=2
+            insn_abc(0xDD, 0, 0, 0),          // 3: filler
         ];
         let mut chunk = chunk_from_code(code, 8);
         chunk.protos[0].constants = vec![Constant::String("GetService".to_string())];
@@ -14302,7 +17605,8 @@ mod tests {
         assert_eq!(
             ctx.map[namecall_byte as usize],
             LuauOpcode::NameCall as u8,
-            "detect_namecall failed to map 0x{:02X} with CALL pre-seeded", namecall_byte
+            "detect_namecall failed to map 0x{:02X} with CALL pre-seeded",
+            namecall_byte
         );
     }
 
@@ -14314,7 +17618,7 @@ mod tests {
         let call_byte: u8 = 0xC0;
         let code = vec![
             insn_abc(fake_byte, 2, 1, 0),
-            0x00000000,                  // AUX = const idx 0 (but const 0 is Number!)
+            0x00000000, // AUX = const idx 0 (but const 0 is Number!)
             insn_abc(call_byte, 2, 2, 1),
             insn_abc(0xDD, 0, 0, 0),
         ];
@@ -14330,7 +17634,8 @@ mod tests {
 
         assert_eq!(
             ctx.map[fake_byte as usize], 255,
-            "detect_namecall wrongly claimed 0x{:02X} with non-string AUX", fake_byte
+            "detect_namecall wrongly claimed 0x{:02X} with non-string AUX",
+            fake_byte
         );
         assert!(!ctx.assigned[LuauOpcode::NameCall as usize]);
     }
@@ -14347,7 +17652,7 @@ mod tests {
         let aux = (1u32 << 30) | (0u32 << 20);
         let code = vec![
             insn_ad(gi_byte, 5, 0),  // D=0 → constants[0] = Import
-            aux,                      // AUX
+            aux,                     // AUX
             insn_abc(0xDD, 0, 0, 0), // filler
         ];
         let mut chunk = chunk_from_code(code, 8);
@@ -14363,7 +17668,8 @@ mod tests {
         assert_eq!(
             ctx.map[gi_byte as usize],
             LuauOpcode::GetImport as u8,
-            "detect_getimport failed to map 0x{:02X} with valid AUX+Import const", gi_byte
+            "detect_getimport failed to map 0x{:02X} with valid AUX+Import const",
+            gi_byte
         );
     }
 
@@ -14372,11 +17678,7 @@ mod tests {
         // D points to a String constant (not Import). Detector must not assign.
         let fake_byte: u8 = 0xF1;
         let aux = (1u32 << 30) | (0u32 << 20);
-        let code = vec![
-            insn_ad(fake_byte, 5, 0),
-            aux,
-            insn_abc(0xDD, 0, 0, 0),
-        ];
+        let code = vec![insn_ad(fake_byte, 5, 0), aux, insn_abc(0xDD, 0, 0, 0)];
         let mut chunk = chunk_from_code(code, 8);
         chunk.protos[0].constants = vec![Constant::String("x".to_string())];
         chunk.strings = vec!["x".to_string()];
@@ -14387,7 +17689,8 @@ mod tests {
 
         assert_eq!(
             ctx.map[fake_byte as usize], 255,
-            "detect_getimport wrongly claimed 0x{:02X} (D points to String, not Import)", fake_byte
+            "detect_getimport wrongly claimed 0x{:02X} (D points to String, not Import)",
+            fake_byte
         );
         assert!(!ctx.assigned[LuauOpcode::GetImport as usize]);
     }
@@ -14417,7 +17720,8 @@ mod tests {
         assert_eq!(
             ctx.map[arith_byte as usize],
             LuauOpcode::Add as u8,
-            "detect_arithmetic failed to assign Add to sole ABC-reg candidate 0x{:02X}", arith_byte
+            "detect_arithmetic failed to assign Add to sole ABC-reg candidate 0x{:02X}",
+            arith_byte
         );
     }
 
@@ -14438,7 +17742,8 @@ mod tests {
 
         assert_eq!(
             ctx.map[fake_byte as usize], 255,
-            "detect_arithmetic wrongly mapped C=0 byte 0x{:02X}", fake_byte
+            "detect_arithmetic wrongly mapped C=0 byte 0x{:02X}",
+            fake_byte
         );
         assert!(!ctx.assigned[LuauOpcode::Add as usize]);
     }
@@ -14468,7 +17773,8 @@ mod tests {
         assert_eq!(
             ctx.map[ark_byte as usize],
             LuauOpcode::AddK as u8,
-            "detect_arithmetic_k failed to assign AddK to 0x{:02X}", ark_byte
+            "detect_arithmetic_k failed to assign AddK to 0x{:02X}",
+            ark_byte
         );
     }
 
@@ -14489,7 +17795,8 @@ mod tests {
 
         assert_eq!(
             ctx.map[fake_byte as usize], 255,
-            "detect_arithmetic_k wrongly claimed 0x{:02X} with String constant", fake_byte
+            "detect_arithmetic_k wrongly claimed 0x{:02X} with String constant",
+            fake_byte
         );
     }
 
@@ -14524,7 +17831,8 @@ mod tests {
         detect_comparison_jumps_aux(&chunk, &mut ctx);
 
         assert_eq!(
-            ctx.map[real as usize], LuauOpcode::JumpIfNotLT as u8,
+            ctx.map[real as usize],
+            LuauOpcode::JumpIfNotLT as u8,
             "the byte with genuine two-register sites must take the slot"
         );
         assert_eq!(
@@ -14551,11 +17859,11 @@ mod tests {
         let filler = insn_abc(0xEE, 200, 0, 0); // A >= max_stack: never a candidate
 
         let mut code: Vec<u32> = vec![
-            insn_ad(cmp_true, 0, 2), // 0: exits the loop when the test holds
-            1,                       // 1: AUX = right register
-            insn_ad(jumpback, 0, -3),// 2: closes the loop
-            insn_ad(cmp_not, 0, 4),  // 3: ordinary forward guard
-            1,                       // 4: AUX = right register
+            insn_ad(cmp_true, 0, 2),  // 0: exits the loop when the test holds
+            1,                        // 1: AUX = right register
+            insn_ad(jumpback, 0, -3), // 2: closes the loop
+            insn_ad(cmp_not, 0, 4),   // 3: ordinary forward guard
+            1,                        // 4: AUX = right register
         ];
         code.resize(10, filler);
         let chunk = chunk_from_code(code, 4);
@@ -14565,11 +17873,13 @@ mod tests {
         detect_comparison_jumps_aux(&chunk, &mut ctx);
 
         assert_eq!(
-            ctx.map[cmp_true as usize], LuauOpcode::JumpIfLT as u8,
+            ctx.map[cmp_true as usize],
+            LuauOpcode::JumpIfLT as u8,
             "a byte used to leave a repeat-until loop is a jump-if-TRUE form"
         );
         assert_eq!(
-            ctx.map[cmp_not as usize], LuauOpcode::JumpIfNotLT as u8,
+            ctx.map[cmp_not as usize],
+            LuauOpcode::JumpIfNotLT as u8,
             "a byte with no true-form site must stay in the NOT bucket"
         );
     }
@@ -14636,7 +17946,8 @@ mod tests {
         assert_eq!(
             ctx.map[move_byte as usize],
             LuauOpcode::Move as u8,
-            "detect_move failed to assign Move to C=0 byte 0x{:02X}", move_byte
+            "detect_move failed to assign Move to C=0 byte 0x{:02X}",
+            move_byte
         );
     }
 
@@ -14663,7 +17974,8 @@ mod tests {
         assert_ne!(
             ctx.map[fake_byte as usize],
             LuauOpcode::Move as u8,
-            "detect_move wrongly claimed byte 0x{:02X} despite C!=0 in one instance", fake_byte
+            "detect_move wrongly claimed byte 0x{:02X} despite C!=0 in one instance",
+            fake_byte
         );
     }
 
@@ -14689,7 +18001,8 @@ mod tests {
         assert_eq!(
             ctx.map[concat_byte as usize],
             LuauOpcode::Concat as u8,
-            "detect_concat failed to assign Concat to B<C byte 0x{:02X}", concat_byte
+            "detect_concat failed to assign Concat to B<C byte 0x{:02X}",
+            concat_byte
         );
     }
 
@@ -14711,7 +18024,8 @@ mod tests {
 
         assert_eq!(
             ctx.map[fake_byte as usize], 255,
-            "detect_concat wrongly claimed byte 0x{:02X} with B>=C", fake_byte
+            "detect_concat wrongly claimed byte 0x{:02X} with B>=C",
+            fake_byte
         );
         assert!(!ctx.assigned[LuauOpcode::Concat as usize]);
     }
@@ -14763,9 +18077,15 @@ mod tests {
         ctx.compute_frequencies(&chunk);
         // Satisfy the old prerequisite gate so we prove the disable, not the gate.
         for (sh, std) in [
-            (0xA0u8, LuauOpcode::Add), (0xA1, LuauOpcode::Sub), (0xA2, LuauOpcode::Mul),
-            (0xA3, LuauOpcode::Div),   (0xA4, LuauOpcode::Mod), (0xA5, LuauOpcode::Pow),
-        ].iter() {
+            (0xA0u8, LuauOpcode::Add),
+            (0xA1, LuauOpcode::Sub),
+            (0xA2, LuauOpcode::Mul),
+            (0xA3, LuauOpcode::Div),
+            (0xA4, LuauOpcode::Mod),
+            (0xA5, LuauOpcode::Pow),
+        ]
+        .iter()
+        {
             ctx.map[*sh as usize] = *std as u8;
             ctx.assigned[*std as usize] = true;
         }
@@ -14774,11 +18094,21 @@ mod tests {
         detect_bitwise_ops(&chunk, &mut ctx);
 
         assert_eq!(ctx.map, before, "disabled pass must not modify the map");
-        for op in [LuauOpcode::Band, LuauOpcode::Bor, LuauOpcode::Bxor,
-                   LuauOpcode::Bnot, LuauOpcode::Shl, LuauOpcode::Shr,
-                   LuauOpcode::Bandk, LuauOpcode::Bork] {
-            assert!(!ctx.assigned[op as usize],
-                "{:?} must never be assigned by the disabled pass", op);
+        for op in [
+            LuauOpcode::Band,
+            LuauOpcode::Bor,
+            LuauOpcode::Bxor,
+            LuauOpcode::Bnot,
+            LuauOpcode::Shl,
+            LuauOpcode::Shr,
+            LuauOpcode::Bandk,
+            LuauOpcode::Bork,
+        ] {
+            assert!(
+                !ctx.assigned[op as usize],
+                "{:?} must never be assigned by the disabled pass",
+                op
+            );
         }
     }
 
@@ -14821,16 +18151,16 @@ mod tests {
         // Layout: each unary instance is flanked by LOADN (producer) and ADD
         // (consumer). 3 instances to satisfy total>=3 and ctx_hits*2>=total.
         let code = vec![
-            insn_ad(loadn_byte, 0, 10),              // 0: LOADN r0, 10
-            insn_abc(unary_byte, 1, 0, 0),           // 1: UNARY r1 = op(r0)
-            insn_abc(add_byte, 2, 1, 0),             // 2: ADD r2 = r1 + r0 (consumes r1)
-            insn_ad(loadn_byte, 0, 20),              // 3: LOADN r0, 20
-            insn_abc(unary_byte, 1, 0, 0),           // 4: UNARY r1
-            insn_abc(add_byte, 2, 1, 0),             // 5: ADD consumes r1
-            insn_ad(loadn_byte, 0, 30),              // 6
-            insn_abc(unary_byte, 1, 0, 0),           // 7
-            insn_abc(add_byte, 2, 1, 0),             // 8
-            insn_abc(0xDD, 0, 0, 0),                 // 9
+            insn_ad(loadn_byte, 0, 10),    // 0: LOADN r0, 10
+            insn_abc(unary_byte, 1, 0, 0), // 1: UNARY r1 = op(r0)
+            insn_abc(add_byte, 2, 1, 0),   // 2: ADD r2 = r1 + r0 (consumes r1)
+            insn_ad(loadn_byte, 0, 20),    // 3: LOADN r0, 20
+            insn_abc(unary_byte, 1, 0, 0), // 4: UNARY r1
+            insn_abc(add_byte, 2, 1, 0),   // 5: ADD consumes r1
+            insn_ad(loadn_byte, 0, 30),    // 6
+            insn_abc(unary_byte, 1, 0, 0), // 7
+            insn_abc(add_byte, 2, 1, 0),   // 8
+            insn_abc(0xDD, 0, 0, 0),       // 9
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -14849,7 +18179,8 @@ mod tests {
         assert_eq!(
             ctx.map[unary_byte as usize],
             LuauOpcode::Not as u8,
-            "detect_unary_not_minus failed to assign Not to 0x{:02X} with numeric context", unary_byte
+            "detect_unary_not_minus failed to assign Not to 0x{:02X} with numeric context",
+            unary_byte
         );
     }
 
@@ -14859,10 +18190,7 @@ mod tests {
     fn detect_unary_ops_bails_without_move_and_getupval() {
         // Detector requires BOTH Move and GetUpval mapped.
         let cand_byte: u8 = 0x60;
-        let code = vec![
-            insn_abc(cand_byte, 1, 0, 0),
-            insn_abc(0xDD, 0, 0, 0),
-        ];
+        let code = vec![insn_abc(cand_byte, 1, 0, 0), insn_abc(0xDD, 0, 0, 0)];
         let chunk = chunk_from_code(code, 4);
 
         let mut ctx = DetectCtx::new();
@@ -14891,13 +18219,13 @@ mod tests {
         let len_byte: u8 = 0x73;
 
         let code = vec![
-            insn_abc(len_byte, 1, 0, 0),  // 0: LEN r1 = #r0
-            insn_abc(add_byte, 2, 1, 1),  // 1: ADD r2 = r1 + r1 (consumes r1)
-            insn_abc(len_byte, 1, 0, 0),  // 2
-            insn_abc(add_byte, 2, 1, 1),  // 3
-            insn_abc(len_byte, 1, 0, 0),  // 4
-            insn_abc(add_byte, 2, 1, 1),  // 5
-            insn_abc(0xDD, 0, 0, 0),      // 6
+            insn_abc(len_byte, 1, 0, 0), // 0: LEN r1 = #r0
+            insn_abc(add_byte, 2, 1, 1), // 1: ADD r2 = r1 + r1 (consumes r1)
+            insn_abc(len_byte, 1, 0, 0), // 2
+            insn_abc(add_byte, 2, 1, 1), // 3
+            insn_abc(len_byte, 1, 0, 0), // 4
+            insn_abc(add_byte, 2, 1, 1), // 5
+            insn_abc(0xDD, 0, 0, 0),     // 6
         ];
         let chunk = chunk_from_code(code, 4);
 
@@ -14915,7 +18243,8 @@ mod tests {
         assert_eq!(
             ctx.map[len_byte as usize],
             LuauOpcode::Length as u8,
-            "detect_unary_ops failed to assign Length to 0x{:02X} with numeric-consumer context", len_byte
+            "detect_unary_ops failed to assign Length to 0x{:02X} with numeric-consumer context",
+            len_byte
         );
     }
 
@@ -14969,10 +18298,10 @@ mod tests {
         let nc_byte: u8 = 0xE5;
         let code = vec![
             insn_abc(nc_byte, 2, 1, 0), // 0: NAMECALL → R2, self R1
-            0x00000000,                  // 1: AUX → const 0 (string)
+            0x00000000,                 // 1: AUX → const 0 (string)
             insn_abc(0xAA, 2, 1, 1),    // 2: the CALL, base R2 — byte not yet named
             insn_abc(nc_byte, 3, 2, 0), // 3: NAMECALL → R3, self R2
-            0x00000000,                  // 4: AUX → const 0 (string)
+            0x00000000,                 // 4: AUX → const 0 (string)
             insn_abc(0xAA, 3, 1, 1),    // 5: the CALL, base R3 — same byte
             insn_abc(0xDD, 0, 0, 0),    // 6: filler
         ];
@@ -14998,11 +18327,7 @@ mod tests {
         // AUX has count=0 (invalid — must be 1..=3). Detector must skip.
         let gi_byte: u8 = 0xF2;
         let aux_bad = 0u32; // count = 0
-        let code = vec![
-            insn_ad(gi_byte, 5, 0),
-            aux_bad,
-            insn_abc(0xDD, 0, 0, 0),
-        ];
+        let code = vec![insn_ad(gi_byte, 5, 0), aux_bad, insn_abc(0xDD, 0, 0, 0)];
         let mut chunk = chunk_from_code(code, 8);
         let packed = (1u32 << 30) | (0u32 << 20);
         chunk.protos[0].constants = vec![Constant::Import(packed)];
@@ -15141,8 +18466,6 @@ mod tests {
     }
 
     /// ---- detect_bitwise_ops additional coverage ----------------------------
-
-
 
     /// ---- detect_unary_not_minus additional coverage -------------------------
 
@@ -15314,16 +18637,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn detect_dupclosure_never_evicts_a_proto_terminator() {
+        // `RETURN 0 1` is ABC(0, 1, 0), so its D field reads as 1. In protos
+        // whose K[1] is a Constant::Closure, every RETURN "points at a closure"
+        // and used to out-vote the real DUPCLOSURE, evicting RETURN via
+        // try_assign_override (PetSim99 ProximityPrettifier, v12: 0x82 lost to
+        // DUPCLOSURE, the DB then refused the measured entry on a Tier-A
+        // RETURN conflict). A byte that terminates a proto is never DUPCLOSURE.
+        let ret_byte: u8 = 0x82;
+        let dup_byte: u8 = 0xE0;
+        let closure_k = vec![Constant::Nil, Constant::Closure(0)];
+        let mut chunk = chunk_from_code(
+            vec![
+                insn_ad(dup_byte, 0, 1),     // real DUPCLOSURE R0 K1
+                insn_abc(ret_byte, 0, 1, 0), // early `return`
+                insn_abc(0xAA, 0, 0, 0),
+                insn_abc(ret_byte, 0, 1, 0), // terminator
+            ],
+            4,
+        );
+        chunk.protos[0].constants = closure_k.clone();
+        for _ in 0..2 {
+            chunk.protos.push(Proto {
+                max_stack_size: 4,
+                num_params: 0,
+                num_upvalues: 0,
+                is_vararg: false,
+                flags: 0,
+                typeinfo: None,
+                code: vec![insn_abc(0xBB, 0, 0, 0), insn_abc(ret_byte, 0, 1, 0)],
+                constants: closure_k.clone(),
+                child_protos: Vec::new(),
+                line_defined: 0,
+                debug_name: None,
+                line_info: None,
+                debug_info: None,
+            });
+        }
+
+        let mut ctx = DetectCtx::new();
+        ctx.compute_frequencies(&chunk);
+        detect_return(&chunk, &mut ctx);
+        assert_eq!(ctx.map[ret_byte as usize], LuauOpcode::Return as u8);
+        detect_dupclosure(&chunk, &mut ctx);
+
+        assert_eq!(
+            ctx.map[ret_byte as usize],
+            LuauOpcode::Return as u8,
+            "DUPCLOSURE must not evict the byte that terminates every proto"
+        );
+        assert_eq!(
+            ctx.map[dup_byte as usize],
+            LuauOpcode::DupClosure as u8,
+            "the real DUPCLOSURE byte is still found"
+        );
+    }
+
     /// ---- detect_prepvarargs coverage ---------------------------------------
 
     #[test]
     fn detect_prepvarargs_maps_first_insn_of_vararg_proto() {
         // PREPVARARGS sits at pc 0 of every vararg proto with A == num_params.
         let pv_byte: u8 = 0x60;
-        let mut chunk = chunk_from_code(
-            vec![insn_abc(pv_byte, 2, 0, 0), insn_abc(0xDD, 0, 0, 0)],
-            4,
-        );
+        let mut chunk =
+            chunk_from_code(vec![insn_abc(pv_byte, 2, 0, 0), insn_abc(0xDD, 0, 0, 0)], 4);
         // Mark proto 0 as vararg with 2 params (matches A=2 above).
         chunk.protos[0].is_vararg = true;
         chunk.protos[0].num_params = 2;
@@ -15343,10 +18721,7 @@ mod tests {
     fn detect_prepvarargs_skips_non_vararg_proto() {
         // Proto is NOT vararg → detector's gate excludes it → no assignment.
         let pv_byte: u8 = 0x61;
-        let chunk = chunk_from_code(
-            vec![insn_abc(pv_byte, 0, 0, 0), insn_abc(0xDD, 0, 0, 0)],
-            4,
-        );
+        let chunk = chunk_from_code(vec![insn_abc(pv_byte, 0, 0, 0), insn_abc(0xDD, 0, 0, 0)], 4);
         // Default proto is_vararg = false.
 
         let mut ctx = DetectCtx::new();
@@ -15419,12 +18794,12 @@ mod tests {
         let loadk_byte = 0x8Cu8;
         let aux = aux_low31 | (if not_flag { 1u32 << 31 } else { 0 });
         let code = vec![
-            insn_ad(xeq_byte, 0, 3),                       // 0: XEQ A=0 D=+3
-            aux,                                            // 1: AUX
-            insn_ad(loadk_byte, 1, 0),                     // 2: LOADK R1 K0
-            insn_abc(return_byte, 1, 2, 0),                // 3: RETURN R1
-            insn_ad(loadk_byte, 1, 0),                     // 4: LOADK R1 K0 (tail)
-            insn_abc(return_byte, 1, 2, 0),                // 5: RETURN R1
+            insn_ad(xeq_byte, 0, 3),        // 0: XEQ A=0 D=+3
+            aux,                            // 1: AUX
+            insn_ad(loadk_byte, 1, 0),      // 2: LOADK R1 K0
+            insn_abc(return_byte, 1, 2, 0), // 3: RETURN R1
+            insn_ad(loadk_byte, 1, 0),      // 4: LOADK R1 K0 (tail)
+            insn_abc(return_byte, 1, 2, 0), // 5: RETURN R1
         ];
         let mut chunk = chunk_from_code(code, 4);
         chunk.protos[0].num_params = 1;
@@ -15511,10 +18886,7 @@ mod tests {
 
         detect_xeq_single_hit_return_target(&chunk, &mut ctx);
 
-        assert!(
-            !ctx.is_mapped(xeq_byte),
-            "AUX=5 must not map to KNil or KB"
-        );
+        assert!(!ctx.is_mapped(xeq_byte), "AUX=5 must not map to KNil or KB");
     }
 
     #[test]
@@ -15525,12 +18897,12 @@ mod tests {
         let loadk_byte: u8 = 0x8Cu8;
         let filler_byte: u8 = 0x50u8; // something we don't map; no RETURN in body
         let code = vec![
-            insn_ad(xeq_byte, 0, 3),         // 0: XEQ A=0 D=+3
-            0x00000000u32,                    // 1: AUX=0 (would match KNil)
-            insn_ad(loadk_byte, 1, 0),        // 2: LOADK
-            insn_abc(filler_byte, 1, 0, 0),   // 3: FILLER (not return)
-            insn_ad(loadk_byte, 1, 0),        // 4: LOADK post-jump
-            insn_abc(filler_byte, 1, 0, 0),   // 5: FILLER
+            insn_ad(xeq_byte, 0, 3),        // 0: XEQ A=0 D=+3
+            0x00000000u32,                  // 1: AUX=0 (would match KNil)
+            insn_ad(loadk_byte, 1, 0),      // 2: LOADK
+            insn_abc(filler_byte, 1, 0, 0), // 3: FILLER (not return)
+            insn_ad(loadk_byte, 1, 0),      // 4: LOADK post-jump
+            insn_abc(filler_byte, 1, 0, 0), // 5: FILLER
         ];
         let mut chunk = chunk_from_code(code, 4);
         chunk.protos[0].num_params = 1;
@@ -15566,15 +18938,15 @@ mod tests {
         let loadk_byte: u8 = 0x8C;
         let code = vec![
             // Instance 1: valid KNil (jumps to RETURN body)
-            insn_ad(xeq_byte, 0, 3),                // 0
-            0x00000000u32,                           // 1: AUX=0
-            insn_ad(loadk_byte, 1, 0),              // 2
-            insn_abc(return_byte, 1, 2, 0),         // 3: RETURN
+            insn_ad(xeq_byte, 0, 3),        // 0
+            0x00000000u32,                  // 1: AUX=0
+            insn_ad(loadk_byte, 1, 0),      // 2
+            insn_abc(return_byte, 1, 2, 0), // 3: RETURN
             // Instance 2: same byte but body has no RETURN
-            insn_ad(xeq_byte, 0, 2),                // 4: D=+2 target=7
-            0x00000000u32,                           // 5: AUX=0
-            insn_abc(loadk_byte, 1, 0, 0),          // 6: LOADK (no RETURN)
-            insn_abc(return_byte, 1, 2, 0),         // 7: post-target
+            insn_ad(xeq_byte, 0, 2),        // 4: D=+2 target=7
+            0x00000000u32,                  // 5: AUX=0
+            insn_abc(loadk_byte, 1, 0, 0),  // 6: LOADK (no RETURN)
+            insn_abc(return_byte, 1, 2, 0), // 7: post-target
         ];
         let mut chunk = chunk_from_code(code, 4);
         chunk.protos[0].num_params = 1;
@@ -15755,9 +19127,12 @@ mod tests {
         // imports are never loaded by LOADK. Measured on a real Roblox module,
         // the GETIMPORT byte scored 99.9% in-range but 0.1% loadable.
         let import_byte: u8 = 0x41;
-        let code: Vec<u32> = (0..8u8).map(|i| insn_ad(import_byte, 1, (i % 2) as i16)).collect();
+        let code: Vec<u32> = (0..8u8)
+            .map(|i| insn_ad(import_byte, 1, (i % 2) as i16))
+            .collect();
         let mut chunk = chunk_from_code(code, 4);
-        chunk.protos[0].constants = vec![Constant::Import(0x4010_0000), Constant::Import(0x4020_0000)];
+        chunk.protos[0].constants =
+            vec![Constant::Import(0x4010_0000), Constant::Import(0x4020_0000)];
 
         let mut ctx = DetectCtx::new();
         ctx.compute_frequencies(&chunk);
@@ -15809,10 +19184,10 @@ mod tests {
         let prep: u8 = 0x64;
         let loop_b: u8 = 0x35;
         let mut code = vec![
-            insn_ad(prep, 0, 2),        // 0: prep, jumps to 3
-            insn_abc(0xAA, 1, 0, 0),    // 1
-            insn_abc(0xBB, 1, 1, 0),    // 2
-            insn_ad(loop_b, 0, 30),     // 3: the one genuine-looking target
+            insn_ad(prep, 0, 2),     // 0: prep, jumps to 3
+            insn_abc(0xAA, 1, 0, 0), // 1
+            insn_abc(0xBB, 1, 1, 0), // 2
+            insn_ad(loop_b, 0, 30),  // 3: the one genuine-looking target
         ];
         // Bulk out the chunk with unrelated uses of the same byte.
         for _ in 0..39 {
@@ -15890,7 +19265,10 @@ mod tests {
 
         let cov = opmap_from(map, map).coverage(&chunk);
 
-        assert_eq!(cov.insn_words, 2, "AUX word must not count as an instruction");
+        assert_eq!(
+            cov.insn_words, 2,
+            "AUX word must not count as an instruction"
+        );
         assert_eq!(cov.present_bytes, 2);
         assert_eq!(cov.present_confident, 2);
         assert_eq!(cov.confidence_pct(), 100);
@@ -15925,9 +19303,18 @@ mod tests {
 
         assert_eq!(cov.present_bytes, 3);
         assert_eq!(cov.present_confident, 1);
-        assert_eq!(cov.present_invented, 1, "completion-filled byte is not evidence");
-        assert_eq!(cov.present_unmapped, 1, "unmapped byte is honest doubt, not invention");
-        assert_eq!(cov.ghost_mappings, 1, "mapping for an absent byte is pure filler");
+        assert_eq!(
+            cov.present_invented, 1,
+            "completion-filled byte is not evidence"
+        );
+        assert_eq!(
+            cov.present_unmapped, 1,
+            "unmapped byte is honest doubt, not invention"
+        );
+        assert_eq!(
+            cov.ghost_mappings, 1,
+            "mapping for an absent byte is pure filler"
+        );
         assert_eq!(cov.insn_words, 4);
         assert_eq!(cov.insn_words_confident, 2);
         assert_eq!(cov.insn_words_invented, 1);
@@ -15950,5 +19337,52 @@ mod tests {
         assert_eq!(cov.present_invented, 0);
         assert_eq!(cov.present_unmapped, 0);
         assert_eq!(cov.confidence_pct(), 100);
+    }
+    /// FASTPCALL (v14+) is FASTCALL's layout with no aux word. `remap_chunk` must
+    /// rewrite it to FASTCALL and advance ONE word, so the CALL that follows is
+    /// not swallowed as an aux word and every later instruction stays aligned.
+    #[test]
+    fn remap_chunk_rewrites_fastpcall_to_fastcall_without_aux() {
+        const FASTPCALL_BYTE: u8 = 0x5A;
+        const RETURN_BYTE: u8 = 0x33;
+        let code = vec![
+            insn_abc(FASTPCALL_BYTE, 0, 2, 1), // FASTPCALL id=0 (pcall), 2 args, skip 1
+            insn_abc(RETURN_BYTE, 0, 1, 0),    // stands in for the CALL it mirrors
+            insn_abc(RETURN_BYTE, 0, 1, 0),
+        ];
+        let mut chunk = chunk_from_code(code, 4);
+        let mut map = [255u8; 256];
+        map[FASTPCALL_BYTE as usize] = LuauOpcode::FastPCall as u8;
+        map[RETURN_BYTE as usize] = LuauOpcode::Return as u8;
+        let (unknown, _, _) = OpcodeMap::from_exact_map(map).remap_chunk(&mut chunk);
+        let code = &chunk.protos[0].code;
+        assert_eq!(unknown, 0);
+        assert_eq!(
+            LuauOpcode::from_u8((code[0] & 0xFF) as u8),
+            LuauOpcode::FastCall
+        );
+        assert_eq!(
+            code[0] >> 8,
+            insn_abc(0, 0, 2, 1) >> 8,
+            "A/B/C operands are kept"
+        );
+        assert_eq!(
+            LuauOpcode::from_u8((code[1] & 0xFF) as u8),
+            LuauOpcode::Return
+        );
+        assert_eq!(
+            LuauOpcode::from_u8((code[2] & 0xFF) as u8),
+            LuauOpcode::Return
+        );
+    }
+
+    #[test]
+    fn fastpcall_name_resolves_and_has_no_aux() {
+        assert_eq!(LuauOpcode::FastPCall.name(), "FASTPCALL");
+        assert_eq!(
+            crate::parser::ground_truth::opcode_name_to_byte("fastpcall"),
+            Some(LuauOpcode::FastPCall as u8)
+        );
+        assert!(!LuauOpcode::FastPCall.has_aux());
     }
 }

@@ -4,6 +4,9 @@ description = "Luau source -> custom-VM protected script compiler (anti-decompil
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
 name = "luau-protect"

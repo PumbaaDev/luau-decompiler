@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C4 — lifter corruption guards.
 //!
 //! When opmap detection is wrong the lifter can produce AST shapes that
@@ -25,13 +28,13 @@ use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
 
 // ─── Opcode byte constants (mirror canonical Luau Bytecode.h) ───
-const OP_LOADN: u8      = 4;
-const OP_LOADB: u8      = 3;
-const OP_RETURN: u8     = 22;
-const OP_LENGTH: u8     = 52;
-const OP_ADD: u8        = 33;
-const OP_FORGPREP: u8   = 58;
-const OP_FORGLOOP: u8   = 59;
+const OP_LOADN: u8 = 4;
+const OP_LOADB: u8 = 3;
+const OP_RETURN: u8 = 22;
+const OP_LENGTH: u8 = 52;
+const OP_ADD: u8 = 33;
+const OP_FORGPREP: u8 = 58;
+const OP_FORGLOOP: u8 = 59;
 const OP_NEWCLOSURE: u8 = 19;
 
 fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
@@ -96,12 +99,12 @@ fn c4_generic_for_number_iterator_emits_comment() {
     //   pc 5: AUX (var count = 2)
     //   pc 6: RETURN
     let code = vec![
-        insn_ad(OP_LOADN, 0, 5),         // R0 = 5
-        insn_ad(OP_LOADN, 1, 0),         // R1 = 0
-        insn_ad(OP_LOADN, 2, 0),         // R2 = 0
-        insn_ad(OP_FORGPREP, 0, 0),      // prep, D=0 → target pc 4 (FORGLOOP)
-        insn_ad(OP_FORGLOOP, 0, -1),     // loop back
-        2u32,                            // AUX: var count = 2
+        insn_ad(OP_LOADN, 0, 5),     // R0 = 5
+        insn_ad(OP_LOADN, 1, 0),     // R1 = 0
+        insn_ad(OP_LOADN, 2, 0),     // R2 = 0
+        insn_ad(OP_FORGPREP, 0, 0),  // prep, D=0 → target pc 4 (FORGLOOP)
+        insn_ad(OP_FORGLOOP, 0, -1), // loop back
+        2u32,                        // AUX: var count = 2
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0));
@@ -135,8 +138,8 @@ fn c4_length_of_bool_emits_comment() {
     // Comment when the operand is Bool / Number / Function (all runtime
     // errors for `#`, and strong signals of opmap corruption).
     let code = vec![
-        insn_abc(OP_LOADB, 1, 1, 0),     // R1 = true
-        insn_abc(OP_LENGTH, 0, 1, 0),    // R0 = #R1  → guard fires
+        insn_abc(OP_LOADB, 1, 1, 0),  // R1 = true
+        insn_abc(OP_LENGTH, 0, 1, 0), // R0 = #R1  → guard fires
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0));

@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! A register captured by REFERENCE is the same variable for every write
 //! between its CAPTURE and the CLOSEUPVALS that releases it. Writes in that
 //! span must be emitted as assignments to the captured binding — never
 //! copy-propagated away, never shadow-declared under a fresh name.
 //!
 //! Found via the 218-defect census (docs/DEFECT_CENSUS_218.md, mechanism 1b).
-//! a corpus module:
+//! `279_ReplicatedStorage_LocalFX_JellyBeanToss`:
 //!
 //! ```text
 //!  78: LOADNIL    R12
@@ -123,10 +126,7 @@ fn connection_chunk() -> Chunk {
         Constant::String("Connect".to_string()),
         Constant::String("Signal".to_string()),
     ];
-    let child_code = vec![
-        insn_abc(OP_GETUPVAL, 0, 0, 0),
-        insn_abc(OP_RETURN, 0, 2, 0),
-    ];
+    let child_code = vec![insn_abc(OP_GETUPVAL, 0, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)];
     let mut parent = proto(parent_code, parent_constants, 0, "connection_parent");
     parent.child_protos = vec![1];
     let child = proto(child_code, Vec::new(), 1, "child");
@@ -155,21 +155,19 @@ fn write_into_open_ref_capture_hits_the_declared_binding() {
         .map(str::trim_start)
         .find_map(|l| {
             let rest = l.strip_prefix("local ")?;
-            let name = rest
-                .split(|c: char| c == ' ' || c == '=')
-                .next()?
-                .trim();
+            let name = rest.split(|c: char| c == ' ' || c == '=').next()?.trim();
             let is_nil_init = rest.trim_end() == name
-                || rest
-                    .split_once('=')
-                    .is_some_and(|(_, v)| v.trim() == "nil");
+                || rest.split_once('=').is_some_and(|(_, v)| v.trim() == "nil");
             (is_nil_init && !name.is_empty()).then(|| name.to_string())
         })
-        .unwrap_or_else(|| panic!("no nil-initialized local found for the captured register:\n{out}"));
+        .unwrap_or_else(|| {
+            panic!("no nil-initialized local found for the captured register:\n{out}")
+        });
 
     let assign_prefix = format!("{conn_name} = ");
     assert!(
-        out.lines().any(|l| l.trim_start().starts_with(&assign_prefix)),
+        out.lines()
+            .any(|l| l.trim_start().starts_with(&assign_prefix)),
         "the Connect-result store must be an assignment to the captured \
          binding `{conn_name}` — parking or shadow-declaring it strands the \
          closure's upvalue at nil:\n{out}"
@@ -198,10 +196,7 @@ fn write_after_closeupvals_is_not_redirected() {
         Constant::String("Connect".to_string()),
         Constant::String("Signal".to_string()),
     ];
-    let child_code = vec![
-        insn_abc(OP_GETUPVAL, 0, 0, 0),
-        insn_abc(OP_RETURN, 0, 2, 0),
-    ];
+    let child_code = vec![insn_abc(OP_GETUPVAL, 0, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)];
     let mut parent = proto(parent_code, parent_constants, 0, "closed_parent");
     parent.child_protos = vec![1];
     let child = proto(child_code, Vec::new(), 1, "child");
@@ -216,26 +211,19 @@ fn write_after_closeupvals_is_not_redirected() {
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
 
-    let conn_name = out
-        .lines()
-        .map(str::trim_start)
-        .find_map(|l| {
-            let rest = l.strip_prefix("local ")?;
-            let name = rest
-                .split(|c: char| c == ' ' || c == '=')
-                .next()?
-                .trim();
-            let is_nil_init = rest.trim_end() == name
-                || rest
-                    .split_once('=')
-                    .is_some_and(|(_, v)| v.trim() == "nil");
-            (is_nil_init && !name.is_empty()).then(|| name.to_string())
-        });
+    let conn_name = out.lines().map(str::trim_start).find_map(|l| {
+        let rest = l.strip_prefix("local ")?;
+        let name = rest.split(|c: char| c == ' ' || c == '=').next()?.trim();
+        let is_nil_init =
+            rest.trim_end() == name || rest.split_once('=').is_some_and(|(_, v)| v.trim() == "nil");
+        (is_nil_init && !name.is_empty()).then(|| name.to_string())
+    });
 
     if let Some(conn_name) = conn_name {
         let assign_prefix = format!("{conn_name} = Signal");
         assert!(
-            !out.lines().any(|l| l.trim_start().starts_with(&assign_prefix)),
+            !out.lines()
+                .any(|l| l.trim_start().starts_with(&assign_prefix)),
             "a write AFTER the CLOSEUPVALS is a rebindable slot, not the \
              captured variable — it must not be forced into `{conn_name}`:\n{out}"
         );

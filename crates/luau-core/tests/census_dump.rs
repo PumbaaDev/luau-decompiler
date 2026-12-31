@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Census dump — machine-readable listing of every semantic finding.
 //!
 //! Not a gate: this exists so the 218-defect census can be grouped and
@@ -25,7 +28,9 @@ fn dump_all_findings() {
     files.sort();
 
     for path in &files {
-        let Ok(src) = std::fs::read_to_string(path) else { continue };
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
         let protos = src.lines().take(20).find_map(|l| {
             l.trim()
                 .strip_prefix("-- Protos:")?

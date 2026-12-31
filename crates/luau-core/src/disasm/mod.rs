@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 use crate::parser::opcodes::{builtin_name, LuauOpcode};
 use crate::parser::types::*;
 
@@ -27,10 +30,11 @@ fn disassemble_proto(
     is_main: bool,
     show_debug: bool,
 ) {
-    let name = proto
-        .debug_name
-        .as_deref()
-        .unwrap_or(if is_main { "<main>" } else { "<anonymous>" });
+    let name =
+        proto
+            .debug_name
+            .as_deref()
+            .unwrap_or(if is_main { "<main>" } else { "<anonymous>" });
 
     out.push_str(&format!(
         "; === Proto {} \"{}\" {} ===\n",
@@ -73,6 +77,9 @@ fn disassemble_proto(
         let c = insn_c(insn);
         let d = insn_d(insn);
         let e = insn_e(insn);
+        if std::env::var_os("LUAU_PROBE_PC").is_some() && pc < 6 {
+            eprintln!("PROBE proto={} pc={} insn=0x{insn:08X} op={op:?} a={a} b={b} c={c} d={d} e={e}", index, pc);
+        }
 
         // Line info
         let line_str = if show_debug {
@@ -141,11 +148,15 @@ fn format_instruction(
         LuauOpcode::Move => format!("R{} R{}", a, b),
 
         LuauOpcode::GetGlobal => {
-            let name = aux.map(|ax| const_str_or_string(proto, strings, ax)).unwrap_or_default();
+            let name = aux
+                .map(|ax| const_str_or_string(proto, strings, ax))
+                .unwrap_or_default();
             format!("R{} ; {}", a, name)
         }
         LuauOpcode::SetGlobal => {
-            let name = aux.map(|ax| const_str_or_string(proto, strings, ax)).unwrap_or_default();
+            let name = aux
+                .map(|ax| const_str_or_string(proto, strings, ax))
+                .unwrap_or_default();
             format!("R{} ; {}", a, name)
         }
 
@@ -161,11 +172,15 @@ fn format_instruction(
         LuauOpcode::GetTable => format!("R{} R{}[R{}]", a, b, c),
         LuauOpcode::SetTable => format!("R{}[R{}] R{}", b, c, a),
         LuauOpcode::GetTableKS => {
-            let key = aux.map(|ax| const_str_or_string(proto, strings, ax)).unwrap_or_default();
+            let key = aux
+                .map(|ax| const_str_or_string(proto, strings, ax))
+                .unwrap_or_default();
             format!("R{} R{}.{}", a, b, key)
         }
         LuauOpcode::SetTableKS => {
-            let key = aux.map(|ax| const_str_or_string(proto, strings, ax)).unwrap_or_default();
+            let key = aux
+                .map(|ax| const_str_or_string(proto, strings, ax))
+                .unwrap_or_default();
             format!("R{}.{} R{}", b, key, a)
         }
         LuauOpcode::GetTableN => format!("R{} R{}[{}]", a, b, c as u32 + 1),
@@ -178,8 +193,12 @@ fn format_instruction(
         }
 
         LuauOpcode::NameCall => {
-            let name = aux.map(|ax| const_str_or_string(proto, strings, ax)).unwrap_or_default();
-            format!("R{} R{}:{}", a, a + 1, name)
+            let name = aux
+                .map(|ax| const_str_or_string(proto, strings, ax))
+                .unwrap_or_default();
+            // Widened like RETURN / SETLIST below: A = 255 (malformed) must not
+            // overflow the u8 (a debug-build panic; release printed "R0").
+            format!("R{} R{}:{}", a, a as u16 + 1, name)
         }
 
         LuauOpcode::Call | LuauOpcode::CallFb => {
@@ -213,34 +232,58 @@ fn format_instruction(
 
         LuauOpcode::JumpIfEq | LuauOpcode::JumpIfNotEq => {
             let rhs = aux.unwrap_or(0);
-            let op_str = if matches!(op, LuauOpcode::JumpIfEq) { "==" } else { "~=" };
+            let op_str = if matches!(op, LuauOpcode::JumpIfEq) {
+                "=="
+            } else {
+                "~="
+            };
             format!("R{} {} R{} -> +{}", a, op_str, rhs, d)
         }
         LuauOpcode::JumpIfLE | LuauOpcode::JumpIfNotLE => {
             let rhs = aux.unwrap_or(0);
-            let op_str = if matches!(op, LuauOpcode::JumpIfLE) { "<=" } else { ">" };
+            let op_str = if matches!(op, LuauOpcode::JumpIfLE) {
+                "<="
+            } else {
+                ">"
+            };
             format!("R{} {} R{} -> +{}", a, op_str, rhs, d)
         }
         LuauOpcode::JumpIfLT | LuauOpcode::JumpIfNotLT => {
             let rhs = aux.unwrap_or(0);
-            let op_str = if matches!(op, LuauOpcode::JumpIfLT) { "<" } else { ">=" };
+            let op_str = if matches!(op, LuauOpcode::JumpIfLT) {
+                "<"
+            } else {
+                ">="
+            };
             format!("R{} {} R{} -> +{}", a, op_str, rhs, d)
         }
 
         LuauOpcode::JumpXEqKNil => {
-            let not = if aux.unwrap_or(0) & 0x80000000 != 0 { "not " } else { "" };
+            let not = if aux.unwrap_or(0) & 0x80000000 != 0 {
+                "not "
+            } else {
+                ""
+            };
             format!("R{} {}== nil -> +{}", a, not, d)
         }
         LuauOpcode::JumpXEqKB => {
             let aux_val = aux.unwrap_or(0);
             let val = (aux_val & 1) != 0;
-            let not = if aux_val & 0x80000000 != 0 { "not " } else { "" };
+            let not = if aux_val & 0x80000000 != 0 {
+                "not "
+            } else {
+                ""
+            };
             format!("R{} {}== {} -> +{}", a, not, val, d)
         }
         LuauOpcode::JumpXEqKN | LuauOpcode::JumpXEqKS => {
             let aux_val = aux.unwrap_or(0);
             let kidx = aux_val & 0x00FFFFFF;
-            let not = if aux_val & 0x80000000 != 0 { "not " } else { "" };
+            let not = if aux_val & 0x80000000 != 0 {
+                "not "
+            } else {
+                ""
+            };
             let k = const_str(proto, kidx);
             format!("R{} {}== K{} -> +{} ; {}", a, not, kidx, d, k)
         }
@@ -287,7 +330,13 @@ fn format_instruction(
             if c == 0 {
                 format!("R{} R{}..top offset={}", a, b, offset)
             } else {
-                format!("R{} R{}..R{} offset={}", a, b, b as u16 + c as u16 - 1, offset)
+                format!(
+                    "R{} R{}..R{} offset={}",
+                    a,
+                    b,
+                    b as u16 + c as u16 - 1,
+                    offset
+                )
             }
         }
 
@@ -322,6 +371,14 @@ fn format_instruction(
         }
 
         LuauOpcode::FastCall => format!("{} skip={}", builtin_name(a), c),
+        LuauOpcode::FastPCall => {
+            format!(
+                "{} args={} skip={}",
+                if a == 0 { "pcall" } else { "xpcall" },
+                b,
+                c
+            )
+        }
         LuauOpcode::FastCall1 => format!("{} R{} skip={}", builtin_name(a), b, c),
         LuauOpcode::FastCall2 => {
             let arg2 = aux.unwrap_or(0);
@@ -351,15 +408,14 @@ fn format_instruction(
         LuauOpcode::Coverage => format!("hits={}", e),
         LuauOpcode::NativeCall => String::new(),
         // Deprecated61 is already handled in the Nop | Break | Deprecated61 arm above.
-
-        LuauOpcode::Band  => format!("R{} = R{} & R{}", a, b, c),
-        LuauOpcode::Bor   => format!("R{} = R{} | R{}", a, b, c),
-        LuauOpcode::Bxor  => format!("R{} = R{} ~ R{}", a, b, c),
-        LuauOpcode::Bnot  => format!("R{} = ~R{}", a, b),
-        LuauOpcode::Shl   => format!("R{} = R{} << R{}", a, b, c),
-        LuauOpcode::Shr   => format!("R{} = R{} >> R{}", a, b, c),
+        LuauOpcode::Band => format!("R{} = R{} & R{}", a, b, c),
+        LuauOpcode::Bor => format!("R{} = R{} | R{}", a, b, c),
+        LuauOpcode::Bxor => format!("R{} = R{} ~ R{}", a, b, c),
+        LuauOpcode::Bnot => format!("R{} = ~R{}", a, b),
+        LuauOpcode::Shl => format!("R{} = R{} << R{}", a, b, c),
+        LuauOpcode::Shr => format!("R{} = R{} >> R{}", a, b, c),
         LuauOpcode::Bandk => format!("R{} = R{} & K{}", a, b, c),
-        LuauOpcode::Bork  => format!("R{} = R{} | K{}", a, b, c),
+        LuauOpcode::Bork => format!("R{} = R{} | K{}", a, b, c),
 
         LuauOpcode::RbxExt92 => format!("R{} = __rbx92(R{})", a, b),
         LuauOpcode::RbxExt93 => format!("R{} = __rbx93(R{})", a, b),
@@ -376,7 +432,78 @@ fn format_instruction(
         LuauOpcode::RbxExt104 => format!("R{} = __rbx104(R{}, R{})", a, b, c),
         LuauOpcode::RbxExt105 => format!("R{} = __rbx105(R{}, R{})", a, b, c),
 
-        LuauOpcode::Unknown => format!("0x{:08X}", ((a as u32) << 8) | (b as u32) << 16 | (c as u32) << 24),
+        // Upstream v9+ userdata accessors: only the low 16 bits of AUX are the
+        // constant index.
+        LuauOpcode::GetUdataKS => {
+            let key = aux
+                .map(|ax| const_str_or_string(proto, strings, ax & 0xFFFF))
+                .unwrap_or_default();
+            format!("R{} R{}.{}", a, b, key)
+        }
+        LuauOpcode::SetUdataKS => {
+            let key = aux
+                .map(|ax| const_str_or_string(proto, strings, ax & 0xFFFF))
+                .unwrap_or_default();
+            format!("R{}.{} R{}", b, key, a)
+        }
+        LuauOpcode::NameCallUdata => {
+            let name = aux
+                .map(|ax| const_str_or_string(proto, strings, ax & 0xFFFF))
+                .unwrap_or_default();
+            format!("R{} R{}:{}", a, a as u16 + 1, name)
+        }
+        LuauOpcode::CmpProto => {
+            format!("R{} proto ~= P{} -> +{}", a, aux.unwrap_or(0), d)
+        }
+        LuauOpcode::NewClassMember => {
+            let ax = aux.unwrap_or(0);
+            if b & 1 == 0 {
+                format!(
+                    "R{} public {} = R{}",
+                    a,
+                    const_str_or_string(proto, strings, ax),
+                    c
+                )
+            } else {
+                format!("R{} private #{} = R{}", a, ax & 0xFF, c)
+            }
+        }
+        LuauOpcode::NewClass => {
+            let base = if b == 0xFF {
+                "none".to_string()
+            } else {
+                format!("R{}", b)
+            };
+            format!(
+                "R{} shape=K{} super={} open={}",
+                a,
+                aux.unwrap_or(0),
+                base,
+                c & 1
+            )
+        }
+        LuauOpcode::Construct => format!("R{} class=R{} slot={}", a, b, aux.unwrap_or(0)),
+        LuauOpcode::FinConstruct => format!("R{} skip={}", a, c),
+        LuauOpcode::GetPrivateField => {
+            let ax = aux.unwrap_or(0);
+            format!(
+                "R{} R{}.#{} class=U{} static={} namecall={}",
+                a,
+                b,
+                ax & 0xFF,
+                c,
+                (ax >> 8) & 1,
+                (ax >> 9) & 1
+            )
+        }
+        LuauOpcode::SetPrivateField => {
+            format!("R{}.#{} R{} class=U{}", b, aux.unwrap_or(0) & 0xFF, a, c)
+        }
+
+        LuauOpcode::Unknown => format!(
+            "0x{:08X}",
+            ((a as u32) << 8) | (b as u32) << 16 | (c as u32) << 24
+        ),
     }
 }
 

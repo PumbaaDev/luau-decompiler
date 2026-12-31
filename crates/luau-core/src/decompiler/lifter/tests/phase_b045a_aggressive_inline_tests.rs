@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -22,32 +25,55 @@
 //!   9. Multi-value assignment (tuple `local a, b = pcall(f)`).
 //!  10. Capitalized name (import-style local must survive).
 
-use super::super::{inline_single_use_temps, is_pure_expr, expr_contains_call,
-    stmt_has_observable_side_effect};
+use super::super::{
+    expr_contains_call, inline_single_use_temps, is_pure_expr, stmt_has_observable_side_effect,
+};
 use crate::ast::{BinOp, Expr, Stat};
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
-fn num(n: f64) -> Expr { Expr::Number(n) }
-fn string(s: &str) -> Expr { Expr::String(s.to_string()) }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
+fn num(n: f64) -> Expr {
+    Expr::Number(n)
+}
+fn string(s: &str) -> Expr {
+    Expr::String(s.to_string())
+}
 
 fn local(n: &str, e: Expr) -> Stat {
-    Stat::Local { names: vec![n.to_string()], values: vec![e] }
+    Stat::Local {
+        names: vec![n.to_string()],
+        values: vec![e],
+    }
 }
 
 fn assign_name(n: &str, e: Expr) -> Stat {
-    Stat::Assign { targets: vec![Expr::Name(n.to_string())], values: vec![e] }
+    Stat::Assign {
+        targets: vec![Expr::Name(n.to_string())],
+        values: vec![e],
+    }
 }
 
 fn call(func: Expr, args: Vec<Expr>) -> Expr {
-    Expr::Call { func: Box::new(func), args }
+    Expr::Call {
+        func: Box::new(func),
+        args,
+    }
 }
 
 fn methodcall(obj: Expr, m: &str, args: Vec<Expr>) -> Expr {
-    Expr::MethodCall { object: Box::new(obj), method: m.to_string(), args }
+    Expr::MethodCall {
+        object: Box::new(obj),
+        method: m.to_string(),
+        args,
+    }
 }
 
 fn field(obj: Expr, f: &str) -> Expr {
-    Expr::Field { object: Box::new(obj), field: f.to_string() }
+    Expr::Field {
+        object: Box::new(obj),
+        field: f.to_string(),
+    }
 }
 
 fn ret(values: Vec<Expr>) -> Stat {
@@ -95,12 +121,17 @@ fn b045a_stmt_has_observable_side_effect_classifies_correctly() {
     // Pure local → no side effect.
     assert!(!stmt_has_observable_side_effect(&local("x", num(1.0))));
     // Local = call → has side effect.
-    assert!(stmt_has_observable_side_effect(&local("x", call(name("f"), vec![]))));
+    assert!(stmt_has_observable_side_effect(&local(
+        "x",
+        call(name("f"), vec![])
+    )));
     // Assign → always side effect.
     assert!(stmt_has_observable_side_effect(&assign_name("x", num(1.0))));
     // Bare call statement → side effect.
-    assert!(stmt_has_observable_side_effect(
-        &Stat::ExprStat(call(name("f"), vec![]))));
+    assert!(stmt_has_observable_side_effect(&Stat::ExprStat(call(
+        name("f"),
+        vec![]
+    ))));
     // Return / break / continue → no side effect in the inlining sense.
     assert!(!stmt_has_observable_side_effect(&ret(vec![num(1.0)])));
     assert!(!stmt_has_observable_side_effect(&Stat::Break));
@@ -123,11 +154,18 @@ fn b045a_pure_literal_inlines_across_side_effect() {
     ];
     inline_single_use_temps(&mut stmts);
     // v1 declaration gone, return now holds `42`.
-    assert_eq!(stmts.len(), 2, "expected two stmts after inline; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        2,
+        "expected two stmts after inline; got {:?}",
+        stmts
+    );
     match &stmts[1] {
-        Stat::Return { values } if values.len() == 1 =>
-            assert!(matches!(values[0], Expr::Number(n) if (n - 42.0).abs() < 1e-9),
-                "expected return 42; got {:?}", values[0]),
+        Stat::Return { values } if values.len() == 1 => assert!(
+            matches!(values[0], Expr::Number(n) if (n - 42.0).abs() < 1e-9),
+            "expected return 42; got {:?}",
+            values[0]
+        ),
         other => panic!("expected Return; got {:?}", other),
     }
 }
@@ -150,9 +188,11 @@ fn b045a_pure_name_inlines_without_reassignment() {
     // v1 should be inlined → return arg1 at the end
     let last = stmts.last().expect("non-empty");
     match last {
-        Stat::Return { values } if values.len() == 1 =>
-            assert!(matches!(&values[0], Expr::Name(n) if n == "arg1"),
-                "expected return arg1; got {:?}", values[0]),
+        Stat::Return { values } if values.len() == 1 => assert!(
+            matches!(&values[0], Expr::Name(n) if n == "arg1"),
+            "expected return arg1; got {:?}",
+            values[0]
+        ),
         other => panic!("expected Return at tail; got {:?}", other),
     }
 }
@@ -173,8 +213,11 @@ fn b045a_pure_field_inlines_across_pure_local() {
     let last = stmts.last().expect("non-empty");
     match last {
         Stat::Return { values } if values.len() == 1 => {
-            assert!(matches!(&values[0], Expr::Field { field, .. } if field == "field"),
-                "expected return t.field; got {:?}", values[0]);
+            assert!(
+                matches!(&values[0], Expr::Field { field, .. } if field == "field"),
+                "expected return t.field; got {:?}",
+                values[0]
+            );
         }
         other => panic!("expected Return; got {:?}", other),
     }
@@ -195,9 +238,11 @@ fn b045a_adjacent_call_rhs_still_inlines() {
     inline_single_use_temps(&mut stmts);
     assert_eq!(stmts.len(), 1);
     match &stmts[0] {
-        Stat::Return { values } =>
-            assert!(matches!(&values[0], Expr::Call { .. }),
-                "expected return call; got {:?}", values[0]),
+        Stat::Return { values } => assert!(
+            matches!(&values[0], Expr::Call { .. }),
+            "expected return call; got {:?}",
+            values[0]
+        ),
         other => panic!("expected Return; got {:?}", other),
     }
 }
@@ -220,8 +265,11 @@ fn b045a_call_rhs_blocks_on_intervening_side_effect() {
     inline_single_use_temps(&mut stmts);
     // v1 declaration must still be present.
     assert_eq!(stmts.len(), 3, "must not inline; stmts={:?}", stmts);
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
-        "expected v1 local to survive; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
+        "expected v1 local to survive; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Negative case 6: Call RHS read inside loop body ─────────────
@@ -241,15 +289,16 @@ fn b045a_call_rhs_blocked_when_reader_in_loop_body() {
             start: num(1.0),
             stop: num(10.0),
             step: None,
-            body: vec![
-                Stat::ExprStat(call(name("use"), vec![name("v1")])),
-            ],
+            body: vec![Stat::ExprStat(call(name("use"), vec![name("v1")]))],
         },
     ];
     inline_single_use_temps(&mut stmts);
     // v1 local must still exist.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
-        "v1 must not be inlined into loop body; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
+        "v1 must not be inlined into loop body; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Negative case 6b: Pure RHS CAN inline into loop body ────────
@@ -269,13 +318,16 @@ fn b045a_pure_rhs_still_inlines_into_loop_body() {
             start: num(1.0),
             stop: num(10.0),
             step: None,
-            body: vec![
-                Stat::ExprStat(call(name("use"), vec![name("v1")])),
-            ],
+            body: vec![Stat::ExprStat(call(name("use"), vec![name("v1")]))],
         },
     ];
     inline_single_use_temps(&mut stmts);
-    assert_eq!(stmts.len(), 1, "expected only the for-loop; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        1,
+        "expected only the for-loop; got {:?}",
+        stmts
+    );
 }
 
 // ─── Negative case 7: count >= 2 (B0.11 Shape-N preserved) ───────
@@ -289,18 +341,19 @@ fn b045a_preserves_shape_n_multi_read_guard() {
     // duplicating the call.  Still enforced.
     let mut stmts = vec![
         local("result", call(name("someFunc"), vec![])),
-        ret(vec![
-            Expr::BinOp {
-                left: Box::new(name("result")),
-                op: BinOp::Add,
-                right: Box::new(name("result")),
-            },
-        ]),
+        ret(vec![Expr::BinOp {
+            left: Box::new(name("result")),
+            op: BinOp::Add,
+            right: Box::new(name("result")),
+        }]),
     ];
     inline_single_use_temps(&mut stmts);
     // Declaration must survive.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "result"),
-        "Shape-N guard must preserve `local result`; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "result"),
+        "Shape-N guard must preserve `local result`; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Negative case 8: pure Name reassigned between def and use ──
@@ -320,8 +373,11 @@ fn b045a_pure_name_with_reassigned_source_does_not_inline() {
     ];
     inline_single_use_temps(&mut stmts);
     // v1 must still be declared.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
-        "v1 must not inline when source `arg1` is reassigned; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
+        "v1 must not inline when source `arg1` is reassigned; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Negative case 9: tuple assignment (multi-result) ────────────
@@ -343,8 +399,12 @@ fn b045a_multi_value_local_is_not_inlined() {
     inline_single_use_temps(&mut stmts);
     // First stmt must still be Local { names = [a,b] }.
     match &stmts[0] {
-        Stat::Local { names, .. } => assert_eq!(names.len(), 2,
-            "multi-value Local must survive inlining; got {:?}", names),
+        Stat::Local { names, .. } => assert_eq!(
+            names.len(),
+            2,
+            "multi-value Local must survive inlining; got {:?}",
+            names
+        ),
         other => panic!("expected multi-value Local; got {:?}", other),
     }
 }
@@ -364,8 +424,11 @@ fn b045a_capitalized_name_not_inlined() {
     ];
     inline_single_use_temps(&mut stmts);
     // `Config` should still be declared as its own local.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "Config"),
-        "Capitalized name must survive inlining; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "Config"),
+        "Capitalized name must survive inlining; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Extra: pure Table constructor is NOT inlined (identity) ─────
@@ -390,8 +453,11 @@ fn b045a_table_literal_still_not_inlined() {
     ];
     inline_single_use_temps(&mut stmts);
     // `local t = {}` must survive.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "t"),
-        "Table literal must not be inlined; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "t"),
+        "Table literal must not be inlined; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Extra: pure literal passed through Field chain inlines ──────
@@ -404,11 +470,14 @@ fn b045a_pure_bin_op_inlines_across_side_effect() {
     //
     // BinOp of pure operands is pure → safe to cross the call.
     let mut stmts = vec![
-        local("v1", Expr::BinOp {
-            left: Box::new(name("arg1")),
-            op: BinOp::Add,
-            right: Box::new(num(1.0)),
-        }),
+        local(
+            "v1",
+            Expr::BinOp {
+                left: Box::new(name("arg1")),
+                op: BinOp::Add,
+                right: Box::new(num(1.0)),
+            },
+        ),
         Stat::ExprStat(call(name("f"), vec![])),
         ret(vec![name("v1")]),
     ];
@@ -417,8 +486,11 @@ fn b045a_pure_bin_op_inlines_across_side_effect() {
     assert_eq!(stmts.len(), 2);
     match &stmts[1] {
         Stat::Return { values } => {
-            assert!(matches!(&values[0], Expr::BinOp { op: BinOp::Add, .. }),
-                "expected `return arg1 + 1`; got {:?}", values[0]);
+            assert!(
+                matches!(&values[0], Expr::BinOp { op: BinOp::Add, .. }),
+                "expected `return arg1 + 1`; got {:?}",
+                values[0]
+            );
         }
         other => panic!("expected Return; got {:?}", other),
     }
@@ -437,19 +509,82 @@ fn b045a_impure_field_blocked_by_intervening_call() {
     // code — actually, t.x is pure in the simple sense so our
     // logic DOES inline it.  We document the decision.
     //
-    // This test simply verifies the chosen policy is stable:
-    // pure Field WITH intervening call still inlines.  If a
-    // future revision tightens that, update this expectation.
+    // Tightened 1 Nov 2026: the old policy inlined the read across the
+    // call, and that is a behaviour change, not a style choice. Proven on
+    // compiled bytecode: `local c = t.x; f(); print(c)` (GETTABLEKS before
+    // CALL) decompiled to `f(); print(v0.x)`, which prints the value AFTER f
+    // ran. The read must stay a local above the call.
     let mut stmts = vec![
         local("v1", field(name("t"), "x")),
         Stat::ExprStat(call(name("mutate"), vec![])),
         ret(vec![name("v1")]),
     ];
     inline_single_use_temps(&mut stmts);
-    // Chosen policy: pure Field inlines even across mutate().
-    // (`t` is not reassigned to a different object, and reorder of
-    // field *read* relative to an arbitrary call is accepted for
-    // pure exprs.)
-    assert_eq!(stmts.len(), 2,
-        "pure Field is inlined across mutate(); got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        3,
+        "a field read must not move across mutate(); got {:?}",
+        stmts
+    );
+}
+
+/// `v12 = v11; blend2D(Vector2.yAxis, v12)` where `v12` is an UPVALUE of the
+/// function (SETUPVAL). The block reads `v12` once, but the write is seen by
+/// the caller and every closure sharing the upvalue, so it must survive
+/// (RIVALS Animate updateVelocity pc 162-169 lost `v12 = v11`).
+#[test]
+fn upvalue_write_read_once_is_not_inlined_away() {
+    let mut stmts = vec![
+        assign_name("v12", name("v11")),
+        Stat::ExprStat(call(
+            name("blend2D"),
+            vec![field(name("Vector2"), "yAxis"), name("v12")],
+        )),
+    ];
+    let upvals: std::collections::HashSet<String> = ["v12".to_string()].into_iter().collect();
+    super::super::post_passes::inline_single_use_temps_pinned(
+        &mut stmts,
+        &std::collections::HashSet::new(),
+        &upvals,
+    );
+    assert_eq!(stmts.len(), 2, "upvalue write was removed: {:?}", stmts);
+    assert!(
+        matches!(&stmts[0], Stat::Assign { targets, .. } if matches!(&targets[0], Expr::Name(n) if n == "v12"))
+    );
+}
+
+/// The same shape on a name that is not an upvalue still inlines.
+#[test]
+fn non_upvalue_assign_temp_still_inlines() {
+    let mut stmts = vec![
+        assign_name("t", name("v11")),
+        Stat::ExprStat(call(name("blend2D"), vec![name("t")])),
+    ];
+    let upvals: std::collections::HashSet<String> = ["v12".to_string()].into_iter().collect();
+    super::super::post_passes::inline_single_use_temps_pinned(
+        &mut stmts,
+        &std::collections::HashSet::new(),
+        &upvals,
+    );
+    assert_eq!(stmts.len(), 1, "{:?}", stmts);
+}
+
+/// Hoisting a bare `local x` out of a loop body rewrites it to an assignment;
+/// it must become `x = nil` (the per-iteration reset), never an Assign with no
+/// values, which printed as the unparseable `x = ` (HouseCooldownUI `token2 = `).
+#[test]
+fn hoisted_bare_local_becomes_nil_assignment() {
+    let mut body = vec![Stat::Local {
+        names: vec!["token2".to_string()],
+        values: vec![],
+    }];
+    let set: std::collections::HashSet<String> = ["token2".to_string()].into_iter().collect();
+    super::super::rewrite_locals_to_assigns(&mut body, &set);
+    match &body[0] {
+        Stat::Assign { targets, values } => {
+            assert!(matches!(&targets[0], Expr::Name(n) if n == "token2"));
+            assert!(matches!(values.as_slice(), [Expr::Nil]), "{:?}", values);
+        }
+        other => panic!("expected an assignment, got {:?}", other),
+    }
 }

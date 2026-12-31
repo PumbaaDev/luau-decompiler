@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C6 — require(path) → result register name propagation.
 //!
 //! The dominant residual `v\d+` source in the post-C5 corpus was undeclared
@@ -28,10 +31,10 @@
 use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
 
-const OP_LOADK: u8     = 5;
+const OP_LOADK: u8 = 5;
 const OP_GETIMPORT: u8 = 12;
-const OP_CALL: u8      = 21;
-const OP_RETURN: u8    = 22;
+const OP_CALL: u8 = 21;
+const OP_RETURN: u8 = 22;
 
 fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
     let du = d as u16 as u32;
@@ -44,13 +47,23 @@ fn insn_abc(op: u8, a: u8, b: u8, c: u8) -> u32 {
 fn pack_import(ids: &[u32]) -> u32 {
     let count = (ids.len() as u32) & 0x3;
     let mut v = count << 30;
-    if !ids.is_empty() { v |= (ids[0] & 0x3FF) << 20; }
-    if ids.len() >= 2  { v |= (ids[1] & 0x3FF) << 10; }
-    if ids.len() >= 3  { v |=  ids[2] & 0x3FF;        }
+    if !ids.is_empty() {
+        v |= (ids[0] & 0x3FF) << 20;
+    }
+    if ids.len() >= 2 {
+        v |= (ids[1] & 0x3FF) << 10;
+    }
+    if ids.len() >= 3 {
+        v |= ids[2] & 0x3FF;
+    }
     v
 }
 
-fn make_proto(code: Vec<u32>, constants: Vec<Constant>, strings: Vec<String>) -> (Proto, Vec<String>) {
+fn make_proto(
+    code: Vec<u32>,
+    constants: Vec<Constant>,
+    strings: Vec<String>,
+) -> (Proto, Vec<String>) {
     let proto = Proto {
         max_stack_size: 16,
         num_params: 0,
@@ -95,11 +108,13 @@ fn c6_require_getimport_tail_names_result() {
     //   2: GETIMPORT R1, K[2]  AUX=import([3, 4])
     //   4: CALL R0, B=2 (1 arg), C=2 (1 result)
     //   5: RETURN R0, B=2 (1 val)
-    let require_import  = pack_import(&[1]);
-    let module_import   = pack_import(&[3, 4]);
+    let require_import = pack_import(&[1]);
+    let module_import = pack_import(&[3, 4]);
     let code = vec![
-        insn_ad(OP_GETIMPORT, 0, 0), require_import,
-        insn_ad(OP_GETIMPORT, 1, 2), module_import,
+        insn_ad(OP_GETIMPORT, 0, 0),
+        require_import,
+        insn_ad(OP_GETIMPORT, 1, 2),
+        module_import,
         insn_abc(OP_CALL, 0, 2, 2),
         insn_abc(OP_RETURN, 0, 2, 0),
     ];
@@ -110,17 +125,24 @@ fn c6_require_getimport_tail_names_result() {
         Constant::String("GameModules".into()),
         Constant::String("MyModule".into()),
     ];
-    let strings = vec![
-        "require".into(), "GameModules".into(), "MyModule".into(),
-    ];
+    let strings = vec!["require".into(), "GameModules".into(), "MyModule".into()];
     let (proto, strings) = make_proto(code, constants, strings);
     let out = decompile_single(proto, strings);
-    assert!(out.contains("MyModule"),
-        "expected require(...) result bound to `MyModule`, got:\n{}", out);
-    assert!(!out.contains("local v0"),
-        "result register should NOT fall back to v0:\n{}", out);
-    assert!(!out.contains("local call"),
-        "result register should NOT fall back to callN:\n{}", out);
+    assert!(
+        out.contains("MyModule"),
+        "expected require(...) result bound to `MyModule`, got:\n{}",
+        out
+    );
+    assert!(
+        !out.contains("local v0"),
+        "result register should NOT fall back to v0:\n{}",
+        out
+    );
+    assert!(
+        !out.contains("local call"),
+        "result register should NOT fall back to callN:\n{}",
+        out
+    );
 }
 
 // ─── Test 2: non-require CALL does NOT adopt require-naming ─────────────────
@@ -135,10 +157,12 @@ fn c6_non_require_call_unaffected() {
     // K[3] = "some"
     // K[4] = "Something"
     let print_import = pack_import(&[1]);
-    let path_import  = pack_import(&[3, 4]);
+    let path_import = pack_import(&[3, 4]);
     let code = vec![
-        insn_ad(OP_GETIMPORT, 0, 0), print_import,
-        insn_ad(OP_GETIMPORT, 1, 2), path_import,
+        insn_ad(OP_GETIMPORT, 0, 0),
+        print_import,
+        insn_ad(OP_GETIMPORT, 1, 2),
+        path_import,
         insn_abc(OP_CALL, 0, 2, 2),
         insn_abc(OP_RETURN, 0, 2, 0),
     ];
@@ -154,8 +178,11 @@ fn c6_non_require_call_unaffected() {
     let out = decompile_single(proto, strings);
     // "Something" appears on the RHS (inside the print call) but MUST NOT
     // appear as a local name on the left — check there's no "local Something".
-    assert!(!out.contains("local Something"),
-        "non-require CALL must not adopt require-name heuristic:\n{}", out);
+    assert!(
+        !out.contains("local Something"),
+        "non-require CALL must not adopt require-name heuristic:\n{}",
+        out
+    );
 }
 
 // ─── Test 3: require with LOADK-string arg (dynamic path) falls back ────────
@@ -167,8 +194,9 @@ fn c6_require_with_string_literal_arg_unnamed() {
     // an arbitrary string content.
     let require_import = pack_import(&[1]);
     let code = vec![
-        insn_ad(OP_GETIMPORT, 0, 0), require_import,
-        insn_ad(OP_LOADK, 1, 2),                  // R1 = K[2] = string
+        insn_ad(OP_GETIMPORT, 0, 0),
+        require_import,
+        insn_ad(OP_LOADK, 1, 2), // R1 = K[2] = string
         insn_abc(OP_CALL, 0, 2, 2),
         insn_abc(OP_RETURN, 0, 2, 0),
     ];
@@ -181,6 +209,9 @@ fn c6_require_with_string_literal_arg_unnamed() {
     let (proto, strings) = make_proto(code, constants, strings);
     let out = decompile_single(proto, strings);
     // Must not produce `local some.module.path = ...`
-    assert!(!out.contains("local some.module.path"),
-        "string-arg require must not name the local with dotted string:\n{}", out);
+    assert!(
+        !out.contains("local some.module.path"),
+        "string-arg require must not name the local with dotted string:\n{}",
+        out
+    );
 }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Semantic scan over a configurable set of local Lua/Luau roots.
 //!
 //! Reads every `.lua`/`.luau` file under the directories named in the
@@ -34,14 +37,20 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 24 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         match e.file_type() {
             Ok(t) if t.is_dir() => {
                 // Skip VCS and build trees: they hold no source of interest and
                 // can be enormous.
-                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
                 if name == ".git" || name == "node_modules" || name == "target" {
                     continue;
                 }
@@ -75,7 +84,7 @@ fn root_label(_p: &Path) -> &'static str {
 fn is_decompiler_output(src: &str) -> bool {
     src.lines()
         .take(6)
-        .any(|l| l.contains("Luau Decompiler v"))
+        .any(|l| l.contains("Luau Decompiler v") || l.contains("PumbaDecompiler"))
 }
 
 #[test]
@@ -196,9 +205,19 @@ fn scan_every_lua_file_on_this_machine() {
         eprintln!("         {}", summary);
     }
     eprintln!();
-    eprintln!("  WORST DECOMPILER OUTPUT (top 15 of {})", worst_generated.len());
+    eprintln!(
+        "  WORST DECOMPILER OUTPUT (top 15 of {})",
+        worst_generated.len()
+    );
     for (n, path) in worst_generated.iter().take(15) {
-        let short: String = path.chars().rev().take(72).collect::<String>().chars().rev().collect();
+        let short: String = path
+            .chars()
+            .rev()
+            .take(72)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         eprintln!("    {:>3}  ...{}", n, short);
     }
     eprintln!("================================================================");

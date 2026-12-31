@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase B0.52P5 — exhaustive per-opcode lifter coverage tests.
 //!
 //! One `#[test]` per canonical LuauOpcode (LOP_* enumerator) sourced
@@ -34,98 +37,98 @@ use crate::parser::types::{Chunk, Constant, Proto};
 // Opcode byte constants — mirror of `LuauOpcode as u8`.  Matches source of
 // truth: `Common/include/Luau/Bytecode.h` in the Luau repo.
 // ───────────────────────────────────────────────────────────────────────────
-const OP_NOP: u8           = 0;
-const OP_BREAK: u8         = 1;
-const OP_LOADNIL: u8       = 2;
-const OP_LOADB: u8         = 3;
-const OP_LOADN: u8         = 4;
-const OP_LOADK: u8         = 5;
-const OP_MOVE: u8          = 6;
-const OP_GETGLOBAL: u8     = 7;
-const OP_SETGLOBAL: u8     = 8;
-const OP_GETUPVAL: u8      = 9;
-const OP_SETUPVAL: u8      = 10;
-const OP_CLOSEUPVALS: u8   = 11;
-const OP_GETIMPORT: u8     = 12;
-const OP_GETTABLE: u8      = 13;
-const OP_SETTABLE: u8      = 14;
-const OP_GETTABLEKS: u8    = 15;
-const OP_SETTABLEKS: u8    = 16;
-const OP_GETTABLEN: u8     = 17;
-const OP_SETTABLEN: u8     = 18;
-const OP_NEWCLOSURE: u8    = 19;
-const OP_NAMECALL: u8      = 20;
-const OP_CALL: u8          = 21;
-const OP_RETURN: u8        = 22;
-const OP_JUMP: u8          = 23;
-const OP_JUMPBACK: u8      = 24;
-const OP_JUMPIF: u8        = 25;
-const OP_JUMPIFNOT: u8     = 26;
-const OP_JUMPIFEQ: u8      = 27;
-const OP_JUMPIFLE: u8      = 28;
-const OP_JUMPIFLT: u8      = 29;
-const OP_JUMPIFNOTEQ: u8   = 30;
-const OP_JUMPIFNOTLE: u8   = 31;
-const OP_JUMPIFNOTLT: u8   = 32;
-const OP_ADD: u8           = 33;
-const OP_SUB: u8           = 34;
-const OP_MUL: u8           = 35;
-const OP_DIV: u8           = 36;
-const OP_MOD: u8           = 37;
-const OP_POW: u8           = 38;
-const OP_ADDK: u8          = 39;
-const OP_SUBK: u8          = 40;
-const OP_MULK: u8          = 41;
-const OP_DIVK: u8          = 42;
-const OP_MODK: u8          = 43;
-const OP_POWK: u8          = 44;
-const OP_AND: u8           = 45;
-const OP_OR: u8            = 46;
-const OP_ANDK: u8          = 47;
-const OP_ORK: u8           = 48;
-const OP_CONCAT: u8        = 49;
-const OP_NOT: u8           = 50;
-const OP_MINUS: u8         = 51;
-const OP_LENGTH: u8        = 52;
-const OP_NEWTABLE: u8      = 53;
-const OP_DUPTABLE: u8      = 54;
-const OP_SETLIST: u8       = 55;
-const OP_FORNPREP: u8      = 56;
-const OP_FORNLOOP: u8      = 57;
-const OP_FORGPREP: u8      = 58;
-const OP_FORGLOOP: u8      = 59;
+const OP_NOP: u8 = 0;
+const OP_BREAK: u8 = 1;
+const OP_LOADNIL: u8 = 2;
+const OP_LOADB: u8 = 3;
+const OP_LOADN: u8 = 4;
+const OP_LOADK: u8 = 5;
+const OP_MOVE: u8 = 6;
+const OP_GETGLOBAL: u8 = 7;
+const OP_SETGLOBAL: u8 = 8;
+const OP_GETUPVAL: u8 = 9;
+const OP_SETUPVAL: u8 = 10;
+const OP_CLOSEUPVALS: u8 = 11;
+const OP_GETIMPORT: u8 = 12;
+const OP_GETTABLE: u8 = 13;
+const OP_SETTABLE: u8 = 14;
+const OP_GETTABLEKS: u8 = 15;
+const OP_SETTABLEKS: u8 = 16;
+const OP_GETTABLEN: u8 = 17;
+const OP_SETTABLEN: u8 = 18;
+const OP_NEWCLOSURE: u8 = 19;
+const OP_NAMECALL: u8 = 20;
+const OP_CALL: u8 = 21;
+const OP_RETURN: u8 = 22;
+const OP_JUMP: u8 = 23;
+const OP_JUMPBACK: u8 = 24;
+const OP_JUMPIF: u8 = 25;
+const OP_JUMPIFNOT: u8 = 26;
+const OP_JUMPIFEQ: u8 = 27;
+const OP_JUMPIFLE: u8 = 28;
+const OP_JUMPIFLT: u8 = 29;
+const OP_JUMPIFNOTEQ: u8 = 30;
+const OP_JUMPIFNOTLE: u8 = 31;
+const OP_JUMPIFNOTLT: u8 = 32;
+const OP_ADD: u8 = 33;
+const OP_SUB: u8 = 34;
+const OP_MUL: u8 = 35;
+const OP_DIV: u8 = 36;
+const OP_MOD: u8 = 37;
+const OP_POW: u8 = 38;
+const OP_ADDK: u8 = 39;
+const OP_SUBK: u8 = 40;
+const OP_MULK: u8 = 41;
+const OP_DIVK: u8 = 42;
+const OP_MODK: u8 = 43;
+const OP_POWK: u8 = 44;
+const OP_AND: u8 = 45;
+const OP_OR: u8 = 46;
+const OP_ANDK: u8 = 47;
+const OP_ORK: u8 = 48;
+const OP_CONCAT: u8 = 49;
+const OP_NOT: u8 = 50;
+const OP_MINUS: u8 = 51;
+const OP_LENGTH: u8 = 52;
+const OP_NEWTABLE: u8 = 53;
+const OP_DUPTABLE: u8 = 54;
+const OP_SETLIST: u8 = 55;
+const OP_FORNPREP: u8 = 56;
+const OP_FORNLOOP: u8 = 57;
+const OP_FORGPREP: u8 = 58;
+const OP_FORGLOOP: u8 = 59;
 const OP_FORGPREP_INEXT: u8 = 60;
-const OP_DEPRECATED61: u8  = 61; // was LOP_FORGLOOPINEXT
+const OP_DEPRECATED61: u8 = 61; // was LOP_FORGLOOPINEXT
 const OP_FORGPREP_NEXT: u8 = 62;
-const OP_NATIVECALL: u8    = 63;
-const OP_GETVARARGS: u8    = 64;
-const OP_DUPCLOSURE: u8    = 82;   // NOTE: enum order in bytecode.h differs from numeric value
-const OP_PREPVARARGS: u8   = 65;
-const OP_LOADKX: u8        = 66;
-const OP_JUMPX: u8         = 67;
-const OP_FASTCALL: u8      = 68;
-const OP_COVERAGE: u8      = 69;
-const OP_CAPTURE: u8       = 70;
-const OP_SUBRK: u8         = 71;
-const OP_DIVRK: u8         = 72;
-const OP_FASTCALL1: u8     = 73;
-const OP_FASTCALL2: u8     = 74;
-const OP_FASTCALL2K: u8    = 75;
-const OP_FASTCALL3: u8     = 83;
-const OP_JUMPXEQKNIL: u8   = 78;
-const OP_JUMPXEQKB: u8     = 79;
-const OP_JUMPXEQKN: u8     = 80;
-const OP_JUMPXEQKS: u8     = 81;
-const OP_IDIV: u8          = 76;
-const OP_IDIVK: u8         = 77;
+const OP_NATIVECALL: u8 = 63;
+const OP_GETVARARGS: u8 = 64;
+const OP_DUPCLOSURE: u8 = 82; // NOTE: enum order in bytecode.h differs from numeric value
+const OP_PREPVARARGS: u8 = 65;
+const OP_LOADKX: u8 = 66;
+const OP_JUMPX: u8 = 67;
+const OP_FASTCALL: u8 = 68;
+const OP_COVERAGE: u8 = 69;
+const OP_CAPTURE: u8 = 70;
+const OP_SUBRK: u8 = 71;
+const OP_DIVRK: u8 = 72;
+const OP_FASTCALL1: u8 = 73;
+const OP_FASTCALL2: u8 = 74;
+const OP_FASTCALL2K: u8 = 75;
+const OP_FASTCALL3: u8 = 83;
+const OP_JUMPXEQKNIL: u8 = 78;
+const OP_JUMPXEQKB: u8 = 79;
+const OP_JUMPXEQKN: u8 = 80;
+const OP_JUMPXEQKS: u8 = 81;
+const OP_IDIV: u8 = 76;
+const OP_IDIVK: u8 = 77;
 // Atom-based userdata field access (bytecode v9+) — these three opcodes are
 // present in Luau master but have no canonical u8 byte value in
 // `crates/luau-core/src/parser/opcodes.rs`.  For corpus-safety coverage we
 // pick bytes beyond the documented canonical range (84+) which the lifter
 // treats via the `Unknown` dispatch arm — the tests still verify the
 // graceful-fallback path.
-const OP_GETUDATAKS: u8    = 101;
-const OP_SETUDATAKS: u8    = 102;
+const OP_GETUDATAKS: u8 = 101;
+const OP_SETUDATAKS: u8 = 102;
 const OP_NAMECALLUDATA: u8 = 103;
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -250,10 +253,7 @@ fn assert_emits_something(chunk: &Chunk, label: &str) -> String {
 #[test]
 fn lop_nop_does_not_panic() {
     // NOP: a no-op that must be skipped without producing garbage.
-    let code = vec![
-        insn_abc(OP_NOP, 0, 0, 0),
-        insn_abc(OP_RETURN, 0, 1, 0),
-    ];
+    let code = vec![insn_abc(OP_NOP, 0, 0, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     // No-panic only: the lifter legitimately elides an empty vararg return.
     let _ = run_and_get_source(&chunk, "NOP");
@@ -262,24 +262,21 @@ fn lop_nop_does_not_panic() {
 #[test]
 fn lop_break_does_not_panic() {
     // BREAK: debugger break — must be tolerated by the lifter.
-    let code = vec![
-        insn_abc(OP_BREAK, 0, 0, 0),
-        insn_abc(OP_RETURN, 0, 1, 0),
-    ];
+    let code = vec![insn_abc(OP_BREAK, 0, 0, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let _ = run_and_get_source(&chunk, "BREAK");
 }
 
 #[test]
 fn lop_loadnil_emits_nil_literal() {
-    let code = vec![
-        insn_abc(OP_LOADNIL, 1, 0, 0),
-        insn_abc(OP_RETURN, 1, 2, 0),
-    ];
+    let code = vec![insn_abc(OP_LOADNIL, 1, 0, 0), insn_abc(OP_RETURN, 1, 2, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let out = assert_emits_something(&chunk, "LOADNIL");
-    assert!(out.contains("nil"),
-        "LOADNIL should emit a nil literal somewhere, got:\n{}", out);
+    assert!(
+        out.contains("nil"),
+        "LOADNIL should emit a nil literal somewhere, got:\n{}",
+        out
+    );
 }
 
 #[test]
@@ -290,32 +287,35 @@ fn lop_loadb_emits_boolean_literal() {
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let out = assert_emits_something(&chunk, "LOADB");
-    assert!(out.contains("true") || out.contains("false"),
-        "LOADB should emit a boolean literal, got:\n{}", out);
+    assert!(
+        out.contains("true") || out.contains("false"),
+        "LOADB should emit a boolean literal, got:\n{}",
+        out
+    );
 }
 
 #[test]
 fn lop_loadn_emits_numeric_literal() {
-    let code = vec![
-        insn_ad(OP_LOADN, 1, 42),
-        insn_abc(OP_RETURN, 1, 2, 0),
-    ];
+    let code = vec![insn_ad(OP_LOADN, 1, 42), insn_abc(OP_RETURN, 1, 2, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let out = assert_emits_something(&chunk, "LOADN");
-    assert!(out.contains("42"),
-        "LOADN should emit the numeric literal 42, got:\n{}", out);
+    assert!(
+        out.contains("42"),
+        "LOADN should emit the numeric literal 42, got:\n{}",
+        out
+    );
 }
 
 #[test]
 fn lop_loadk_reads_number_constant() {
-    let code = vec![
-        insn_ad(OP_LOADK, 1, 0),
-        insn_abc(OP_RETURN, 1, 2, 0),
-    ];
+    let code = vec![insn_ad(OP_LOADK, 1, 0), insn_abc(OP_RETURN, 1, 2, 0)];
     let chunk = make_chunk(make_proto(code, vec![Constant::Number(3.14)], 0));
     let out = assert_emits_something(&chunk, "LOADK");
-    assert!(out.contains("3.14") || out.contains("3"),
-        "LOADK should reference constant value, got:\n{}", out);
+    assert!(
+        out.contains("3.14") || out.contains("3"),
+        "LOADK should reference constant value, got:\n{}",
+        out
+    );
 }
 
 #[test]
@@ -336,7 +336,11 @@ fn lop_getglobal_does_not_panic() {
         0u32, // AUX = 0 → K0 = "print"
         insn_abc(OP_RETURN, 1, 2, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("print".to_string())], 0));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("print".to_string())],
+        0,
+    ));
     assert_emits_something(&chunk, "GETGLOBAL");
 }
 
@@ -348,16 +352,17 @@ fn lop_setglobal_does_not_panic() {
         0u32, // AUX = 0 → K0 = "myvar"
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("myvar".to_string())], 0));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("myvar".to_string())],
+        0,
+    ));
     assert_emits_something(&chunk, "SETGLOBAL");
 }
 
 #[test]
 fn lop_getupval_does_not_panic() {
-    let code = vec![
-        insn_abc(OP_GETUPVAL, 1, 0, 0),
-        insn_abc(OP_RETURN, 1, 2, 0),
-    ];
+    let code = vec![insn_abc(OP_GETUPVAL, 1, 0, 0), insn_abc(OP_RETURN, 1, 2, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     assert_emits_something(&chunk, "GETUPVAL");
 }
@@ -406,10 +411,7 @@ fn lop_getimport_does_not_panic() {
 
 #[test]
 fn lop_gettable_does_not_panic() {
-    let code = vec![
-        insn_abc(OP_GETTABLE, 2, 0, 1),
-        insn_abc(OP_RETURN, 2, 2, 0),
-    ];
+    let code = vec![insn_abc(OP_GETTABLE, 2, 0, 1), insn_abc(OP_RETURN, 2, 2, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 2));
     assert_emits_something(&chunk, "GETTABLE");
 }
@@ -484,11 +486,15 @@ fn lop_namecall_does_not_panic() {
     // NAMECALL + CALL pair: R1 = R0:method(); AUX = K0 name.
     let code = vec![
         insn_abc(OP_NAMECALL, 1, 0, 0),
-        0u32, // AUX = K0 = "method"
+        0u32,                       // AUX = K0 = "method"
         insn_abc(OP_CALL, 1, 2, 2), // call with 1 arg (self), 1 result
         insn_abc(OP_RETURN, 1, 2, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("method".to_string())], 1));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("method".to_string())],
+        1,
+    ));
     assert_emits_something(&chunk, "NAMECALL");
 }
 
@@ -500,29 +506,30 @@ fn lop_call_does_not_panic() {
         insn_abc(OP_CALL, 1, 1, 1), // 0 args, 0 results
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("print".to_string())], 0));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("print".to_string())],
+        0,
+    ));
     assert_emits_something(&chunk, "CALL");
 }
 
 #[test]
 fn lop_return_emits_return_keyword() {
-    let code = vec![
-        insn_ad(OP_LOADN, 1, 42),
-        insn_abc(OP_RETURN, 1, 2, 0),
-    ];
+    let code = vec![insn_ad(OP_LOADN, 1, 42), insn_abc(OP_RETURN, 1, 2, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let out = assert_emits_something(&chunk, "RETURN");
-    assert!(out.contains("return"),
-        "RETURN must emit a `return` keyword, got:\n{}", out);
+    assert!(
+        out.contains("return"),
+        "RETURN must emit a `return` keyword, got:\n{}",
+        out
+    );
 }
 
 #[test]
 fn lop_jump_does_not_panic() {
     // JUMP D=0 → fall through to next instruction.
-    let code = vec![
-        insn_ad(OP_JUMP, 0, 0),
-        insn_abc(OP_RETURN, 0, 1, 0),
-    ];
+    let code = vec![insn_ad(OP_JUMP, 0, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let _ = run_and_get_source(&chunk, "JUMP");
 }
@@ -727,13 +734,16 @@ fn lop_pow_emits_caret_operator() {
 fn lop_add_emits_plus_when_operand_is_param() {
     let code = vec![
         insn_ad(OP_LOADN, 1, 5),
-        insn_abc(OP_ADD, 2, 0, 1),    // R2 = R0 (param) + R1 (lit 5)
+        insn_abc(OP_ADD, 2, 0, 1), // R2 = R0 (param) + R1 (lit 5)
         insn_abc(OP_RETURN, 2, 2, 0),
     ];
     let chunk = make_chunk(make_proto(code, vec![], 1));
     let out = assert_emits_something(&chunk, "ADD(param)");
-    assert!(out.contains("+"),
-        "ADD with a param operand must emit `+` operator, got:\n{}", out);
+    assert!(
+        out.contains("+"),
+        "ADD with a param operand must emit `+` operator, got:\n{}",
+        out
+    );
 }
 
 // ── Arithmetic (register, constant) ────────────────────────────────────────
@@ -862,10 +872,14 @@ fn lop_concat_does_not_panic() {
         insn_abc(OP_CONCAT, 2, 0, 1),
         insn_abc(OP_RETURN, 2, 2, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![
-        Constant::String("foo".to_string()),
-        Constant::String("bar".to_string()),
-    ], 0));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![
+            Constant::String("foo".to_string()),
+            Constant::String("bar".to_string()),
+        ],
+        0,
+    ));
     assert_emits_something(&chunk, "CONCAT");
 }
 
@@ -893,10 +907,7 @@ fn lop_minus_does_not_panic() {
 
 #[test]
 fn lop_length_does_not_panic() {
-    let code = vec![
-        insn_abc(OP_LENGTH, 1, 0, 0),
-        insn_abc(OP_RETURN, 1, 2, 0),
-    ];
+    let code = vec![insn_abc(OP_LENGTH, 1, 0, 0), insn_abc(OP_RETURN, 1, 2, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 1));
     assert_emits_something(&chunk, "LENGTH");
 }
@@ -916,13 +927,13 @@ fn lop_newtable_does_not_panic() {
 
 #[test]
 fn lop_duptable_does_not_panic() {
-    let code = vec![
-        insn_ad(OP_DUPTABLE, 0, 0),
-        insn_abc(OP_RETURN, 0, 2, 0),
-    ];
+    let code = vec![insn_ad(OP_DUPTABLE, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)];
     let chunk = make_chunk(make_proto(
         code,
-        vec![Constant::Table(vec![(0i32, Some(1i32)), (2i32, Some(3i32))])],
+        vec![Constant::Table(vec![
+            (0i32, Some(1i32)),
+            (2i32, Some(3i32)),
+        ])],
         0,
     ));
     assert_emits_something(&chunk, "DUPTABLE");
@@ -951,11 +962,11 @@ fn lop_fornprep_and_fornloop_emit_numeric_for() {
     // Minimal numeric-for: for i = 1, 3 do end
     // R0=limit(3), R1=step(1), R2=i(init 1)
     let code = vec![
-        insn_ad(OP_LOADN, 0, 3),       // R0 = limit
-        insn_ad(OP_LOADN, 1, 1),       // R1 = step
-        insn_ad(OP_LOADN, 2, 1),       // R2 = i init
-        insn_ad(OP_FORNPREP, 0, 1),    // FORNPREP D=+1 → loop_pc=4+1=5
-        insn_ad(OP_FORNLOOP, 0, -1),   // FORNLOOP D=-1 → back to body (pc=5-1=4... minimal)
+        insn_ad(OP_LOADN, 0, 3),     // R0 = limit
+        insn_ad(OP_LOADN, 1, 1),     // R1 = step
+        insn_ad(OP_LOADN, 2, 1),     // R2 = i init
+        insn_ad(OP_FORNPREP, 0, 1),  // FORNPREP D=+1 → loop_pc=4+1=5
+        insn_ad(OP_FORNLOOP, 0, -1), // FORNLOOP D=-1 → back to body (pc=5-1=4... minimal)
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0));
@@ -1014,10 +1025,7 @@ fn lop_forgprep_inext_does_not_panic() {
 #[test]
 fn lop_deprecated61_does_not_panic() {
     // LOP__Deprecated (was LOP_FORGLOOPINEXT) — AD format, no AUX.
-    let code = vec![
-        insn_ad(OP_DEPRECATED61, 0, 0),
-        insn_abc(OP_RETURN, 0, 1, 0),
-    ];
+    let code = vec![insn_ad(OP_DEPRECATED61, 0, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let _ = run_and_get_source(&chunk, "Deprecated61");
 }
@@ -1053,7 +1061,7 @@ fn lop_nativecall_does_not_panic() {
 #[test]
 fn lop_getvarargs_does_not_panic() {
     let code = vec![
-        insn_abc(OP_GETVARARGS, 0, 2, 0),  // copy 1 vararg into R0
+        insn_abc(OP_GETVARARGS, 0, 2, 0), // copy 1 vararg into R0
         insn_abc(OP_RETURN, 0, 2, 0),
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0));
@@ -1063,15 +1071,8 @@ fn lop_getvarargs_does_not_panic() {
 #[test]
 fn lop_dupclosure_does_not_panic() {
     // DUPCLOSURE uses K0 = Closure(0) referencing child proto 1.
-    let code = vec![
-        insn_ad(OP_DUPCLOSURE, 0, 0),
-        insn_abc(OP_RETURN, 0, 2, 0),
-    ];
-    let chunk = make_chunk_with_child(make_proto(
-        code,
-        vec![Constant::Closure(1)],
-        0,
-    ));
+    let code = vec![insn_ad(OP_DUPCLOSURE, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)];
+    let chunk = make_chunk_with_child(make_proto(code, vec![Constant::Closure(1)], 0));
     assert_emits_something(&chunk, "DUPCLOSURE");
 }
 
@@ -1100,10 +1101,7 @@ fn lop_loadkx_does_not_panic() {
 #[test]
 fn lop_jumpx_does_not_panic() {
     // JUMPX E=0 → fall through to RETURN.
-    let code = vec![
-        insn_e(OP_JUMPX, 0),
-        insn_abc(OP_RETURN, 0, 1, 0),
-    ];
+    let code = vec![insn_e(OP_JUMPX, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     let _ = run_and_get_source(&chunk, "JUMPX");
 }
@@ -1116,7 +1114,7 @@ fn lop_fastcall_does_not_panic() {
     let code = vec![
         insn_abc(OP_FASTCALL, 2, 0, 2), // builtin=2 (math.abs), jump=+2
         insn_ad(OP_GETIMPORT, 0, 0),
-        0x4010_0000u32,                  // AUX: 1-part path id=0
+        0x4010_0000u32, // AUX: 1-part path id=0
         insn_abc(OP_CALL, 0, 1, 2),
         insn_abc(OP_RETURN, 0, 2, 0),
     ];
@@ -1134,10 +1132,7 @@ fn lop_fastcall_does_not_panic() {
 #[test]
 fn lop_coverage_does_not_panic() {
     // COVERAGE — pseudo-instruction with 24-bit hit count.
-    let code = vec![
-        insn_e(OP_COVERAGE, 0),
-        insn_abc(OP_RETURN, 0, 1, 0),
-    ];
+    let code = vec![insn_e(OP_COVERAGE, 0), insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto(code, vec![], 0));
     // COVERAGE is invisible in source — no-panic only.
     let _ = run_and_get_source(&chunk, "COVERAGE");
@@ -1205,7 +1200,7 @@ fn lop_fastcall1_does_not_panic() {
 fn lop_fastcall2_does_not_panic() {
     let code = vec![
         insn_abc(OP_FASTCALL2, 18, 0, 3), // math.max
-        1u32, // AUX = R1
+        1u32,                             // AUX = R1
         insn_ad(OP_GETIMPORT, 0, 0),
         0x4010_0000u32,
         insn_abc(OP_CALL, 0, 3, 2),
@@ -1311,7 +1306,11 @@ fn lop_jumpxeqks_does_not_panic() {
         0u32, // AUX: K0 index
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("hello".to_string())], 0));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("hello".to_string())],
+        0,
+    ));
     let _ = run_and_get_source(&chunk, "JUMPXEQKS");
 }
 
@@ -1353,7 +1352,11 @@ fn lop_getudataks_graceful_fallback() {
         0u32, // AUX
         insn_abc(OP_RETURN, 1, 2, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("field".to_string())], 1));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("field".to_string())],
+        1,
+    ));
     assert_emits_something(&chunk, "GETUDATAKS");
 }
 
@@ -1365,7 +1368,11 @@ fn lop_setudataks_graceful_fallback() {
         0u32, // AUX
         insn_abc(OP_RETURN, 0, 1, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("field".to_string())], 1));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("field".to_string())],
+        1,
+    ));
     // Since B0.69, opcode 102 is handled as RbxExt102 (OR-k), which silently
     // stores to R1 — a dead register here.  Empty output is valid (no panic).
     run_and_get_source(&chunk, "SETUDATAKS");
@@ -1379,7 +1386,11 @@ fn lop_namecall_udata_graceful_fallback() {
         insn_abc(OP_CALL, 1, 2, 2),
         insn_abc(OP_RETURN, 1, 2, 0),
     ];
-    let chunk = make_chunk(make_proto(code, vec![Constant::String("method".to_string())], 1));
+    let chunk = make_chunk(make_proto(
+        code,
+        vec![Constant::String("method".to_string())],
+        1,
+    ));
     assert_emits_something(&chunk, "NAMECALLUDATA");
 }
 
@@ -1393,26 +1404,96 @@ fn meta_opcode_count_covers_canonical_range() {
     // opcode range 0..=83 plus three v9 additions.  This test locks in the
     // count so accidental deletions are caught.
     let canonical: &[u8] = &[
-        OP_NOP, OP_BREAK, OP_LOADNIL, OP_LOADB, OP_LOADN, OP_LOADK, OP_MOVE,
-        OP_GETGLOBAL, OP_SETGLOBAL, OP_GETUPVAL, OP_SETUPVAL, OP_CLOSEUPVALS,
-        OP_GETIMPORT, OP_GETTABLE, OP_SETTABLE, OP_GETTABLEKS, OP_SETTABLEKS,
-        OP_GETTABLEN, OP_SETTABLEN, OP_NEWCLOSURE, OP_NAMECALL, OP_CALL,
-        OP_RETURN, OP_JUMP, OP_JUMPBACK, OP_JUMPIF, OP_JUMPIFNOT, OP_JUMPIFEQ,
-        OP_JUMPIFLE, OP_JUMPIFLT, OP_JUMPIFNOTEQ, OP_JUMPIFNOTLE,
-        OP_JUMPIFNOTLT, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_POW,
-        OP_ADDK, OP_SUBK, OP_MULK, OP_DIVK, OP_MODK, OP_POWK, OP_AND, OP_OR,
-        OP_ANDK, OP_ORK, OP_CONCAT, OP_NOT, OP_MINUS, OP_LENGTH, OP_NEWTABLE,
-        OP_DUPTABLE, OP_SETLIST, OP_FORNPREP, OP_FORNLOOP, OP_FORGPREP,
-        OP_FORGLOOP, OP_FORGPREP_INEXT, OP_DEPRECATED61, OP_FORGPREP_NEXT,
-        OP_NATIVECALL, OP_GETVARARGS, OP_DUPCLOSURE, OP_PREPVARARGS,
-        OP_LOADKX, OP_JUMPX, OP_FASTCALL, OP_COVERAGE, OP_CAPTURE, OP_SUBRK,
-        OP_DIVRK, OP_FASTCALL1, OP_FASTCALL2, OP_FASTCALL2K, OP_FASTCALL3,
-        OP_JUMPXEQKNIL, OP_JUMPXEQKB, OP_JUMPXEQKN, OP_JUMPXEQKS, OP_IDIV,
+        OP_NOP,
+        OP_BREAK,
+        OP_LOADNIL,
+        OP_LOADB,
+        OP_LOADN,
+        OP_LOADK,
+        OP_MOVE,
+        OP_GETGLOBAL,
+        OP_SETGLOBAL,
+        OP_GETUPVAL,
+        OP_SETUPVAL,
+        OP_CLOSEUPVALS,
+        OP_GETIMPORT,
+        OP_GETTABLE,
+        OP_SETTABLE,
+        OP_GETTABLEKS,
+        OP_SETTABLEKS,
+        OP_GETTABLEN,
+        OP_SETTABLEN,
+        OP_NEWCLOSURE,
+        OP_NAMECALL,
+        OP_CALL,
+        OP_RETURN,
+        OP_JUMP,
+        OP_JUMPBACK,
+        OP_JUMPIF,
+        OP_JUMPIFNOT,
+        OP_JUMPIFEQ,
+        OP_JUMPIFLE,
+        OP_JUMPIFLT,
+        OP_JUMPIFNOTEQ,
+        OP_JUMPIFNOTLE,
+        OP_JUMPIFNOTLT,
+        OP_ADD,
+        OP_SUB,
+        OP_MUL,
+        OP_DIV,
+        OP_MOD,
+        OP_POW,
+        OP_ADDK,
+        OP_SUBK,
+        OP_MULK,
+        OP_DIVK,
+        OP_MODK,
+        OP_POWK,
+        OP_AND,
+        OP_OR,
+        OP_ANDK,
+        OP_ORK,
+        OP_CONCAT,
+        OP_NOT,
+        OP_MINUS,
+        OP_LENGTH,
+        OP_NEWTABLE,
+        OP_DUPTABLE,
+        OP_SETLIST,
+        OP_FORNPREP,
+        OP_FORNLOOP,
+        OP_FORGPREP,
+        OP_FORGLOOP,
+        OP_FORGPREP_INEXT,
+        OP_DEPRECATED61,
+        OP_FORGPREP_NEXT,
+        OP_NATIVECALL,
+        OP_GETVARARGS,
+        OP_DUPCLOSURE,
+        OP_PREPVARARGS,
+        OP_LOADKX,
+        OP_JUMPX,
+        OP_FASTCALL,
+        OP_COVERAGE,
+        OP_CAPTURE,
+        OP_SUBRK,
+        OP_DIVRK,
+        OP_FASTCALL1,
+        OP_FASTCALL2,
+        OP_FASTCALL2K,
+        OP_FASTCALL3,
+        OP_JUMPXEQKNIL,
+        OP_JUMPXEQKB,
+        OP_JUMPXEQKN,
+        OP_JUMPXEQKS,
+        OP_IDIV,
         OP_IDIVK,
     ];
-    assert!(canonical.len() >= 81,
+    assert!(
+        canonical.len() >= 81,
         "expected at least 81 canonical opcode constants, got {}",
-        canonical.len());
+        canonical.len()
+    );
 }
 
 #[test]
@@ -1489,5 +1570,251 @@ fn getimport_valid_identifier_string_emits_name() {
     assert!(
         src.contains("myGlobal") && !src.contains("\"myGlobal\""),
         "valid identifier should emit as bare Name, got: {src}"
+    );
+}
+
+/// Shrine stopCutscene pc24/pc149 (31 Oct 2026): `JUMPXEQKB R0 NOT true` must
+/// stay an equality test against `true`, never collapse into truthiness
+/// (`if p then`), because a truthy non-boolean (a table, a number) takes the
+/// other branch in the real bytecode.
+#[test]
+fn jumpxeqkb_not_true_keeps_equality_against_true() {
+    // pc0 JUMPXEQKB R0 (jump if R0 ~= true) -> pc4
+    // pc1 AUX 0x8000_0001 (NOT flag | true)
+    // pc2 LOADN R1 1 ; pc3 RETURN R1 1 value
+    // pc4 LOADN R1 2 ; pc5 RETURN R1 1 value
+    let code = vec![
+        insn_ad(OP_JUMPXEQKB, 0, 3),
+        0x8000_0001u32,
+        insn_ad(OP_LOADN, 1, 1),
+        insn_abc(OP_RETURN, 1, 2, 0),
+        insn_ad(OP_LOADN, 1, 2),
+        insn_abc(OP_RETURN, 1, 2, 0),
+    ];
+    let src = decompile(&make_chunk(make_proto(code, vec![], 1)));
+    eprintln!("{src}");
+    assert!(
+        src.contains("== true") || src.contains("~= true"),
+        "boolean compare lost, emitted:\n{src}"
+    );
+}
+
+/// `if a or b then X() return end; u = 1` (31 Oct 2026, Shrine stopCutscene
+/// shape). The tail `u = 1; RETURN` ends the proto, so its RETURN was elided
+/// and the guarded tail fell through into `X()`, which must run only when the
+/// guard fails. Bytecode is the v6 compiler's output for that source.
+#[test]
+fn or_guard_tail_keeps_return_before_merge() {
+    let code = vec![
+        insn_ad(OP_JUMPIF, 0, 1),        // pc0 if a -> pc2
+        insn_ad(OP_JUMPIFNOT, 1, 4),     // pc1 if not b -> pc6
+        insn_abc(OP_GETGLOBAL, 2, 0, 0), // pc2 X
+        0u32,                            // pc3 AUX K0
+        insn_abc(OP_CALL, 2, 1, 1),      // pc4 X()
+        insn_abc(OP_RETURN, 0, 1, 0),    // pc5 return
+        insn_ad(OP_LOADN, 2, 1),         // pc6
+        insn_abc(OP_SETUPVAL, 2, 0, 0),  // pc7 u = 1
+        insn_abc(OP_RETURN, 0, 1, 0),    // pc8
+    ];
+    let src = decompile(&make_chunk(make_proto(
+        code,
+        vec![Constant::String("X".to_string())],
+        2,
+    )));
+    eprintln!("{src}");
+    let call = src
+        .find("X()")
+        .unwrap_or_else(|| panic!("call lost:\n{src}"));
+    let store = src
+        .find("= 1")
+        .unwrap_or_else(|| panic!("store lost:\n{src}"));
+    if store < call {
+        assert!(
+            src[store..call].contains("return"),
+            "guarded store falls through into X():\n{src}"
+        );
+    }
+}
+
+/// `if a or b or c or d or (e - 1) > 2 then X() return end; u = 1` (v6
+/// compiler output). Five links, the last with a SUBK preamble: GuardedTailIf
+/// used to stop at four pure links, and the fallback dropped `X()` on the
+/// `(e - 1) > 2` path (31 Oct 2026, Shrine stopCutscene shape).
+#[test]
+fn five_link_or_guard_with_arith_link_is_one_condition() {
+    let code = vec![
+        insn_ad(OP_JUMPIF, 0, 7),        // pc0 a -> pc8
+        insn_ad(OP_JUMPIF, 1, 6),        // pc1 b -> pc8
+        insn_ad(OP_JUMPIF, 2, 5),        // pc2 c -> pc8
+        insn_ad(OP_JUMPIF, 3, 4),        // pc3 d -> pc8
+        insn_abc(OP_SUBK, 5, 4, 0),      // pc4 R5 = e - 1
+        insn_ad(OP_LOADN, 6, 2),         // pc5
+        insn_ad(OP_JUMPIFNOTLT, 6, 5),   // pc6 if not (2 < R5) -> pc12
+        5u32,                            // pc7 AUX R5
+        insn_abc(OP_GETGLOBAL, 5, 0, 0), // pc8 X
+        1u32,                            // pc9 AUX K1
+        insn_abc(OP_CALL, 5, 1, 1),      // pc10 X()
+        insn_abc(OP_RETURN, 0, 1, 0),    // pc11
+        insn_ad(OP_LOADN, 5, 1),         // pc12
+        insn_abc(OP_SETUPVAL, 5, 0, 0),  // pc13 u = 1
+        insn_abc(OP_RETURN, 0, 1, 0),    // pc14
+    ];
+    let consts = vec![Constant::Number(1.0), Constant::String("X".to_string())];
+    let src = decompile(&make_chunk(make_proto(code, consts, 5)));
+    eprintln!("{src}");
+    assert!(
+        src.lines()
+            .any(|l| l.contains("arg1") && l.contains("arg4") && l.contains("arg5")),
+        "five links not merged into one condition:\n{src}"
+    );
+    let call = src
+        .find("X()")
+        .unwrap_or_else(|| panic!("call lost:\n{src}"));
+    let store = src
+        .find("= 1")
+        .unwrap_or_else(|| panic!("store lost:\n{src}"));
+    if store < call {
+        assert!(
+            src[store..call].contains("return"),
+            "store falls into X():\n{src}"
+        );
+    }
+}
+
+/// `if v52 or now - v51 < 5 then <message> return end` (v6 compiler build of
+/// StealAnEgg PetList `requestEquipBest`, 31 Oct 2026). Once arithmetic counted
+/// as a pure guard op, the chain matcher emitted one `if` per link and repeated
+/// the body; the repeated copy lost its `local Color` (a global write).
+#[test]
+fn or_guard_with_arith_link_lifts_body_once() {
+    const PETLIST: &[u8] = include_bytes!("fixtures/orguard_arith_link_petlist.luac");
+    let src = crate::decompile(PETLIST).expect("decompiles");
+    // Counts the body, not the callee text. Since 1 Nov 2026 the callee is
+    // `local Bottom = M.Bottom` ahead of `local Color = Color3.fromRGB(..)`:
+    // the bytecode reads M.Bottom BEFORE that call, so inlining it after the
+    // call reordered a table read past a call. `M.Bottom(` no longer appears.
+    assert_eq!(
+        src.matches("Message = \"wait\"").count(),
+        1,
+        "body lifted more than once:
+{src}"
+    );
+    assert!(
+        src.contains("if v0 or getservertimenow - v1 < 5 then"),
+        "links not merged into one condition:
+{src}"
+    );
+    assert!(
+        src.contains("local Color = "),
+        "body lost its local:
+{src}"
+    );
+}
+
+/// `if o then if a or b then X() return end; u = 1 return end; Y()` (v6
+/// compiler output). The OR chain sits inside an `if` arm, which is lifted by
+/// the run structurer, not the top-level one; the flat lift kept only `b` and
+/// dropped `a` (31 Oct 2026, Shrine stopCutscene lost four of five links).
+#[test]
+fn or_guard_tail_inside_if_arm_keeps_every_link() {
+    let code = vec![
+        insn_ad(OP_JUMPIFNOT, 0, 9),     // pc0 if not o -> pc10
+        insn_ad(OP_JUMPIF, 1, 1),        // pc1 a -> pc3
+        insn_ad(OP_JUMPIFNOT, 2, 4),     // pc2 not b -> pc7
+        insn_abc(OP_GETGLOBAL, 3, 0, 0), // pc3 X
+        0u32,                            // pc4 AUX K0
+        insn_abc(OP_CALL, 3, 1, 1),      // pc5 X()
+        insn_abc(OP_RETURN, 0, 1, 0),    // pc6
+        insn_ad(OP_LOADN, 3, 1),         // pc7
+        insn_abc(OP_SETUPVAL, 3, 0, 0),  // pc8 u = 1
+        insn_abc(OP_RETURN, 0, 1, 0),    // pc9
+        insn_abc(OP_GETGLOBAL, 3, 0, 0), // pc10 Y
+        1u32,                            // pc11 AUX K1
+        insn_abc(OP_CALL, 3, 1, 1),      // pc12 Y()
+        insn_abc(OP_RETURN, 0, 1, 0),    // pc13
+    ];
+    let consts = vec![
+        Constant::String("X".to_string()),
+        Constant::String("Y".to_string()),
+    ];
+    let src = decompile(&make_chunk(make_proto(code, consts, 3)));
+    eprintln!("{src}");
+    assert!(
+        src.lines()
+            .any(|l| l.contains("arg2") && l.contains("arg3")),
+        "an OR link was dropped:\n{src}"
+    );
+    let call = src
+        .find("X()")
+        .unwrap_or_else(|| panic!("call lost:\n{src}"));
+    let store = src
+        .find("= 1")
+        .unwrap_or_else(|| panic!("store lost:\n{src}"));
+    if store < call {
+        assert!(
+            src[store..call].contains("return"),
+            "store falls into X():\n{src}"
+        );
+    }
+}
+
+/// `if o then o.x = 1; if a or b then X() return end; u = 1 return end; Y()`
+/// (v6 compiler output, scratchpad `orc/n1.lua`). The entry link's preamble
+/// writes a field, so the guarded-tail matcher refused the chain and the flat
+/// lift kept only `b`: `a` vanished (31 Oct 2026).
+#[test]
+fn or_guard_with_impure_entry_keeps_every_link() {
+    const N1: &[u8] = include_bytes!("fixtures/orguard_impure_entry.luac");
+    let src = crate::decompile(N1).expect("decompiles");
+    assert!(src.contains("self.x = 1"), "entry statement lost:\n{src}");
+    assert!(
+        src.contains("if not arg2 and not arg3 then") || src.contains("if arg2 or arg3 then"),
+        "first link dropped:\n{src}"
+    );
+    assert_eq!(
+        src.matches("X()").count(),
+        1,
+        "body lifted more than once:\n{src}"
+    );
+}
+
+/// `return a.Phase == "Town" and b ~= nil and b.Parent == c and d ~= nil and
+/// d.Phase == "Active"` (v6 -O2, scratchpad `tec/t1.lua`, the shape of
+/// TrainEventController canVacuum). The 5-path value join fell to the statement
+/// ladder, which hoisted `local Parent = b.Parent` above `b ~= nil`: a nil index
+/// crash whenever `b` is nil (1 Nov 2026).
+#[test]
+fn and_chain_boolean_value_join_keeps_index_behind_its_nil_check() {
+    const T1: &[u8] = include_bytes!("fixtures/valuejoin_and_chain_canvacuum.luac");
+    let src = crate::decompile(T1).expect("decompiles");
+    assert!(
+        src.contains(
+            "return v2.Phase == \"Town\" and v3 ~= nil and v3.Parent == LocalPlayer.Character and v4 ~= nil and v4.Phase == \"Active\""
+        ),
+        "and-chain not folded:\n{src}"
+    );
+    assert!(
+        !src.contains("local Parent = v3.Parent"),
+        "index hoisted above its guard:\n{src}"
+    );
+}
+
+/// `local center = viewport * 0.5 ... if maxX < 3 or maxY < 3 then return
+/// center, dir end ... if dir.X > 0 then t = math.min(t, (maxX - center.X) /
+/// dir.X) end; return center + dir * t` (v6, scratchpad `ct/p2.lua`, the shape
+/// of BloxFruits CompassTracker Projection). The `if` arm only READS `center`
+/// but bound it to an arm-scoped name; the join carried that name out and the
+/// final return read an undeclared `v2` (1 Nov 2026).
+#[test]
+fn register_an_arm_only_reads_keeps_its_value_after_the_join() {
+    const P2: &[u8] = include_bytes!("fixtures/arm_read_only_reg_keeps_value.luac");
+    let src = crate::decompile(P2).expect("decompiles");
+    assert!(
+        !src.contains("local v2\n") && !src.contains("v2 +"),
+        "undeclared name leaked:\n{src}"
+    );
+    assert!(
+        src.contains("arg2 * 0.5 + v3 * huge"),
+        "center lost after the join:\n{src}"
     );
 }

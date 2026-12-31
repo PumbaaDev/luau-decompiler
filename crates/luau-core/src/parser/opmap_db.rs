@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! A database of opcode permutations that were *measured* rather than guessed,
 //! and the lookup that decides whether one of them applies to a given chunk.
 //!
@@ -441,9 +444,7 @@ impl OpmapDb {
                 entry.id
             );
         }
-        if entry.provenance.method.trim().is_empty()
-            || entry.provenance.method == "unspecified"
-        {
+        if entry.provenance.method.trim().is_empty() || entry.provenance.method == "unspecified" {
             anyhow::bail!(
                 "entry \"{}\" has no provenance.method - every entry must say how it was \
                  produced",
@@ -460,7 +461,10 @@ impl OpmapDb {
         }
         if let Some(pos) = self.entries.iter().position(|e| e.id == entry.id) {
             if !force {
-                anyhow::bail!("entry \"{}\" already exists (pass --force to replace)", entry.id);
+                anyhow::bail!(
+                    "entry \"{}\" already exists (pass --force to replace)",
+                    entry.id
+                );
             }
             self.entries[pos] = entry;
         } else {
@@ -508,7 +512,13 @@ impl OpmapDb {
             // This only admits the entry as a CANDIDATE. Tier-A anchor
             // conflicts, the anchor-agreement floor and `walk_verify` all still
             // run below and reject a map that does not fit.
+            //
+            // The anchor tally runs BEFORE this skip so the "best anchor
+            // agreement" in the no-candidates message describes the real
+            // closest entry instead of reading 0 for every older-version one.
+            let (agree, _conflict) = fp.anchor_agreements(&e.map);
             if e.bytecode_version < chunk.version {
+                best_anchor_agree = best_anchor_agree.max(agree);
                 continue;
             }
             if fp.tier_a_conflicts(&e.map) > 0 {
@@ -520,7 +530,6 @@ impl OpmapDb {
             // reliable. Rejecting on those would reject the right answer.
             // Agreement is what carries information: two unrelated builds
             // colliding on one costs about 1 in 256.
-            let (agree, _conflict) = fp.anchor_agreements(&e.map);
             best_anchor_agree = best_anchor_agree.max(agree);
             if agree < DB_MIN_ANCHOR_AGREE {
                 continue;
@@ -568,9 +577,31 @@ impl OpmapDb {
         // future rather than deleted.
         let sole_measured = fitted.len() == 1 && fitted[0].0.provenance.is_measured();
 
+        // A foreign-shuffle rival that only COINCIDENTALLY walks a tiny chunk is
+        // not a genuine alternative build. When the closest-bytecode-version
+        // entry is unique and measured, it is the right build and there is
+        // nothing for the discrimination floors to separate it from -- refusing
+        // it just forces a detector guess. Adding the v12 entry made small v9
+        // chunks stop being `sole_measured` (both entries walk them), which is
+        // exactly what regressed v9 1323 -> 1322 (rc_0098: the correct v9 map was
+        // refused on 2-byte corroboration, so an upvalue read became an undefined
+        // vN). Treat the unique closest-version measured entry as sole here too.
+        let min_vdist = fitted
+            .iter()
+            .map(|(e, _)| e.bytecode_version.saturating_sub(chunk.version))
+            .min()
+            .unwrap_or(u8::MAX);
+        let closest_measured: Vec<&(&DbEntry, usize)> = fitted
+            .iter()
+            .filter(|(e, _)| e.bytecode_version.saturating_sub(chunk.version) == min_vdist)
+            .collect();
+        let sole_at_version =
+            closest_measured.len() == 1 && closest_measured[0].0.provenance.is_measured();
+        let sole = sole_measured || sole_at_version;
+
         // Gate 3: enough of the chunk to be worth being exact about.
         let present = fitted.iter().map(|(_, p)| *p).max().unwrap_or(0);
-        if !sole_measured && present < DB_MIN_PRESENT_BYTES {
+        if !sole && present < DB_MIN_PRESENT_BYTES {
             return DbLookup::TooLittleEvidence {
                 present_bytes: present,
             };
@@ -596,17 +627,13 @@ impl OpmapDb {
             })
             .collect();
         // Closest bytecode version first, then higher corroboration, then id.
-        scored.sort_by(|a, b| {
-            a.3.cmp(&b.3)
-                .then(b.1.cmp(&a.1))
-                .then(a.0.id.cmp(&b.0.id))
-        });
+        scored.sort_by(|a, b| a.3.cmp(&b.3).then(b.1.cmp(&a.1)).then(a.0.id.cmp(&b.0.id)));
 
         let (best, best_score, best_agree, best_vdist) = scored[0];
         // Same reasoning as Gate 3: corroboration ranks rival entries, and a
         // sole measured entry that already walks cleanly has no rival to be
         // ranked against. A small chunk simply cannot corroborate much.
-        if !sole_measured && best_agree < DB_MIN_CORROBORATION {
+        if !sole && best_agree < DB_MIN_CORROBORATION {
             return DbLookup::LowConfidence {
                 best_id: best.id.clone(),
                 agreements: best_agree,
@@ -737,7 +764,9 @@ fn parse_entry(raw: &serde_json::Value) -> Result<DbEntry, String> {
     let mut map = [255u8; 256];
     let mut pinned = 0usize;
     for (k, v) in mappings {
-        let Some(byte) = parse_hex_byte(k) else { continue };
+        let Some(byte) = parse_hex_byte(k) else {
+            continue;
+        };
         let Some(name) = v.as_str() else { continue };
         let Some(internal) = opcode_name_to_byte(name) else {
             continue;
@@ -794,12 +823,12 @@ fn entry_json(e: &DbEntry) -> serde_json::Value {
 
     let mut out = serde_json::Map::new();
     out.insert("id".into(), serde_json::Value::String(e.id.clone()));
-    out.insert("bytecode_version".into(), serde_json::json!(e.bytecode_version));
+    out.insert(
+        "bytecode_version".into(),
+        serde_json::json!(e.bytecode_version),
+    );
     if let Some(ref label) = e.build_label {
-        out.insert(
-            "build".into(),
-            serde_json::json!({ "label": label }),
-        );
+        out.insert("build".into(), serde_json::json!({ "label": label }));
     }
     out.insert("provenance".into(), serde_json::Value::Object(prov));
     out.insert(
@@ -849,10 +878,7 @@ pub fn entry_from_probe_report(
         anyhow::bail!("probe report has no id and none was supplied");
     }
     if let Some(label) = build_label {
-        wrapped.insert(
-            "build".into(),
-            serde_json::json!({ "label": label }),
-        );
+        wrapped.insert("build".into(), serde_json::json!({ "label": label }));
     }
     parse_entry(&serde_json::Value::Object(wrapped)).map_err(|e| anyhow::anyhow!(e))
 }
@@ -941,7 +967,10 @@ mod tests {
         assert!(warnings.is_empty(), "{:?}", warnings);
         assert_eq!(once, reparsed.to_json());
         assert_eq!(reparsed.entries.len(), 2);
-        assert_eq!(reparsed.get("build_a").unwrap().map, fx::exact_map(fx::perm_a));
+        assert_eq!(
+            reparsed.get("build_a").unwrap().map,
+            fx::exact_map(fx::perm_a)
+        );
     }
 
     #[test]
@@ -989,7 +1018,8 @@ mod tests {
         let mut d = OpmapDb::default();
         d.insert(entry_with("x", fx::perm_a), false).unwrap();
         assert!(d.insert(entry_with("x", fx::perm_b), false).is_err());
-        d.insert(entry_with("x", fx::perm_b), true).expect("force replaces");
+        d.insert(entry_with("x", fx::perm_b), true)
+            .expect("force replaces");
         assert_eq!(d.entries.len(), 1);
         assert_eq!(d.get("x").unwrap().map, fx::exact_map(fx::perm_b));
     }
@@ -1000,7 +1030,11 @@ mod tests {
         e.provenance = Provenance::default();
         e.semantics = UnarySemantics::default();
         let mut d = OpmapDb::default();
-        assert!(d.insert(e, false).unwrap_err().to_string().contains("provenance"));
+        assert!(d
+            .insert(e, false)
+            .unwrap_err()
+            .to_string()
+            .contains("provenance"));
     }
 
     /// The one gate that protects the lifter change: unary semantics may only
@@ -1074,7 +1108,10 @@ mod tests {
     #[test]
     fn an_empty_database_changes_nothing() {
         let d = OpmapDb::default();
-        assert!(matches!(d.lookup(&build_chunk(fx::perm_a)), DbLookup::NoDatabase));
+        assert!(matches!(
+            d.lookup(&build_chunk(fx::perm_a)),
+            DbLookup::NoDatabase
+        ));
     }
 
     #[test]
@@ -1097,7 +1134,11 @@ mod tests {
         e.bytecode_version = 5;
         let d = db(vec![e]);
         let r = d.lookup(&build_chunk(fx::perm_a));
-        assert!(matches!(r, DbLookup::NoCandidates { .. }), "{}", r.describe());
+        assert!(
+            matches!(r, DbLookup::NoCandidates { .. }),
+            "{}",
+            r.describe()
+        );
     }
 
     #[test]
@@ -1160,7 +1201,9 @@ mod tests {
             .to_string();
         assert!(err.contains("cannot decode"), "{}", err);
         assert!(d.lookup_by_id(&build_chunk(fx::perm_a), "build_a").is_ok());
-        assert!(d.lookup_by_id(&build_chunk(fx::perm_a), "nonexistent").is_err());
+        assert!(d
+            .lookup_by_id(&build_chunk(fx::perm_a), "nonexistent")
+            .is_err());
     }
 
     /// A hit must carry the entry's semantics through unchanged, because that
@@ -1189,9 +1232,14 @@ mod tests {
         let outcomes = [
             DbLookup::NoDatabase,
             DbLookup::NotShuffled,
-            DbLookup::NoCandidates { best_anchor_agree: 2 },
+            DbLookup::NoCandidates {
+                best_anchor_agree: 2,
+            },
             DbLookup::TooLittleEvidence { present_bytes: 3 },
-            DbLookup::LowConfidence { best_id: "x".into(), agreements: 1 },
+            DbLookup::LowConfidence {
+                best_id: "x".into(),
+                agreements: 1,
+            },
             DbLookup::AllFailedWalk {
                 candidates: vec![("x".into(), WalkVerdict::OverranProto { proto: 0 })],
             },
@@ -1276,6 +1324,9 @@ mod tests {
         let text = describe_entry(&e);
         assert!(text.contains("id                shown"));
         assert!(text.contains("RETURN"));
-        assert!(text.contains("MOVE"), "unpinned list should still name MOVE");
+        assert!(
+            text.contains("MOVE"),
+            "unpinned list should still name MOVE"
+        );
     }
 }

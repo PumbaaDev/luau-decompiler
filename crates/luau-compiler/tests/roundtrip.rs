@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase 1 integration tests: compile each fixture, run the protected output
 //! through the bundled `luau` interpreter, and verify the stdout matches the
 //! same fixture run directly. Requires `tools/luau/luau.exe` (downloaded from

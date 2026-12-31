@@ -3,7 +3,7 @@
 --
 -- `DispatchProbe` and `GuardProbe` are a few hundred bytes each, and a change
 -- that made both perfect (2/9 -> 9/9 and 6/13 -> 13/13) simultaneously
--- collapsed a corpus module from 1,588 lines to 73, calls 230 -> 40 - the
+-- collapsed `rc_0043_GlovesShop` from 1,588 lines to 73, calls 230 -> 40 - the
 -- whole module body gone. Small probes cannot see that.
 --
 -- This mirrors the shape that collapsed: a module with top-level constant

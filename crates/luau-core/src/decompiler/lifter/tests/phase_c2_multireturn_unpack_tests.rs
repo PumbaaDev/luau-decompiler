@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C2 tests: `fold_multireturn_unpack`.
 //!
 //! Pattern folded:
@@ -14,7 +17,9 @@
 use crate::ast::{Expr, Stat};
 use crate::decompiler::lifter::post_passes::fold_multireturn_unpack;
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
 
 fn field(base: &str, f: &str) -> Expr {
     Expr::Field {
@@ -56,7 +61,12 @@ fn c2_basic_three_result_fold() {
         },
     ];
     fold_multireturn_unpack(&mut stmts);
-    assert_eq!(stmts.len(), 1, "expected single folded Assign, got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        1,
+        "expected single folded Assign, got {:?}",
+        stmts
+    );
     match &stmts[0] {
         Stat::Assign { targets, values } => {
             assert_eq!(targets.len(), 3, "expected 3 LHS targets");
@@ -71,8 +81,11 @@ fn c2_basic_three_result_fold() {
                     other => panic!("expected Field target at idx {}, got {:?}", i, other),
                 }
             }
-            assert!(matches!(&values[0], Expr::Call { .. }),
-                "expected Call as sole value, got {:?}", values[0]);
+            assert!(
+                matches!(&values[0], Expr::Call { .. }),
+                "expected Call as sole value, got {:?}",
+                values[0]
+            );
         }
         other => panic!("expected Assign, got {:?}", other),
     }
@@ -100,9 +113,15 @@ fn c2_different_order_must_not_fold() {
     ];
     let before = stmts.clone();
     fold_multireturn_unpack(&mut stmts);
-    assert_eq!(stmts.len(), before.len(), "out-of-order pattern must not fold");
-    assert!(matches!(&stmts[0], Stat::Local { .. }),
-        "Local should be preserved when order mismatches");
+    assert_eq!(
+        stmts.len(),
+        before.len(),
+        "out-of-order pattern must not fold"
+    );
+    assert!(
+        matches!(&stmts[0], Stat::Local { .. }),
+        "Local should be preserved when order mismatches"
+    );
     assert!(matches!(&stmts[1], Stat::Assign { .. }));
     assert!(matches!(&stmts[2], Stat::Assign { .. }));
 }
@@ -134,8 +153,14 @@ fn c2_temp_used_twice_must_not_fold() {
     ];
     let len_before = stmts.len();
     fold_multireturn_unpack(&mut stmts);
-    assert_eq!(stmts.len(), len_before,
-        "temp used twice must prevent fold; got {:?}", stmts);
-    assert!(matches!(&stmts[0], Stat::Local { .. }),
-        "Local should be preserved when a temp has >1 read");
+    assert_eq!(
+        stmts.len(),
+        len_before,
+        "temp used twice must prevent fold; got {:?}",
+        stmts
+    );
+    assert!(
+        matches!(&stmts[0], Stat::Local { .. }),
+        "Local should be preserved when a temp has >1 read"
+    );
 }

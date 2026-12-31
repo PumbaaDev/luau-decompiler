@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C2 pass #5 — method-notation conversion.
 //!
 //! Tests for `convert_dot_to_method_function`: rewrite

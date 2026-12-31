@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! A register the premateralizer PINNED across if/else arm spans must have
 //! EVERY arm write emitted as an assignment to the pinned binding — including
 //! writes from handlers that park into the register file directly (GETUPVAL /
 //! LOADNIL / GETGLOBAL) instead of routing through `store_complex`.
 //!
 //! Found via the round-2 census of the 117 remaining defects (110 of them are
-//! this umbrella). Bytecode exhibit (a corpus module),
+//! this umbrella). Bytecode exhibit `538_ReplicatedStorage_LocalFX_RingPulse`,
 //! child proto 0 "OnUpdate":
 //!
 //! ```text
@@ -25,7 +28,7 @@
 //! (hoisted by free_var_decls, flagged `declared_never_assigned`).
 //!
 //! The one existing rescue — the empty-arm phi reconstruction — deliberately
-//! bails when either arm emits ANY statement, which is exactly the census-exhibit
+//! bails when either arm emits ANY statement, which is exactly the RingPulse
 //! shape (the arms also rewrite the parameter through `store_complex`, which
 //! emits). These tests pin the statement-bearing shape; the phi-path and
 //! straight-line shapes are locked as behavioral guards.
@@ -86,8 +89,8 @@ fn proto(code: Vec<u32>, constants: Vec<Constant>, num_upvalues: u8, name: &str)
 /// a diamond where EACH arm both (a) rewrites the parameter through
 /// `store_complex` — so the arm emits a statement and the empty-arm phi
 /// rescue cannot fire — and (b) writes the seed through a direct-park handler
-/// (the write under test). R1 is read after the join. This is the census
-/// exhibit child in miniature.
+/// (the write under test). R1 is read after the join. This is the RingPulse
+/// child in miniature.
 ///
 /// ```text
 /// child (params=1: R0; 2 upvalues):
@@ -170,7 +173,9 @@ fn assign_lines(out: &str) -> Vec<&str> {
 fn binding_carrying_both(out: &str, then_rhs: &str, else_rhs: &str) -> Option<String> {
     let lines = assign_lines(out);
     for l in &lines {
-        let Some((lhs, rhs)) = l.split_once(" = ") else { continue };
+        let Some((lhs, rhs)) = l.split_once(" = ") else {
+            continue;
+        };
         if rhs.trim() != then_rhs || lhs.contains(' ') || lhs.starts_with("local") {
             continue;
         }

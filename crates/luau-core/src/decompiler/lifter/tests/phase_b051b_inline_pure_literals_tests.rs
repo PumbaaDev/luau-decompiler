@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -23,32 +26,55 @@
 //!  11. GETIMPORT-style Field-of-Name (game.Players) covered by B0.45A still
 //!  12. Reassignment kept and reads after it untouched
 
-use super::super::{inline_pure_literals, inline_single_use_temps,
-    is_inlinable_literal, stmt_writes_name_recursive};
+use super::super::{
+    inline_pure_literals, inline_single_use_temps, is_inlinable_literal, stmt_writes_name_recursive,
+};
 use crate::ast::{BinOp, Expr, Stat};
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
-fn num(n: f64) -> Expr { Expr::Number(n) }
-fn string(s: &str) -> Expr { Expr::String(s.to_string()) }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
+fn num(n: f64) -> Expr {
+    Expr::Number(n)
+}
+fn string(s: &str) -> Expr {
+    Expr::String(s.to_string())
+}
 
 fn local(n: &str, e: Expr) -> Stat {
-    Stat::Local { names: vec![n.to_string()], values: vec![e] }
+    Stat::Local {
+        names: vec![n.to_string()],
+        values: vec![e],
+    }
 }
 
 fn assign_name(n: &str, e: Expr) -> Stat {
-    Stat::Assign { targets: vec![Expr::Name(n.to_string())], values: vec![e] }
+    Stat::Assign {
+        targets: vec![Expr::Name(n.to_string())],
+        values: vec![e],
+    }
 }
 
 fn call(func: Expr, args: Vec<Expr>) -> Expr {
-    Expr::Call { func: Box::new(func), args }
+    Expr::Call {
+        func: Box::new(func),
+        args,
+    }
 }
 
 fn methodcall(obj: Expr, m: &str, args: Vec<Expr>) -> Expr {
-    Expr::MethodCall { object: Box::new(obj), method: m.to_string(), args }
+    Expr::MethodCall {
+        object: Box::new(obj),
+        method: m.to_string(),
+        args,
+    }
 }
 
 fn field(obj: Expr, f: &str) -> Expr {
-    Expr::Field { object: Box::new(obj), field: f.to_string() }
+    Expr::Field {
+        object: Box::new(obj),
+        field: f.to_string(),
+    }
 }
 
 fn ret(values: Vec<Expr>) -> Stat {
@@ -76,8 +102,14 @@ fn b051b_is_inlinable_literal_classifies_correctly() {
 #[test]
 fn b051b_stmt_writes_name_recursive_finds_local_and_assign() {
     assert!(stmt_writes_name_recursive(&local("v3", num(1.0)), "v3"));
-    assert!(stmt_writes_name_recursive(&assign_name("v3", num(1.0)), "v3"));
-    assert!(!stmt_writes_name_recursive(&assign_name("other", num(1.0)), "v3"));
+    assert!(stmt_writes_name_recursive(
+        &assign_name("v3", num(1.0)),
+        "v3"
+    ));
+    assert!(!stmt_writes_name_recursive(
+        &assign_name("other", num(1.0)),
+        "v3"
+    ));
 }
 
 #[test]
@@ -111,8 +143,11 @@ fn b051b_loadk_string_arg_inlined_into_method_call() {
         Stat::ExprStat(Expr::MethodCall { args, method, .. }) => {
             assert_eq!(method, "GetService");
             assert_eq!(args.len(), 1);
-            assert!(matches!(&args[0], Expr::String(s) if s == "Players"),
-                "expected GetService(\"Players\"); got {:?}", args[0]);
+            assert!(
+                matches!(&args[0], Expr::String(s) if s == "Players"),
+                "expected GetService(\"Players\"); got {:?}",
+                args[0]
+            );
         }
         other => panic!("expected ExprStat(MethodCall); got {:?}", other),
     }
@@ -132,19 +167,34 @@ fn b051b_loadk_string_arg_inlined_into_multiple_method_calls() {
     let mut stmts = vec![
         local("v3", string("UserInputService")),
         Stat::ExprStat(methodcall(name("game"), "GetService", vec![name("v3")])),
-        Stat::ExprStat(methodcall(name("workspace"), "GetService", vec![name("v3")])),
-        Stat::ExprStat(methodcall(name("somewhere"), "GetService", vec![name("v3")])),
+        Stat::ExprStat(methodcall(
+            name("workspace"),
+            "GetService",
+            vec![name("v3")],
+        )),
+        Stat::ExprStat(methodcall(
+            name("somewhere"),
+            "GetService",
+            vec![name("v3")],
+        )),
     ];
     inline_pure_literals(&mut stmts);
     // v3 declaration should be gone since all reads were inlined
     // and there's no future reassignment.
-    assert_eq!(stmts.len(), 3,
-        "expected 3 stmts (decl removed); got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        3,
+        "expected 3 stmts (decl removed); got {:?}",
+        stmts
+    );
     for s in &stmts {
         match s {
             Stat::ExprStat(Expr::MethodCall { args, .. }) => {
-                assert!(matches!(&args[0], Expr::String(s) if s == "UserInputService"),
-                    "expected UserInputService literal; got {:?}", args[0]);
+                assert!(
+                    matches!(&args[0], Expr::String(s) if s == "UserInputService"),
+                    "expected UserInputService literal; got {:?}",
+                    args[0]
+                );
             }
             other => panic!("expected method call; got {:?}", other),
         }
@@ -163,16 +213,22 @@ fn b051b_number_literal_inlined_into_multiple_binop_reads() {
     // After: `local a = x + 5; local b = y + 5; return a + b`
     let mut stmts = vec![
         local("k", num(5.0)),
-        local("a", Expr::BinOp {
-            left: Box::new(name("x")),
-            op: BinOp::Add,
-            right: Box::new(name("k")),
-        }),
-        local("b", Expr::BinOp {
-            left: Box::new(name("y")),
-            op: BinOp::Add,
-            right: Box::new(name("k")),
-        }),
+        local(
+            "a",
+            Expr::BinOp {
+                left: Box::new(name("x")),
+                op: BinOp::Add,
+                right: Box::new(name("k")),
+            },
+        ),
+        local(
+            "b",
+            Expr::BinOp {
+                left: Box::new(name("y")),
+                op: BinOp::Add,
+                right: Box::new(name("k")),
+            },
+        ),
         ret(vec![Expr::BinOp {
             left: Box::new(name("a")),
             op: BinOp::Add,
@@ -184,13 +240,23 @@ fn b051b_number_literal_inlined_into_multiple_binop_reads() {
     assert_eq!(stmts.len(), 3, "decl k must be removed; got {:?}", stmts);
     let check_rhs_is_5 = |s: &Stat| match s {
         Stat::Local { values, .. } => match &values[0] {
-            Expr::BinOp { right, .. } => matches!(**right, Expr::Number(n) if (n - 5.0).abs() < 1e-9),
+            Expr::BinOp { right, .. } => {
+                matches!(**right, Expr::Number(n) if (n - 5.0).abs() < 1e-9)
+            }
             _ => false,
         },
         _ => false,
     };
-    assert!(check_rhs_is_5(&stmts[0]), "a should use 5; got {:?}", stmts[0]);
-    assert!(check_rhs_is_5(&stmts[1]), "b should use 5; got {:?}", stmts[1]);
+    assert!(
+        check_rhs_is_5(&stmts[0]),
+        "a should use 5; got {:?}",
+        stmts[0]
+    );
+    assert!(
+        check_rhs_is_5(&stmts[1]),
+        "b should use 5; got {:?}",
+        stmts[1]
+    );
 }
 
 // ─── Required test 4: bool/nil literal at multiple sites ─────────
@@ -210,8 +276,11 @@ fn b051b_bool_and_nil_literals_inlined_freely() {
     for s in &stmts {
         match s {
             Stat::ExprStat(Expr::Call { args, .. }) => {
-                assert!(matches!(args[0], Expr::Bool(true)),
-                    "expected literal true; got {:?}", args[0]);
+                assert!(
+                    matches!(args[0], Expr::Bool(true)),
+                    "expected literal true; got {:?}",
+                    args[0]
+                );
             }
             other => panic!("expected Call; got {:?}", other),
         }
@@ -243,16 +312,20 @@ fn b051b_reassignment_truncates_range() {
     assert_eq!(stmts.len(), 4, "all 4 stmts kept; got {:?}", stmts);
     // First call: literal "Players"
     match &stmts[1] {
-        Stat::ExprStat(Expr::MethodCall { args, .. }) =>
-            assert!(matches!(&args[0], Expr::String(s) if s == "Players"),
-                "first call should hold literal; got {:?}", args[0]),
+        Stat::ExprStat(Expr::MethodCall { args, .. }) => assert!(
+            matches!(&args[0], Expr::String(s) if s == "Players"),
+            "first call should hold literal; got {:?}",
+            args[0]
+        ),
         other => panic!("expected MethodCall; got {:?}", other),
     }
     // Second call: still the Name(v3), NOT the literal
     match &stmts[3] {
-        Stat::ExprStat(Expr::MethodCall { args, .. }) =>
-            assert!(matches!(&args[0], Expr::Name(n) if n == "v3"),
-                "second call should keep v3; got {:?}", args[0]),
+        Stat::ExprStat(Expr::MethodCall { args, .. }) => assert!(
+            matches!(&args[0], Expr::Name(n) if n == "v3"),
+            "second call should keep v3; got {:?}",
+            args[0]
+        ),
         other => panic!("expected MethodCall; got {:?}", other),
     }
 }
@@ -273,13 +346,18 @@ fn b051b_capitalized_name_preserved() {
     ];
     inline_pure_literals(&mut stmts);
     // Decl must survive untouched.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "Foo"),
-        "Capitalized name must survive; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "Foo"),
+        "Capitalized name must survive; got {:?}",
+        stmts[0]
+    );
     // Reads still reference Foo, not "Bar".
     match &stmts[1] {
-        Stat::ExprStat(Expr::Call { args, .. }) =>
-            assert!(matches!(&args[0], Expr::Name(n) if n == "Foo"),
-                "read must remain Name(Foo); got {:?}", args[0]),
+        Stat::ExprStat(Expr::Call { args, .. }) => assert!(
+            matches!(&args[0], Expr::Name(n) if n == "Foo"),
+            "read must remain Name(Foo); got {:?}",
+            args[0]
+        ),
         other => panic!("expected Call; got {:?}", other),
     }
 }
@@ -301,8 +379,11 @@ fn b051b_non_literal_pure_rhs_not_multi_inlined() {
         Stat::ExprStat(call(name("g"), vec![name("v1")])),
     ];
     inline_pure_literals(&mut stmts);
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
-        "Field RHS must NOT be inlined at multiple sites; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
+        "Field RHS must NOT be inlined at multiple sites; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Required test 8: multi-value Local skipped ──────────────────
@@ -324,8 +405,11 @@ fn b051b_multi_value_local_skipped() {
     ];
     inline_pure_literals(&mut stmts);
     // Local must survive.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names.len() == 2),
-        "multi-value Local must survive; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names.len() == 2),
+        "multi-value Local must survive; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Required test 9: pure literal inside a loop body OK ─────────
@@ -354,14 +438,14 @@ fn b051b_pure_literal_inlines_into_loop_body() {
     assert_eq!(stmts.len(), 1, "decl k must be removed; got {:?}", stmts);
     // Inside the for-loop body, the call now holds literal 42.
     match &stmts[0] {
-        Stat::NumericFor { body, .. } => {
-            match &body[0] {
-                Stat::ExprStat(Expr::Call { args, .. }) =>
-                    assert!(matches!(args[0], Expr::Number(n) if (n - 42.0).abs() < 1e-9),
-                        "expected literal 42; got {:?}", args[0]),
-                other => panic!("expected Call inside for; got {:?}", other),
-            }
-        }
+        Stat::NumericFor { body, .. } => match &body[0] {
+            Stat::ExprStat(Expr::Call { args, .. }) => assert!(
+                matches!(args[0], Expr::Number(n) if (n - 42.0).abs() < 1e-9),
+                "expected literal 42; got {:?}",
+                args[0]
+            ),
+            other => panic!("expected Call inside for; got {:?}", other),
+        },
         other => panic!("expected NumericFor; got {:?}", other),
     }
 }
@@ -388,8 +472,11 @@ fn b051b_impure_rhs_in_loop_body_blocked_by_b045a() {
     inline_single_use_temps(&mut stmts);
     inline_pure_literals(&mut stmts);
     // local v1 must survive both passes.
-    assert!(matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
-        "impure RHS must NOT be inlined into loop; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Local { names, .. } if names[0] == "v1"),
+        "impure RHS must NOT be inlined into loop; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Required test 11: B0.45A single-use behavior preserved ──────
@@ -409,9 +496,11 @@ fn b051b_b045a_single_use_still_works() {
     inline_pure_literals(&mut stmts);
     assert_eq!(stmts.len(), 1);
     match &stmts[0] {
-        Stat::Return { values } =>
-            assert!(matches!(&values[0], Expr::Call { .. }),
-                "expected inlined call; got {:?}", values[0]),
+        Stat::Return { values } => assert!(
+            matches!(&values[0], Expr::Call { .. }),
+            "expected inlined call; got {:?}",
+            values[0]
+        ),
         other => panic!("expected Return; got {:?}", other),
     }
 }
@@ -434,15 +523,19 @@ fn b051b_partial_inline_with_kept_local_for_reassignment() {
     // 4 stmts kept; first print holds literal 1; second still holds Name(n)
     assert_eq!(stmts.len(), 4, "all stmts kept; got {:?}", stmts);
     match &stmts[1] {
-        Stat::ExprStat(Expr::Call { args, .. }) =>
-            assert!(matches!(args[0], Expr::Number(n) if (n - 1.0).abs() < 1e-9),
-                "first print should be literal 1; got {:?}", args[0]),
+        Stat::ExprStat(Expr::Call { args, .. }) => assert!(
+            matches!(args[0], Expr::Number(n) if (n - 1.0).abs() < 1e-9),
+            "first print should be literal 1; got {:?}",
+            args[0]
+        ),
         _ => panic!("expected ExprStat Call"),
     }
     match &stmts[3] {
-        Stat::ExprStat(Expr::Call { args, .. }) =>
-            assert!(matches!(&args[0], Expr::Name(n) if n == "n"),
-                "second print should still be Name(n); got {:?}", args[0]),
+        Stat::ExprStat(Expr::Call { args, .. }) => assert!(
+            matches!(&args[0], Expr::Name(n) if n == "n"),
+            "second print should still be Name(n); got {:?}",
+            args[0]
+        ),
         _ => panic!("expected ExprStat Call"),
     }
 }
@@ -465,9 +558,11 @@ fn b051b_getimport_style_field_handled_by_b045a_single_use() {
     // v3 inlined by B0.45A; method call now holds the Field expr.
     assert_eq!(stmts.len(), 1);
     match &stmts[0] {
-        Stat::ExprStat(Expr::MethodCall { args, .. }) =>
-            assert!(matches!(&args[0], Expr::Field { .. }),
-                "expected Field arg; got {:?}", args[0]),
+        Stat::ExprStat(Expr::MethodCall { args, .. }) => assert!(
+            matches!(&args[0], Expr::Field { .. }),
+            "expected Field arg; got {:?}",
+            args[0]
+        ),
         other => panic!("expected ExprStat(MethodCall); got {:?}", other),
     }
 }
@@ -495,12 +590,18 @@ fn b051b_recurses_into_nested_if_block() {
     inline_pure_literals(&mut stmts);
     match &stmts[0] {
         Stat::If { then_body, .. } => {
-            assert_eq!(then_body.len(), 1,
-                "nested local v3 should be removed; got {:?}", then_body);
+            assert_eq!(
+                then_body.len(),
+                1,
+                "nested local v3 should be removed; got {:?}",
+                then_body
+            );
             match &then_body[0] {
-                Stat::ExprStat(Expr::Call { args, .. }) =>
-                    assert!(matches!(&args[0], Expr::String(s) if s == "Inner"),
-                        "expected literal; got {:?}", args[0]),
+                Stat::ExprStat(Expr::Call { args, .. }) => assert!(
+                    matches!(&args[0], Expr::String(s) if s == "Inner"),
+                    "expected literal; got {:?}",
+                    args[0]
+                ),
                 other => panic!("expected Call; got {:?}", other),
             }
         }
@@ -524,8 +625,7 @@ fn b051b_nil_literal_inlined() {
     assert_eq!(stmts.len(), 2, "decl x removed; got {:?}", stmts);
     for s in &stmts {
         match s {
-            Stat::ExprStat(Expr::Call { args, .. }) =>
-                assert!(matches!(args[0], Expr::Nil)),
+            Stat::ExprStat(Expr::Call { args, .. }) => assert!(matches!(args[0], Expr::Nil)),
             _ => panic!("expected Call"),
         }
     }

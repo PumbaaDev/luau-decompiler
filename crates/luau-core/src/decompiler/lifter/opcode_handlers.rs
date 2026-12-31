@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Per-opcode lifting — the inner match arms that turn each bytecode
 //! instruction into an AST node update.
 //!
@@ -16,52 +19,73 @@
 //! `pub(super)` visibility from `naming.rs`; we pull them in via
 //! `super::{RegVal, LocalTracker, WriteKind}`.
 
-use crate::analysis::bool_idiom::{recognize_bool_idiom, recognize_or_and_chain};
+use crate::analysis::bool_idiom::{
+    recognize_and_or_value, recognize_bool_idiom, recognize_guarded_and_or_value,
+    recognize_or_and_chain, OrAndChain,
+};
 use crate::ast::{BinOp, Expr, Stat, TableField, UnOp};
-use crate::decompiler::{constant_to_expr, is_stdlib_shadow_name, is_valid_luau_identifier, DecompileContext};
+use crate::decompiler::{
+    constant_to_expr, is_stdlib_shadow_name, is_valid_luau_identifier, DecompileContext,
+    EmittedLoop,
+};
 use crate::parser::opcodes::{builtin_name, LuauOpcode};
 use crate::parser::types::{
-    decode_import, insn_a, insn_b, insn_c, insn_d, insn_e, insn_op,
-    Constant, Proto,
+    decode_import, insn_a, insn_b, insn_c, insn_d, insn_e, insn_op, Constant, Proto,
 };
 
+use super::oor_guard;
 use super::{
     // Register-write primitives.
     emit_assign,
     emit_local_or_assign,
     ensure_lvalue_base_materialized,
     ensure_table_reg_declared,
-    // Per-proto naming types (declared in `naming.rs`).
-    LocalTracker,
-    RegVal,
-    WriteKind,
+    expr_references_name,
     // Constant / global / aux-string resolvers.
     get_const_expr,
     get_method_string_from_aux,
     get_table_string_from_aux,
-    resolve_global_name,
+    is_inferred_opmap_decode,
     // Small expression builders.
     is_roblox_method_lvalue_artifact,
     is_self_referential_field_assign,
+    // Recursive closure lifting — called on every `NewClosure` opcode.
+    lift_proto_inner,
     method_receiver_expr,
     mk_binop,
-    stmt_reads_name,
     mk_binop_k,
     mk_concat,
     mk_unop,
-    reg_expr,
-    expr_references_name,
-    sanitize_leaked_global_string,
-    simplify_expr,
-    premateralize_branch_escapes_split,
-    store_complex,
-    table_expr,
-    // Recursive closure lifting — called on every `NewClosure` opcode.
-    lift_proto_inner,
+    nil_tail_call_arm_reg,
     // Phase C1: proto-wide statement budget introspection.
     note_stmts_pushed,
+    premateralize_branch_escapes_split,
+    record_last_value,
+    reg_expr,
+    resolve_global_name,
+    sanitize_leaked_global_string,
+    simplify_expr,
     stmt_budget_tripped,
+    stmt_reads_name,
+    store_complex,
+    table_expr,
+    // Per-proto naming types (declared in `naming.rs`).
+    LocalTracker,
+    RegVal,
+    WriteKind,
 };
+
+/// p11_w27: a nil constant loaded by LOADK counts as an explicit nil argument.
+/// Kill-switch: set `LUAU_NO_P11_W27_NIL_ARG` to restore the old trimming.
+pub(super) fn p11_w27_nil_const_arg_enabled() -> bool {
+    std::env::var_os("LUAU_NO_P11_W27_NIL_ARG").is_none()
+}
+
+/// p11_w27: NEWCLOSURE/DUPCLOSURE operands are not register reads in the exact
+/// liveness walk. Kill-switch: `LUAU_NO_P11_W27_CLOSURE_LIVENESS`.
+pub(super) fn p11_w27_closure_liveness_enabled() -> bool {
+    std::env::var_os("LUAU_NO_P11_W27_CLOSURE_LIVENESS").is_none()
+}
 
 /// Phase C4: emit a `Stat::Comment` when a self-arithmetic instruction
 /// (A==B==C) operates on a register whose value is provably non-numeric —
@@ -94,6 +118,62 @@ fn maybe_emit_self_arith_guard(
     }
 }
 
+/// p6_w13: is `A==B==C` arithmetic (`x = x - x`, `x = x + x`) real code here?
+///
+/// B0.71/B0.73 drop it as a misidentified Roblox passthrough opcode. That
+/// premise holds only when the opcode map is a detector guess. On an exact
+/// decode (measured DB entry, canonical Luau, unshuffled chunk, transcoded
+/// Lua 5.1) the instruction is what it says: the Luau compiler emits
+/// `ADD R0 R0 R0` for `x = x + x` and does not fold `x - x` (NaN,
+/// metamethods), and Lua 5.1's `SUB A A A` on nil raises at runtime. Dropping
+/// it loses the write (`return 5` for `x = 5; x = x + x; return x`) or the
+/// error. Same gating pattern as B0.127. Pure so tests need no env mutation.
+pub(super) fn self_arith_is_real(inferred: bool, killed: bool) -> bool {
+    !inferred && !killed
+}
+
+/// [`self_arith_is_real`] for the decode in progress. Kill switch:
+/// `LUAU_NO_EXACT_SELF_ARITH` restores the B0.71/B0.73 drop everywhere.
+fn exact_self_arith() -> bool {
+    self_arith_is_real(
+        is_inferred_opmap_decode(),
+        std::env::var_os("LUAU_NO_EXACT_SELF_ARITH").is_some(),
+    )
+}
+
+/// p6_w13: lift `A==B==C` arithmetic as a statement? Only on an exact decode
+/// ([`exact_self_arith`]) and only when R(a) is not a literal that arithmetic
+/// cannot consume: nil, a boolean, a function literal, or a string that is not
+/// a number. Those keep the legacy handling (Phase C4 comment for nil and
+/// function) even on an exact decode, because downstream salvage rewrites them
+/// anyway: the nil-arithmetic post-pass folds `nil - nil` to `0`, and
+/// `"getfenv" - "getfenv"` is reduced to a redundant `v = "getfenv"` store
+/// (deobf-tools junk, 919 lines in 8c4497b261462f31). Lifting them would only
+/// trade a marker for a silent wrong value or noise.
+fn lift_self_arith(regs: &[RegVal], a: usize) -> bool {
+    let literal_non_number = match regs.get(a) {
+        Some(RegVal::Expr(Expr::Function { .. }))
+        | Some(RegVal::Expr(Expr::Nil))
+        | Some(RegVal::Expr(Expr::Bool(_))) => true,
+        Some(RegVal::Expr(Expr::String(s))) => s.trim().parse::<f64>().is_err(),
+        _ => false,
+    };
+    exact_self_arith() && !literal_non_number
+}
+
+/// p6_w13: the value of a register-register arithmetic instruction. Reached
+/// for `A==B==C` only when [`lift_self_arith`] holds (the arms above route
+/// every other case to the B0.71/B0.73 drop), so it is built as written:
+/// `R(a) op R(a)`. Not via `mk_binop`, whose B0.58 literal salvage would turn
+/// `"5" + "5"` (10: Luau coerces numeric strings) into `"5"`.
+fn self_or_binop(regs: &[RegVal], a: usize, b: usize, c: usize, op: BinOp) -> Expr {
+    if a == b && b == c {
+        let v = reg_expr(regs, a);
+        return Expr::BinOp { left: Box::new(v.clone()), op, right: Box::new(v) };
+    }
+    mk_binop(regs, b, c, op)
+}
+
 /// B0.54B helper — is this a generic-family register name that shouldn't
 /// be used to promote a CALL arg from another generic (lateral swap)?
 /// Matches `v12`, `fn3`, `call7`, `arg4`, `upval_2`. Rejects real names
@@ -101,9 +181,10 @@ fn maybe_emit_self_arith_guard(
 /// `pub(super)` since round 4: the branch-seed pass in `mod.rs` must mint
 /// names OUTSIDE this family (a `vN` seed is folded chunk-wide by
 /// `free_var_decls` and treated as disposable by cleanup passes — the
-/// compile failure on a corpus module).
+/// 551_Shop compile failure).
 pub(super) fn is_generic_placeholder(name: &str) -> bool {
-    let rest = name.strip_prefix("upval_")
+    let rest = name
+        .strip_prefix("upval_")
         .or_else(|| name.strip_prefix("call"))
         .or_else(|| name.strip_prefix("arg"))
         .or_else(|| name.strip_prefix("fn"))
@@ -162,7 +243,10 @@ fn compose_guard_chain(
         if is_if {
             r
         } else {
-            Expr::UnOp { op: UnOp::Not, operand: Box::new(r) }
+            Expr::UnOp {
+                op: UnOp::Not,
+                operand: Box::new(r),
+            }
         }
     };
     let mut cond: Option<Expr> = None;
@@ -179,7 +263,10 @@ fn compose_guard_chain(
     }
     // The final jump SKIPS the body, so the body runs when it does NOT fire.
     let last_fire = fire(last_is_if, last_reg);
-    let last_term = Expr::UnOp { op: UnOp::Not, operand: Box::new(last_fire) };
+    let last_term = Expr::UnOp {
+        op: UnOp::Not,
+        operand: Box::new(last_fire),
+    };
     let cond = match cond {
         None => last_term,
         Some(c) => Expr::BinOp {
@@ -197,6 +284,50 @@ fn reg_expr_ref(regs: &[RegVal], idx: usize) -> Expr {
         Some(RegVal::Expr(e)) => e.clone(),
         Some(RegVal::LoopVar(s)) => Expr::Name(s.clone()),
         _ => Expr::Name(format!("v{}", idx)),
+    }
+}
+
+/// How many registers a multi-value `GETVARARGS A B` (or its RBX_EXT_97
+/// twin) destructures into `local r0, r1, ... = ...`.
+///
+/// RULE: the instruction writes exactly `count = B-1` registers
+/// R(A)..R(A+count-1), and the proto declares its frame, so the bytecode
+/// bounds this exactly. A count that fits the frame is real whatever its size
+/// and every register gets a name; only a count that does NOT fit (a garbage
+/// B from a misdecode) falls back to the old 10-name cap.
+///
+/// This used to be a flat `count.min(10)`. EVIDENCE: PetSim99
+/// `ExclusiveEggCmds_GargantuanHatch` proto 23 (`play(arg1, arg2, arg3, ...)`)
+/// PC 42 is `GETVARARGS R6 count=14` in a 26+-register frame. The cap named
+/// only R6..R15, so R16..R19 were never written by the lifter: every read of
+/// them - all inside nested `task.delay` / event closures that CAPTURE them -
+/// became an unbound `v16`/`v17`/`v18`/`v19` that evaluates to nil at runtime.
+/// Same rule and the same removal as the CALL-argument `.min(10)` guess, which
+/// was replaced by the exact `max_stack_size` bound for the same reason.
+pub(crate) fn vararg_unpack_width(a: usize, count: usize, max_stack_size: u8) -> usize {
+    let fits_frame = a + count <= max_stack_size as usize;
+    if fits_frame {
+        count
+    } else {
+        count.min(10)
+    }
+}
+
+/// The register value of a one-register `GETVARARGS A B` (or RBX_EXT_97).
+///
+/// `B == 2` writes exactly ONE value: `(...)`. `B == 0` is multret: the bare
+/// `...`, consumed by the next CALL/RETURN/SETLIST with a 0 count. They used
+/// to be the same node, so the one-value form re-expanded wherever a
+/// fixed-count consumer put it last (p3f_w1, runtime-proven with luau.exe):
+/// `return (...)` became `return ...`, `f(x, (...))` became `f(x, ...)`,
+/// `{(...)}` became `{...}`, and `local v = ...; f(v)` became `f(...)`.
+/// `B == 1` (zero values) is never emitted by the compiler; it keeps the old
+/// bare form.
+pub(crate) fn one_or_all_varargs(b: usize) -> Expr {
+    if b == 2 {
+        Expr::Paren(Box::new(Expr::Varargs))
+    } else {
+        Expr::Varargs
     }
 }
 
@@ -258,6 +389,19 @@ fn find_leading_guard_jump(
     then_end: usize,
     else_start: usize,
 ) -> Option<(usize, bool, usize)> {
+    find_leading_guard_jump_ex(code, arm_start, then_end, else_start, false)
+}
+
+/// As `find_leading_guard_jump`; `allow_pure` also accepts a guard span with no
+/// call (`GETTABLEKS` then `JUMPXEQKS`): a jump straight to the else is an `and`
+/// term of the arm's condition whatever computed the tested register.
+fn find_leading_guard_jump_ex(
+    code: &[u32],
+    arm_start: usize,
+    then_end: usize,
+    else_start: usize,
+    allow_pure: bool,
+) -> Option<(usize, bool, usize)> {
     let mut w = arm_start;
     let mut saw_call = false;
     let mut defines_reg = false;
@@ -265,12 +409,21 @@ fn find_leading_guard_jump(
     while w < then_end && w < code.len() {
         let op = LuauOpcode::from_u8(insn_op(code[w]));
         match op {
-            LuauOpcode::JumpIf | LuauOpcode::JumpIfNot => {
+            LuauOpcode::JumpIf
+            | LuauOpcode::JumpIfNot
+            | LuauOpcode::JumpXEqKNil
+            | LuauOpcode::JumpXEqKB
+            | LuauOpcode::JumpXEqKN
+            | LuauOpcode::JumpXEqKS => {
                 let t = (w as i64 + insn_d(code[w]) as i64 + 1) as usize;
                 let reg = insn_a(code[w]) as usize;
                 // The tested register must be the value this span just computed
                 // with a call: the guard idiom, not a bare second register test.
-                if t == else_start && saw_call && last_def == Some(reg) && defines_reg {
+                if t == else_start
+                    && (saw_call || allow_pure)
+                    && last_def == Some(reg)
+                    && defines_reg
+                {
                     return Some((w, op == LuauOpcode::JumpIf, reg));
                 }
                 return None;
@@ -301,13 +454,29 @@ fn find_leading_guard_jump(
 /// the caller abandons the fold.
 fn recover_guard_expr(
     stmts: &mut Vec<Stat>,
-    regs: &[RegVal],
+    regs: &mut [RegVal],
     g_reg: usize,
     before_len: usize,
 ) -> Option<Expr> {
     match regs.get(g_reg) {
         Some(RegVal::Expr(Expr::Name(n))) => {
             let n = n.clone();
+            // The tested register was already a bound temp name, so the span's
+            // write came out as `n = <value>`; the guard is its only reader.
+            if stmts.len() == before_len + 1 {
+                if let Some(Stat::Assign { targets, values }) = stmts.last() {
+                    if targets.len() == 1
+                        && values.len() == 1
+                        && matches!(&targets[0], Expr::Name(t) if *t == n)
+                        && !expr_references_name(&values[0], &n)
+                    {
+                        let v = values[0].clone();
+                        stmts.truncate(before_len);
+                        regs[g_reg] = RegVal::Expr(v.clone());
+                        return Some(v);
+                    }
+                }
+            }
             if stmts.len() == before_len + 1 {
                 if let Some(Stat::Local { names, values }) = stmts.last() {
                     if names.len() == 1
@@ -328,6 +497,339 @@ fn recover_guard_expr(
     }
 }
 
+/// The term a leading guard jump at `g` adds to the arm's condition: the
+/// condition under which the jump does NOT fire (the arm body runs).
+/// `rc` is the guarded call's value.
+fn guard_pass_term(ctx: &DecompileContext, proto: &Proto, g: usize, rc: Expr) -> Expr {
+    let code = &proto.code;
+    let op = LuauOpcode::from_u8(insn_op(code[g]));
+    match op {
+        // JUMPIFNOT fires on falsy (needs `rc`), JUMPIF on truthy (needs `not rc`).
+        LuauOpcode::JumpIf => Expr::UnOp {
+            op: UnOp::Not,
+            operand: Box::new(rc),
+        },
+        LuauOpcode::JumpIfNot => rc,
+        // `JUMPXEQK* R, K` fires on `R == K` (or `R ~= K` with the NOT bit).
+        _ => {
+            let aux = code.get(g + 1).copied().unwrap_or(0);
+            let right = match op {
+                LuauOpcode::JumpXEqKNil => Expr::Nil,
+                LuauOpcode::JumpXEqKB => Expr::Bool((aux & 1) != 0),
+                _ => get_const_expr(proto, &ctx.chunk.strings, aux & 0x00FF_FFFF),
+            };
+            let pass = if aux & 0x8000_0000 != 0 {
+                BinOp::Eq
+            } else {
+                BinOp::NotEq
+            };
+            Expr::BinOp {
+                left: Box::new(rc),
+                op: pass,
+                right: Box::new(right),
+            }
+        }
+    }
+}
+
+/// Words a guard jump occupies (the constant-compare forms carry an AUX word).
+fn guard_jump_size(code: &[u32], g: usize) -> usize {
+    1 + LuauOpcode::from_u8(insn_op(code[g])).has_aux() as usize
+}
+
+/// Is `[start, g)` a guard span with exactly ONE call, the one that feeds the
+/// guard jump? Anything more means a second call (a side effect) sits between
+/// the tests and the span is not a plain operand computation.
+fn guard_span_has_single_call(code: &[u32], start: usize, g: usize) -> bool {
+    let mut calls = 0;
+    let mut w = start;
+    while w < g {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        // A method call is NAMECALL + CALL: count the CALL, which ends each one.
+        calls += matches!(op, LuauOpcode::Call) as usize;
+        w += if op.has_aux() { 2 } else { 1 };
+    }
+    calls == 1
+}
+
+/// Does the value-select arm pair carry a register that is read after the
+/// construct? Then the `if` selects a live value and survives later passes
+/// even when both arms are pure.
+fn arms_carry_live_value(
+    code: &[u32],
+    arm: (usize, usize),
+    else_range: Option<(usize, usize)>,
+    construct_end: usize,
+) -> bool {
+    let mut written = range_writes_regs(code, arm.0, arm.1);
+    if let Some((es, ee)) = else_range {
+        written.extend(range_writes_regs(code, es, ee));
+    }
+    written
+        .into_iter()
+        .any(|r| reg_maybe_live(code, construct_end, r))
+}
+
+/// Is `[start, end)` a short run that only selects a constant or register
+/// (`LOADB`/`LOADN`/`LOADK`/`LOADNIL`/`MOVE`)? Such an else arm can be repeated
+/// in front of each nested guard without repeating any side effect.
+fn range_is_pure_select(code: &[u32], start: usize, end: usize) -> bool {
+    const MAX_WORDS: usize = 6;
+    if end <= start || end - start > MAX_WORDS || end > code.len() {
+        return false;
+    }
+    let mut pc = start;
+    while pc < end {
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        if !matches!(
+            op,
+            LuauOpcode::Nop
+                | LuauOpcode::LoadNil
+                | LuauOpcode::LoadB
+                | LuauOpcode::LoadN
+                | LuauOpcode::LoadK
+                | LuauOpcode::Move
+        ) {
+            return false;
+        }
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    true
+}
+
+/// Lift a guard chain as NESTED `if`s, the way the source nests them, when the
+/// chain cannot become one `and` condition. Each guard span is lifted as plain
+/// statements (its calls keep their locals, so nothing is evaluated twice), the
+/// guard becomes `if <test> then <rest> else <else arm> end`, and the pure
+/// select else arm is repeated per guard. Nothing is hoisted above a guard.
+/// Returns `then_end` so the caller's own range lift is empty.
+#[allow(clippy::too_many_arguments)]
+fn lift_guard_chain_nested(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    depth: usize,
+    regs: &mut Vec<RegVal>,
+    locals: &mut LocalTracker,
+    in_loop: bool,
+    arm_start: usize,
+    then_end: usize,
+    else_range: Option<(usize, usize)>,
+    stmts: &mut Vec<Stat>,
+) -> usize {
+    let code = &proto.code;
+    let Some((else_start, else_end)) = else_range else {
+        return arm_start;
+    };
+    let guard = find_leading_guard_jump(code, arm_start, then_end, else_start)
+        .filter(|(g, _, _)| *g > arm_start);
+    let Some((g, _, g_reg)) = guard else {
+        lift_instruction_range(
+            ctx,
+            proto,
+            proto_index,
+            depth + 1,
+            arm_start,
+            then_end,
+            regs,
+            locals,
+            stmts,
+            in_loop,
+        );
+        return then_end;
+    };
+    lift_instruction_range(
+        ctx,
+        proto,
+        proto_index,
+        depth + 1,
+        arm_start,
+        g,
+        regs,
+        locals,
+        stmts,
+        in_loop,
+    );
+    let test = simplify_expr(&guard_pass_term(ctx, proto, g, reg_expr(regs, g_reg)));
+    let after_span = regs.clone();
+    let mut inner = Vec::new();
+    lift_guard_chain_nested(
+        ctx,
+        proto,
+        proto_index,
+        depth,
+        regs,
+        locals,
+        in_loop,
+        g + guard_jump_size(code, g),
+        then_end,
+        else_range,
+        &mut inner,
+    );
+    *regs = after_span;
+    let mut else_stmts = Vec::new();
+    lift_instruction_range(
+        ctx,
+        proto,
+        proto_index,
+        depth + 1,
+        else_start,
+        else_end,
+        regs,
+        locals,
+        &mut else_stmts,
+        in_loop,
+    );
+    stmts.push(Stat::If {
+        condition: test,
+        then_body: inner,
+        elseif_clauses: vec![],
+        else_body: Some(else_stmts),
+    });
+    then_end
+}
+
+/// SHORT-CIRCUIT TYPE-GUARD FOLD.
+///
+/// `if x and x:IsA(T) then keep else make end` compiles to two JUMPIFNOTs that
+/// BOTH skip to the else: the first tests `x`, the second tests the `x:IsA(T)`
+/// call. The outer jump owns `if x`; the inner one -- whose target is the else,
+/// one past the arm's end -- is otherwise dropped, parking the call as a dead
+/// `local` and running the arm body unconditionally, so the type check is lost
+/// (`rc_0051`, and the corpus-wide `dropped_arm_value` shape). Each such leading
+/// guard is folded into `condition` as an `and` term so the check survives and
+/// the arm body starts past it. The inner guard may also be a constant compare
+/// (`typeof(r) == "string"`, `JUMPXEQK*`). Gated to the call-producing guard
+/// idiom; kill-switch `LUAU_NO_TG` restores the old behaviour. Returns the pc
+/// the arm body starts at.
+///
+/// Decide the fold PURELY STRUCTURALLY first, before lifting anything: the
+/// guard-span lift mints names into the shared context, which cannot be rolled
+/// back, so a lift-then-abort corrupts later naming. Phase 1 walks the guard
+/// chain with no side effects; phase 2 gates it; only then does phase 3 lift.
+///
+/// Gate (phase 2): the resulting `if` must survive later passes. A pure
+/// value-select branch can be dropped once its register turns out dead, which
+/// would degrade the short-circuit guard call into an unconditional one that
+/// errors on nil (`rc_0066`). So either an arm carries a real side effect, or
+/// a register the arms write is read after the construct (a live and/or
+/// value, e.g. `c and typeof(r) == "string" and r or "x"`) AND every guard
+/// span holds exactly one call (the feeding one); a span with any other call
+/// is left untouched.
+#[allow(clippy::too_many_arguments)]
+fn fold_type_guard_chain(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    depth: usize,
+    regs: &mut Vec<RegVal>,
+    locals: &mut LocalTracker,
+    in_loop: bool,
+    jump_next: usize,
+    then_end: usize,
+    else_range: Option<(usize, usize)>,
+    raw_target: usize,
+    construct_end: usize,
+    condition: &mut Expr,
+    base_condition: &Expr,
+    regs_snapshot: &Vec<RegVal>,
+    then_stmts: &mut Vec<Stat>,
+) -> usize {
+    let code = &proto.code;
+    let mut arm_start = jump_next;
+    if std::env::var("LUAU_NO_TG").is_ok() {
+        return arm_start;
+    }
+    // Only fold when this jump skips DIRECTLY to the else. If
+    // `extended_arm_end` moved the target, the jump lands inside the then-arm
+    // -- an `a or b` whose first operand jumps to the body -- and folding it as
+    // `and` would drop that operand's path (`rc_0136`).
+    let Some((else_start, _)) = else_range.filter(|(es, _)| *es == raw_target) else {
+        return arm_start;
+    };
+    // Phase 1: locate the guard chain (no lifting).
+    let mut probe = jump_next;
+    let mut single_call = true;
+    while let Some((g, _, _)) = find_leading_guard_jump_ex(code, probe, then_end, else_start, true)
+    {
+        if g <= probe {
+            break;
+        }
+        single_call &= guard_span_has_single_call(code, probe, g);
+        probe = g + guard_jump_size(code, g);
+    }
+    // Phase 2: only fold when the `if` will survive.
+    let else_effect = else_range.map_or(false, |(es, ee)| range_has_side_effect(code, es, ee));
+    let do_fold = probe > jump_next
+        && (range_has_side_effect(code, probe, then_end)
+            || else_effect
+            || (single_call
+                && arms_carry_live_value(code, (probe, then_end), else_range, construct_end)));
+    if !do_fold {
+        // A chain the expression fold refuses because a span holds a nested
+        // feeder call (`type(rawget(mt, "__call")) == "function"`) keeps every
+        // test as a nested `if` instead of dropping the tests.
+        if probe > jump_next
+            && !single_call
+            && else_range.map_or(false, |(es, ee)| range_is_pure_select(code, es, ee))
+            && arms_carry_live_value(code, (probe, then_end), else_range, construct_end)
+        {
+            return lift_guard_chain_nested(
+                ctx,
+                proto,
+                proto_index,
+                depth,
+                regs,
+                locals,
+                in_loop,
+                jump_next,
+                then_end,
+                else_range,
+                then_stmts,
+            );
+        }
+        return arm_start;
+    }
+    // Phase 3: lift each guard span and fold its call into the condition.
+    while let Some((g, _, g_reg)) =
+        find_leading_guard_jump_ex(code, arm_start, then_end, else_start, true)
+    {
+        if g <= arm_start {
+            break;
+        }
+        let before_len = then_stmts.len();
+        lift_instruction_range(
+            ctx,
+            proto,
+            proto_index,
+            depth + 1,
+            arm_start,
+            g,
+            regs,
+            locals,
+            then_stmts,
+            in_loop,
+        );
+        let Some(rc) = recover_guard_expr(then_stmts, regs, g_reg, before_len) else {
+            // Defensive: the structural match said this was a clean call guard
+            // but the lift disagreed. Abandon and lift the arm as it was (rare;
+            // naming may drift).
+            *regs = regs_snapshot.clone();
+            *condition = base_condition.clone();
+            then_stmts.clear();
+            return jump_next;
+        };
+        let term = guard_pass_term(ctx, proto, g, rc);
+        *condition = Expr::BinOp {
+            left: Box::new(condition.clone()),
+            op: BinOp::And,
+            right: Box::new(simplify_expr(&term)),
+        };
+        arm_start = g + guard_jump_size(code, g);
+    }
+    arm_start
+}
+
 /// Does `[start, end)` contain an observable side effect — a call or a store?
 ///
 /// Used to keep the type-guard fold safe. Folding the guard's call into the
@@ -335,9 +837,9 @@ fn recover_guard_expr(
 /// arms merely select a value into a register can be dropped by a later pass
 /// once that register turns out dead, and dropping `if x and x:m() then r=a
 /// else r=b end` degrades the short-circuit call `x:m()` into an unconditional
-/// one that errors when `x` is nil (`a measured case`). Requiring a real side effect in
+/// one that errors when `x` is nil (`rc_0066`). Requiring a real side effect in
 /// an arm means the branch keeps its shape and the guard stays protected.
-fn range_has_side_effect(code: &[u32], start: usize, end: usize) -> bool {
+pub(super) fn range_has_side_effect(code: &[u32], start: usize, end: usize) -> bool {
     let mut pc = start;
     while pc < end && pc < code.len() {
         let op = LuauOpcode::from_u8(insn_op(code[pc]));
@@ -381,7 +883,7 @@ fn range_has_side_effect(code: &[u32], start: usize, end: usize) -> bool {
 /// `target <= end` - so cutting the arm at the first target strands it, and in
 /// a loop it degrades to a bare `continue`.
 ///
-/// `case A Cleanup` loses nine of ten calls to this:
+/// `rc_0030 Cleanup` loses nine of ten calls to this:
 ///
 ///     19: JUMPXEQKS R6 ==     "string" -> 23      arm = [21, 23)
 ///     21: JUMPXEQKS R6 not == "number" -> 26      PAST 23 -> stranded
@@ -395,7 +897,7 @@ fn range_has_side_effect(code: &[u32], start: usize, end: usize) -> bool {
 /// unconditional JUMP whose target is EXACTLY the enclosing range end. The
 /// second condition is what makes it a continue-to-the-back-edge rather than an
 /// arbitrary forward jump; without it this same extension demoted a real
-/// `:IsA("BasePart")` guard in `case B` to a discarded local.
+/// `:IsA("BasePart")` guard in `rc_0089` to a discarded local.
 fn extended_arm_end(code: &[u32], arm_start: usize, target: usize, end: usize) -> usize {
     if target <= arm_start || target > end {
         return target;
@@ -429,7 +931,7 @@ fn extended_arm_end(code: &[u32], arm_start: usize, target: usize, end: usize) -
     // If another conditional inside the swallowed region converges on the SAME
     // exit as the escaping branch, the two are terms of one compound condition
     // and the "arm" between them is a short-circuit step, not a body.
-    // `case B CameraUtils`:
+    // `rc_0089 CameraUtils`:
     //
     //     174: JUMPIF    R10 -> 176     outer; arm = [175, 176)
     //     175: JUMPIFNOT R11 -> 186     escaping branch
@@ -444,7 +946,7 @@ fn extended_arm_end(code: &[u32], arm_start: usize, target: usize, end: usize) -
     // Only when the extension would leave a TRAILING BLOCK. If `furthest ==
     // end` the escaping branch targets the very end of the range, so extending
     // just makes the arm the remainder and there is nothing after it to
-    // mis-assign - `a measured case` needs that and is wrecked without it,
+    // mis-assign - `lv_0142 Beequip` needs that and is wrecked without it,
     // turning `if arg3 then if not File2 then return false end end` into
     // `if arg3 then return false`, which aborts whenever arg3 is set.
     if furthest < end {
@@ -491,28 +993,1319 @@ fn extended_arm_end(code: &[u32], arm_start: usize, target: usize, end: usize) -
         Some((_, LuauOpcode::Return)) => furthest,
         // The swallowed region must NOT REJOIN inside this range - the same
         // property `Return` has. A jump landing at or past `end` leaves the
-        // range (in `case A` it is the loop back-edge at 103, while the
+        // range (in `rc_0030` it is the loop back-edge at 103, while the
         // enclosing Linear region ends at 61), so the region is a terminal skip
         // path and the arm genuinely continues past it. A jump landing INSIDE
         // the range rejoins it, which is ordinary code - extending through that
-        // is what demoted a real `:IsA("BasePart")` guard in `case B`.
+        // is what demoted a real `:IsA("BasePart")` guard in `rc_0089`.
         Some((jpc, LuauOpcode::Jump)) => {
             let m = (jpc as i64 + insn_d(code[jpc]) as i64 + 1) as usize;
-            if m >= end { furthest } else { target }
+            if m >= end {
+                furthest
+            } else {
+                target
+            }
         }
         Some((jpc, LuauOpcode::JumpX)) => {
             let m = (jpc as i64 + insn_e(code[jpc]) as i64 + 1) as usize;
-            if m >= end { furthest } else { target }
+            if m >= end {
+                furthest
+            } else {
+                target
+            }
         }
         _ => target,
     };
     if std::env::var("LUAU_XARM_TRACE").is_ok() {
         eprintln!(
             "XARM arm_start={} target={} end={} furthest={} last={:?} -> {}",
-            arm_start, target, end, furthest, last.map(|l| l.1), out
+            arm_start,
+            target,
+            end,
+            furthest,
+            last.map(|l| l.1),
+            out
         );
     }
     out
+}
+
+/// Does a forward jump to `target` stay inside the loop being lifted (not its
+/// latch, not past its end)? Then it is neither `continue` nor `break`, and
+/// the S1 exit alias (`range_exit_alias`) is as path-preserving as outside a
+/// loop: `if c then <a>; if d then <b> end else <e> end` where the compiler
+/// threads `d`'s false edge to the merge, past the then-arm's end. Without
+/// the alias that edge became `continue`, skipping the rest of the iteration.
+fn target_stays_in_loop(ctx: &DecompileContext, target: usize) -> bool {
+    let Some(le) = ctx.current_loop_end else {
+        return false;
+    };
+    let Some(latch) = ctx.emitted_latches.last().and_then(|l| l.latch) else {
+        return false;
+    };
+    target < le && target < latch
+}
+
+/// [`extended_arm_end`], except a pure `or` chain arm is NOT extended:
+/// `if a or b or c then X else Y end` whose last link fires to the else. The
+/// then-body's else-skip lands on the range end, which the extension reads as
+/// a terminal skip, and it split the chain into nested ifs with a `continue`
+/// (compound_cond_if_tests loop fixtures).
+///
+/// Only when the then-body's else-skip lands inside this range (the
+/// compound_cond_if loop fixtures: it lands on the range end), so the plain
+/// if/else lift builds the else. When it jumps past the range (to a loop
+/// latch), the unextended arm read it as `continue` and dropped the whole
+/// else: lv_0905 LocalCubs lost 10 calls, BloxFruits CombatController and
+/// RideAPet HatchInteraction lost calls the same way. Those keep the
+/// extension.
+///
+/// Returns the arm end plus the extension it declined (`Some(ext)`). The skip
+/// only holds when `fold_or_link_condition` then takes the chain; the caller
+/// restores `ext` when the fold refuses, or the unextended arm dropped every
+/// later `elseif` (RIVALS SettingsInfo lost 18 calls: its link preludes
+/// rewrite the bound local `InputType`, so the fold refuses).
+fn arm_end_unless_or_chain(
+    code: &[u32],
+    arm_start: usize,
+    target: usize,
+    end: usize,
+) -> (usize, Option<usize>) {
+    let ext = extended_arm_end(code, arm_start, target, end);
+    if ext == target {
+        return (ext, None);
+    }
+    match or_link_shape(code, arm_start, target, end) {
+        Some((_, exit)) if else_skip_lands_in_range(code, exit, end) => (target, Some(ext)),
+        // The body closes exactly at the range end and its last JUMP leaves
+        // to an outer join (an `elseif A or B then` arm lifted on its own
+        // range: BloxFruits DialoguesList pc 22/24 `s == "Marine" or s ==
+        // "Marine2"`, exit 51 = end, `50 JUMP -> 55`). There is no else in
+        // this range, so the or-link fold owns the whole arm; extending lost
+        // the second link and ran the Marine2 body on `not Marine`.
+        Some((_, exit))
+            if exit == end
+                && body_jump_leaves_range(code, exit, end)
+                && std::env::var_os("LUAU_NO_ORLINK_AT_END").is_none() =>
+        {
+            (target, Some(ext))
+        }
+        _ => (ext, None),
+    }
+}
+
+/// Is the instruction before `exit` a forward `JUMP` that lands PAST `end`
+/// (the arm's skip to a join outside this range)?
+fn body_jump_leaves_range(code: &[u32], exit: usize, end: usize) -> bool {
+    if exit == 0 || exit > code.len() {
+        return false;
+    }
+    let j = code[exit - 1];
+    if LuauOpcode::from_u8(insn_op(j)) != LuauOpcode::Jump {
+        return false;
+    }
+    let t = (exit - 1) as i64 + insn_d(j) as i64 + 1;
+    t > end as i64
+}
+
+/// Is the instruction before `exit` a forward `JUMP` (the then-body's
+/// else-skip) that lands at or before `end`, on ordinary code? Then the plain
+/// if/else lift (`detect_else_skip`) builds the else inside this range. A
+/// landing on the loop's back-edge (`FORGLOOP` at the range end, lv_0905
+/// LocalCubs) is a `continue`, not an else-skip.
+fn else_skip_lands_in_range(code: &[u32], exit: usize, end: usize) -> bool {
+    if exit == 0 || exit > code.len() {
+        return false;
+    }
+    let j = code[exit - 1];
+    if LuauOpcode::from_u8(insn_op(j)) != LuauOpcode::Jump {
+        return false;
+    }
+    let t = (exit - 1) as i64 + insn_d(j) as i64 + 1;
+    if t < exit as i64 || t > end as i64 || t as usize >= code.len() {
+        return false;
+    }
+    !matches!(
+        LuauOpcode::from_u8(insn_op(code[t as usize])),
+        LuauOpcode::ForGLoop | LuauOpcode::ForNLoop | LuauOpcode::JumpBack
+    )
+}
+
+/// Is `op` one of the twelve CONDITIONAL jumps?
+pub(super) fn is_cond_jump_op(op: LuauOpcode) -> bool {
+    matches!(
+        op,
+        LuauOpcode::JumpIf
+            | LuauOpcode::JumpIfNot
+            | LuauOpcode::JumpIfEq
+            | LuauOpcode::JumpIfNotEq
+            | LuauOpcode::JumpIfLE
+            | LuauOpcode::JumpIfNotLE
+            | LuauOpcode::JumpIfLT
+            | LuauOpcode::JumpIfNotLT
+            | LuauOpcode::JumpXEqKNil
+            | LuauOpcode::JumpXEqKB
+            | LuauOpcode::JumpXEqKN
+            | LuauOpcode::JumpXEqKS
+    )
+}
+
+/// May the instruction at `pc` appear in the operand computation of an `or`
+/// link? Value setup only (the guard-span set plus arithmetic); a store or any
+/// control flow of its own means the segment is not a condition operand.
+fn is_or_link_operand_op(code: &[u32], pc: usize, op: LuauOpcode) -> bool {
+    if op == LuauOpcode::LoadB && insn_c(code[pc]) != 0 {
+        return false; // LOADB with a skip is control flow
+    }
+    is_guard_span_op(op)
+        || matches!(
+            op,
+            // r12 fix (16 Dec, or_chain_with_an_and_tail): a CALL operand
+            // (`require(game.G)` inside `not q or (G.GetQueue and G.GetQueue(b))`)
+            // is part of the chain's operand span; the fold already accepts a
+            // segment that lifts to one `local n = v` whose n the link tests,
+            // so refusing CALL here made or_link_shape miss the whole chain
+            // and the and-tail nested under `if q then` (JuiceBar regression).
+            LuauOpcode::Call
+                | LuauOpcode::Add
+                | LuauOpcode::Sub
+                | LuauOpcode::Mul
+                | LuauOpcode::Div
+                | LuauOpcode::Mod
+                | LuauOpcode::Pow
+                | LuauOpcode::AddK
+                | LuauOpcode::SubK
+                | LuauOpcode::MulK
+                | LuauOpcode::DivK
+                | LuauOpcode::ModK
+                | LuauOpcode::PowK
+                | LuauOpcode::SubRK
+                | LuauOpcode::DivRK
+                | LuauOpcode::IDiv
+                | LuauOpcode::IDivK
+                | LuauOpcode::Concat
+        )
+        // p3d2: `(p.RobuxEach or 0) <= 0` puts an ORK in the last link's
+        // operand span (`GETTABLEKS R4; ORK R3 R4 K; LOADN R4 0; JUMPIFNOTLE`).
+        // ORK/ANDK/OR/AND only compute a value into A, like the arithmetic
+        // above. Refusing them made the shape miss, the last link's exit
+        // became an out-of-range jump that `oor_guard` dropped (`not_terminal`)
+        // and BOTH arms of the value diamond vanished (RIVALS 02602
+        // GetOreContent / Ouwland svc_119_01783: the inlined
+        // `if p == nil or p.Item == nil or (p.RobuxEach or 0) <= 0 then
+        // return nil end return p` read an unbound `v4`).
+        || (std::env::var_os("LUAU_NO_ORLINK_ORK").is_none()
+            && matches!(
+                op,
+                LuauOpcode::OrK | LuauOpcode::AndK | LuauOpcode::Or | LuauOpcode::And
+            ))
+}
+
+/// The value of an or-chain's links `0..` as a boolean expression, where link
+/// `i` either fires to the body (`to_body`, an `or` term), skips the body (an
+/// `and` term, `skips[i] == None`), or - `skips[i] == Some(k)` - falls through
+/// to the next link when truthy and jumps to link `k`'s start when falsy, so
+/// links `i+1..k` are its `and` partners: `(B and (C1 or C2)) or <links k..>`.
+/// `None` when the links between `i` and `k` are not plain or-terms.
+fn compose_skip_chain(terms: &[(Expr, bool)], skips: &[Option<usize>]) -> Option<Expr> {
+    fn chain(terms: &[(Expr, bool)], skips: &[Option<usize>], i: usize) -> Option<Expr> {
+        let (term, to_body) = terms.get(i)?;
+        if i + 1 == terms.len() {
+            return Some(term.clone());
+        }
+        let bin = |l: Expr, op: BinOp, r: Expr| Expr::BinOp {
+            left: Box::new(l),
+            op,
+            right: Box::new(r),
+        };
+        match skips[i] {
+            Some(k) => {
+                // links i+1..k must be plain `or` terms (they fire to the body).
+                let mut inner = terms.get(i + 1)?.0.clone();
+                if !terms[i + 1..k].iter().all(|(_, b)| *b) {
+                    return None;
+                }
+                for (t, _) in &terms[i + 2..k] {
+                    inner = bin(inner, BinOp::Or, t.clone());
+                }
+                let group = bin(term.clone(), BinOp::And, inner);
+                Some(bin(group, BinOp::Or, chain(terms, skips, k)?))
+            }
+            None => {
+                let rest = chain(terms, skips, i + 1)?;
+                Some(bin(term.clone(), if *to_body { BinOp::Or } else { BinOp::And }, rest))
+            }
+        }
+    }
+    chain(terms, skips, 0)
+}
+
+/// A link segment of the form `n = n.f1; n = n.f2; ..` (one named register
+/// rewritten with successive field reads of its own entry value): the name and
+/// the composed `n.f1.f2` expression.
+fn self_field_chain(seg: &[Stat]) -> Option<(String, Expr)> {
+    let mut name: Option<String> = None;
+    let mut cur: Option<Expr> = None;
+    for st in seg {
+        let Stat::Assign { targets, values } = st else {
+            return None;
+        };
+        let ([Expr::Name(n)], [Expr::Field { object, field }]) =
+            (targets.as_slice(), values.as_slice())
+        else {
+            return None;
+        };
+        if !matches!(&**object, Expr::Name(on) if on == n) {
+            return None;
+        }
+        match &name {
+            None => name = Some(n.clone()),
+            Some(m) if m != n => return None,
+            _ => {}
+        }
+        let base = cur.take().unwrap_or_else(|| Expr::Name(n.clone()));
+        cur = Some(Expr::Field {
+            object: Box::new(base),
+            field: field.clone(),
+        });
+    }
+    Some((name?, cur?))
+}
+
+/// Is every jump to `want` a conditional jump inside `[from, want)`?
+///
+/// Used by `or_link_shape` to let a link START be a branch target: in
+/// `A or (B and C) or D` the `B` link's falsy jump lands on `D`'s first
+/// instruction, and that jump is part of the chain, not a foreign entry.
+fn only_chain_links_enter(code: &[u32], from: usize, want: usize) -> bool {
+    let mut pc = 0usize;
+    let mut found = false;
+    while pc < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        if is_control_flow_op(op) {
+            let t = match op {
+                LuauOpcode::JumpX => pc as i64 + insn_e(code[pc]) as i64 + 1,
+                _ => pc as i64 + insn_d(code[pc]) as i64 + 1,
+            };
+            if t == want as i64 {
+                if !(is_cond_jump_op(op) && pc >= from && pc < want) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    found
+}
+
+/// The bytecode shape of `if A or B [or C ..] then <body> end` behind a
+/// conditional jump whose FIRE path goes to `target` (the body).
+///
+/// `[jump_next, target)` is what an inline `if` would lift as the then-arm.
+/// It is an `or` link instead when it holds nothing but operand computation
+/// and conditional jumps: every jump but the last fires to `target` (more `or`
+/// terms) and the LAST one, which falls through into `target`, fires PAST it
+/// to `exit` (the body's skip). Returns the segments `(start, jump_pc)` in
+/// order, and `exit`.
+///
+/// Lifted as an inline `if`, the last link's `exit` lies past the arm
+/// `[jump_next, target)`, so `lift_instruction_range` drops it as out of range
+/// and the body runs on every path where the first link does not fire
+/// (`PropsBillboardSlider` proto@190 pc 59/68: `if 0.05 < |X| or 0.05 < |Y|`
+/// became `if 0.05 >= |X| then <|Y| discarded> end` and an unconditional body).
+///
+/// Refused unless `exit <= end` (the skip stays in this range), no pc of the
+/// segment is reached by any other jump (it is entered only by falling out of
+/// the first link), and no register the segment writes is read at the body or
+/// at the exit before being rewritten (that would be a value `or`).
+fn or_link_shape(
+    code: &[u32],
+    jump_next: usize,
+    target: usize,
+    end: usize,
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    if target <= jump_next || target > end || target >= code.len() {
+        if std::env::var("LUAU_OR_LINK_SHAPE_TRACE").is_ok() {
+            eprintln!("SHAPE none bounds jn={} t={} end={}", jump_next, target, end);
+        }
+        return None;
+    }
+    if std::env::var("LUAU_OR_LINK_DUMP").is_ok() {
+        let mut row = String::new();
+        let mut ww = jump_next;
+        while ww <= (target + 8).min(code.len() - 1) {
+            let op = LuauOpcode::from_u8(insn_op(code[ww]));
+            let size = if op.has_aux() { 2 } else { 1 };
+            row.push_str(&format!("{}:{:?}({},{}) ", ww, op, insn_d(code[ww]), if size > 1 { insn_c(code[ww]) } else { 0 }));
+            ww += size;
+        }
+        eprintln!("SHAPE_DUMP jn={} t={} end={} {}", jump_next, target, end, row);
+    }
+    let mut segs = Vec::new();
+    let mut seg_start = jump_next;
+    let mut exit = None;
+    let mut w = jump_next;
+    // p7_w18: `A or (B and C) or D`: B's falsy jump lands on D's first
+    // instruction (a link boundary), so a link start may be a branch target
+    // when every jump to it is one of this chain's own conditional links.
+    let skip_links = std::env::var_os("LUAU_NO_ORLINK_SKIP_LINK").is_none();
+    // (segment, its jump's fire target) before the exit is known.
+    let mut fires = Vec::new();
+    while w < target && w < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        let size = if op.has_aux() { 2 } else { 1 };
+        if pc_is_branch_target(code, w)
+            && !(skip_links && w == seg_start && w != jump_next && only_chain_links_enter(code, jump_next, w))
+        {
+            if std::env::var("LUAU_OR_LINK_SHAPE_TRACE").is_ok() {
+                eprintln!("SHAPE none branch_target w={} t={}", w, target);
+            }
+            return None;
+        }
+        // r12 fix (16 Dec): the compiler's redundant tail Jump into the body
+        // (pc 59 -> 60 in the JuiceBar fixture) is a pass-through, not an
+        // operand; counting it as one made or_link_shape miss the chain.
+        if op == LuauOpcode::Jump {
+            let t = (w as i64 + insn_d(code[w]) as i64 + 1) as usize;
+            if std::env::var("LUAU_OR_LINK_SHAPE_TRACE").is_ok() {
+                eprintln!("SHAPE jumpbranch w={} t={} target={} exit={:?} size={}", w, t, target, exit, size);
+            }
+            // r12 fix (16 Dec): the chain tail's FALSE-path unconditional Jump
+            // to `exit` sits inside [jump_next, target) (pc 59 -> 66 in the
+            // JuiceBar fixture: the last link's JUMPIF fired at 58, and the
+            // fall-through jump to exit is the tail, not an operand).
+            if t == target || exit.is_some_and(|e| t == e) {
+                w += size;
+                continue;
+            }
+        }
+        if is_cond_jump_op(op) {
+            let t = (w as i64 + insn_d(code[w]) as i64 + 1) as usize;
+            if w + size == target {
+                // r12 fix (16 Dec): the chain tail's exit can sit PAST the
+                // caller's lift range end (JuiceBar fixture: exit 66 vs end 64
+                // because the arm extension swallowed the tail Join). Refusing
+                // it there lost the whole or-chain; only a self/backward exit
+                // is a true rejection now.
+                // r13 bound (16 Dec): gate r6 dropped lobby 99.70 -> 99.57 and
+                // ouwland 99.84 -> 99.74 vs r5, so an UNBOUNDED past-end exit
+                // folds chains it should refuse. The JuiceBar fixture overshoots
+                // end by 2 (exit 66 vs end 64); anything further past end is a
+                // mis-fold, so bound the loosening to +2 instructions.
+                if t <= target || t > end + 2 {
+                    return None;
+                }
+                if t > end && std::env::var("LUAU_OR_LINK_DUMP").is_ok() {
+                    eprintln!("SHAPE exit_past_end w={} t={} end={}", w, t, end);
+                }
+                exit = Some(t);
+            }
+            fires.push(t);
+            segs.push((seg_start, w));
+            seg_start = w + size;
+        } else if !is_or_link_operand_op(code, w, op) {
+            if std::env::var("LUAU_OR_LINK_SHAPE_TRACE").is_ok() {
+                eprintln!("SHAPE none operand_op w={} op={:?} t={}", w, op, target);
+            }
+            return None;
+        }
+        w += size;
+    }
+    if w != target {
+        if std::env::var("LUAU_OR_LINK_SHAPE_TRACE").is_ok() {
+            eprintln!("SHAPE none overrun w={} t={}", w, target);
+        }
+        return None;
+    }
+    let exit = exit?;
+    // A middle link may also fire to `exit`: `if A or (B and C) then` (the
+    // `B` link skips the body like the last one). BloxFruits JuiceBar
+    // getMyNPC `if not q or (GetQueue and GetQueue(b)) then`: refused, the
+    // id checks were nested under `if q then` and the `not q` path lost.
+    let and_terms = std::env::var_os("LUAU_NO_ORLINK_AND_TERMS").is_none();
+    let last = fires.len().saturating_sub(1);
+    if fires.iter().take(last).any(|&t| {
+        t != target
+            && !(and_terms && t == exit)
+            && !(skip_links && segs.iter().skip(1).any(|&(s0, _)| s0 == t))
+    }) {
+        if std::env::var("LUAU_OR_LINK_SHAPE_TRACE").is_ok() {
+            eprintln!("SHAPE none mid_fire fires={:?} target={} exit={}", fires, target, exit);
+        }
+        return None;
+    }
+    // Followed along every control-flow path, counting every operand as a
+    // read. `reg_read_before_write` never counts a conditional jump's A, which
+    // let `local s = a == b and a or a:Clone()` through (v9
+    // LocalPoppablePlants pc 174-181: R14 read by the exit's JUMPIFEQ), and a
+    // straight-line scan let `local x = c and a + b or a` through (TopbarPlus
+    // `Overflow` updateBoundary pc 157-161: R18 rewritten at pc 183 on the
+    // fall-through, but read at pc 200 on the path that skips it).
+    // A NAMECALL writes its self slot A + 1 too: an operand register reused
+    // as that slot is dead, not carried (BloxFruits Animate stepAnimate: the
+    // `"run"` argument R6 is the next statement's NAMECALL self slot, and the
+    // refused chain lifted as `if not walk then local r = run end`).
+    let self_kill = std::env::var_os("LUAU_NO_ORLINK_NAMECALL_KILL").is_none();
+    let writes: Vec<usize> = range_writes_regs(code, jump_next, target);
+    let carries: Vec<usize> = writes
+        .iter()
+        .copied()
+        .filter(|&r| {
+            reg_maybe_live_ex(code, target, r, self_kill)
+                || reg_maybe_live_ex(code, exit, r, self_kill)
+        })
+        .collect();
+    if std::env::var("LUAU_OR_LINK_DUMP").is_ok() && !carries.is_empty() {
+        eprintln!(
+            "SHAPE carries jn={} t={} end={} writes={:?} carries={:?} live_target={:?} live_exit={:?}",
+            jump_next, target, end, writes, carries,
+            carries.iter().map(|&r| reg_maybe_live_ex(code, target, r, self_kill)).collect::<Vec<_>>(),
+            carries.iter().map(|&r| reg_maybe_live_ex(code, exit, r, self_kill)).collect::<Vec<_>>()
+        );
+    }
+    if !carries.is_empty() {
+        return None;
+    }
+    Some((segs, exit))
+}
+
+/// May `reg` be read at or after `start` before every path rewrites it?
+/// A bounded search over the control-flow graph (all jump kinds, LOADB skips,
+/// loop edges) counting any operand that names `reg` as a read
+/// ([`insn_reads_reg`], whose opcode list bounds what counts as a read).
+/// Running out of budget answers true.
+pub(super) fn reg_maybe_live(code: &[u32], start: usize, reg: usize) -> bool {
+    reg_maybe_live_ex(code, start, reg, false)
+}
+
+/// [`reg_maybe_live`]; with `namecall_self_write` a NAMECALL also kills `A + 1`
+/// (the self slot it writes), which `insn_writes_regs` does not list.
+pub(super) fn reg_maybe_live_ex(
+    code: &[u32],
+    start: usize,
+    reg: usize,
+    namecall_self_write: bool,
+) -> bool {
+    const BUDGET: usize = 4096;
+    let n = code.len();
+    let mut seen = vec![false; n];
+    let mut work = vec![start];
+    let mut steps = 0usize;
+    while let Some(pc) = work.pop() {
+        if pc >= n || seen[pc] {
+            continue;
+        }
+        seen[pc] = true;
+        steps += 1;
+        if steps > BUDGET {
+            return true;
+        }
+        if insn_reads_reg(code, pc, reg) {
+            return true;
+        }
+        if insn_writes_regs(code, pc).contains(&reg) {
+            continue;
+        }
+        if namecall_self_write
+            && LuauOpcode::from_u8(insn_op(code[pc])) == LuauOpcode::NameCall
+            && insn_a(code[pc]) as usize + 1 == reg
+        {
+            continue;
+        }
+        let insn = code[pc];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let next = pc + if op.has_aux() { 2 } else { 1 };
+        let jump = |d: i64| (pc as i64 + d + 1).max(0) as usize;
+        match op {
+            LuauOpcode::Return => {}
+            LuauOpcode::Jump | LuauOpcode::JumpBack => work.push(jump(insn_d(insn) as i64)),
+            LuauOpcode::JumpX => work.push(jump(insn_e(insn) as i64)),
+            LuauOpcode::LoadB if insn_c(insn) != 0 => work.push(pc + 1 + insn_c(insn) as usize),
+            _ if is_cond_jump_op(op)
+                || matches!(
+                    op,
+                    LuauOpcode::ForNPrep
+                        | LuauOpcode::ForNLoop
+                        | LuauOpcode::ForGPrep
+                        | LuauOpcode::ForGPrepINext
+                        | LuauOpcode::ForGPrepNext
+                        | LuauOpcode::ForGLoop
+                ) =>
+            {
+                work.push(jump(insn_d(insn) as i64));
+                work.push(next);
+            }
+            _ => work.push(next),
+        }
+    }
+    false
+}
+
+/// Registers the instruction at `pc` writes, per [`super::collect_body_writes`]
+/// minus the FASTCALL family: their A is a builtin id, not a register (the
+/// builtin's result lands in the CALL that follows). Counting it as a write
+/// made `math.abs`'s id 2 look like a write of R2 (PropsBillboardSlider).
+pub(super) fn insn_writes_regs(code: &[u32], pc: usize) -> Vec<usize> {
+    let op = LuauOpcode::from_u8(insn_op(code[pc]));
+    if matches!(
+        op,
+        LuauOpcode::FastCall
+            | LuauOpcode::FastCall1
+            | LuauOpcode::FastCall2
+            | LuauOpcode::FastCall2K
+            | LuauOpcode::FastCall3
+    ) {
+        return Vec::new();
+    }
+    super::collect_body_writes(code, pc, pc + 1)
+}
+
+/// Registers written anywhere in `[start, end)` (see [`insn_writes_regs`]).
+pub(super) fn range_writes_regs(code: &[u32], start: usize, end: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut pc = start;
+    while pc < end && pc < code.len() {
+        for r in insn_writes_regs(code, pc) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    out
+}
+
+/// Registers a conditional jump at `jpc` reads.
+fn cond_jump_reads(code: &[u32], jpc: usize) -> Vec<usize> {
+    let insn = code[jpc];
+    let op = LuauOpcode::from_u8(insn_op(insn));
+    let mut read = vec![insn_a(insn) as usize];
+    if matches!(
+        op,
+        LuauOpcode::JumpIfEq
+            | LuauOpcode::JumpIfNotEq
+            | LuauOpcode::JumpIfLE
+            | LuauOpcode::JumpIfNotLE
+            | LuauOpcode::JumpIfLT
+            | LuauOpcode::JumpIfNotLT
+    ) {
+        read.push((code.get(jpc + 1).copied().unwrap_or(0) & 0xFF) as usize);
+    }
+    read
+}
+
+/// Is `reg` read anywhere in `[body, upto]` (straight line) at or before the
+/// write at `upto`? The write instruction's own operands count.
+fn body_reads_before_write(code: &[u32], body: usize, upto: usize, reg: usize) -> bool {
+    let mut pc = body;
+    while pc <= upto && pc < code.len() {
+        if insn_reads_reg(code, pc, reg) {
+            return true;
+        }
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Does the body `[body, exit)` write a register that holds a bound name and
+/// may be read after the construct (on any path from `exit`), where the write
+/// cannot be carried out under that name? Returns the pc of that write.
+///
+/// Unpinned, neither way the inline `if` carries the write out is sound: a
+/// literal load parks the literal and the join restores the pre-branch file,
+/// so the store vanishes (v12 oracle `655ee3a6` proto@296: `if not D or
+/// type(D) ~= "string" then D = "error" end` lost `"error"`), and other writes
+/// are left to the arm merge seeding. Pinned, the write keeps its name unless
+/// the body also READS the entry value (an accumulator, `R1 = R1 .. x`): the
+/// two-arm merge seed assumes the arms never observe it and declares a FRESH
+/// local without the old value (BloxFruits `TextUtil` sanitizeStringForSave:
+/// the accumulator `len` became `local sel1` and every non-empty string
+/// concatenated nil). The old flat lift is wrong too, but it keeps the
+/// variable; such a chain is left to it.
+fn bound_join_write(
+    ctx: &DecompileContext,
+    code: &[u32],
+    regs: &[RegVal],
+    body: usize,
+    exit: usize,
+) -> Option<usize> {
+    let n = code.len();
+    // p7_w18: the `reads the entry value` hazard is the TWO-ARM merge seed
+    // (see above). With no else arm the folded construct is an ordinary
+    // elseless `if`, whose body may read and rewrite a bound local
+    // (`dps = HealthDisplay(zone, dps, world)` under
+    // `if not inst or not inst.config.DisableHealthScaling`, PS99
+    // 1166_BreakableFrontend updateBreakable pc 1103-1120). Leaving such a
+    // chain to the flat lift dropped the guard and ran the call
+    // unconditionally. Kill-switch: LUAU_NO_ORLINK_ELSELESS_ACC.
+    let elseless = std::env::var_os("LUAU_NO_ORLINK_ELSELESS_ACC").is_none()
+        && exit > body
+        && exit <= n
+        && !matches!(
+            LuauOpcode::from_u8(insn_op(code[exit - 1])),
+            LuauOpcode::Jump | LuauOpcode::JumpX | LuauOpcode::JumpBack
+        );
+    let mut w = body;
+    while w < exit && w < n {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        let size = if op.has_aux() { 2 } else { 1 };
+        for r in insn_writes_regs(code, w) {
+            if matches!(regs.get(r), Some(RegVal::Expr(Expr::Name(_))))
+                && (!ctx.is_pinned_reg(r as u8, w)
+                    || (!elseless && body_reads_before_write(code, body, w, r)))
+                && reg_maybe_live(code, exit, r)
+            {
+                return Some(w);
+            }
+        }
+        w += size;
+    }
+    None
+}
+
+/// Does the body `[body, exit)` copy (`MOVE x, r`) a register `r` that holds
+/// a parked, unnamed expression at the branch and is rewritten after the copy?
+/// Returns the pc of that MOVE.
+///
+/// The arm pre-materialisation names such a stale parked register as a local
+/// and pins it across the body, so the MOVE aliases the copy to that local and
+/// the later rewrite of `r` clobbers it (v9 `Morpher` makeInvisible pc 32-54:
+/// `self.className` parked in R2 by the chain before, body `MOVE R1 R2` then
+/// `LOADK R2`; the folded lift lost the `.Name` and `.Value` stores). The
+/// hazard is in the generic arm lift, not in the `or` fold, so such a chain is
+/// left to the old path rather than traded for a different wrong output.
+fn parked_alias_hazard(code: &[u32], regs: &[RegVal], body: usize, exit: usize) -> Option<usize> {
+    let n = code.len();
+    let mut w = body;
+    while w < exit && w < n {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        let size = if op.has_aux() { 2 } else { 1 };
+        if op == LuauOpcode::Move {
+            let r = insn_b(code[w]) as usize;
+            let parked =
+                matches!(regs.get(r), Some(RegVal::Expr(e)) if !matches!(e, Expr::Name(_)));
+            if parked && range_writes_regs(code, w + size, exit).contains(&r) {
+                return Some(w);
+            }
+        }
+        w += size;
+    }
+    None
+}
+
+/// Is `pc` the AUX word of an instruction, walking from `start`?
+fn aux_word_at(code: &[u32], start: usize, pc: usize) -> bool {
+    let mut w = start;
+    while w < pc && w < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        w += if op.has_aux() { 2 } else { 1 };
+    }
+    w != pc
+}
+
+/// Does a CONDITIONAL jump in the body `[body, exit)` land past `exit`?
+/// Returns its pc.
+///
+/// Then `exit` is not the join of an `if` statement but one arm of a value
+/// expression: `(A or B) and x or ""` compiles to the same links, a body that
+/// computes `x` and `JUMPIF`s over the `""` load at `exit` (RIVALS `Utility`
+/// TimeFormat2 pc 116-126). Lifted as `if A or B then <x> end` the `""` arm
+/// and the join are lost (the function's return collapsed to `return ""`).
+///
+/// A jump landing exactly ON `exit` is refused too when the body ends in an
+/// else-skip (`exit` starts an `else` arm): it is an `and` into that arm,
+/// `if (A or B) and C then <body> else <exit..>`, which a nested
+/// `if C then .. end` inside the body cannot express (v9 `lv_0907`
+/// CameraScript OnCameraMovementModeChange pc 84-118: the
+/// `arg1 == Classic.Name` test at pc 92 vanished).
+///
+/// A last-word JUMP that leaves the enclosing loop (`loop_end`) is a `break`,
+/// not an else-skip (BloxFruits JuiceBar getMyNPC: `elseif a.id == id then
+/// found = b break end` closing an `if not q or (G and G(b))` body).
+fn body_value_branch(
+    code: &[u32],
+    body: usize,
+    exit: usize,
+    loop_end: Option<usize>,
+) -> Option<usize> {
+    let n = code.len();
+    let mut skip_target: Option<i64> = None;
+    let has_else = exit > body && exit <= n && {
+        let last = exit - 1;
+        let op = LuauOpcode::from_u8(insn_op(code[last]));
+        let t = last as i64 + insn_d(code[last]) as i64 + 1;
+        // A one-word JUMP is the only way an arm's last word can be an
+        // else-skip; an AUX word at `exit - 1` decodes as garbage here, so it
+        // must also not be the second word of an AUX-carrying instruction.
+        let is_break = std::env::var_os("LUAU_NO_VALUE_BRANCH_BREAK").is_none()
+            && loop_end.map_or(false, |le| t >= le as i64);
+        let is_skip = op == LuauOpcode::Jump
+            && t > exit as i64
+            && !is_break
+            && !aux_word_at(code, body, last);
+        if is_skip {
+            skip_target = Some(t);
+        }
+        is_skip
+    };
+    let mut w = body;
+    while w < exit && w < n {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        let size = if op.has_aux() { 2 } else { 1 };
+        if is_cond_jump_op(op) {
+            let t = w as i64 + insn_d(code[w]) as i64 + 1;
+            // A nested `if` in the then-body whose false edge the compiler
+            // threaded straight to the merge (the else-skip's own target) is
+            // statement control flow, not a value arm.
+            if skip_target == Some(t) {
+                w += size;
+                continue;
+            }
+            if t > exit as i64 || (has_else && t == exit as i64) {
+                return Some(w);
+            }
+        }
+        w += size;
+    }
+    None
+}
+
+/// Does the body `[body, exit)` MOVE a table it built (NEWTABLE / DUPTABLE)
+/// into a register whose merge [`table_move_blocked`] keeps parked? Returns
+/// the pc of that MOVE.
+///
+/// That park exists for OR-guarded arms lifted the old, flat way, where a
+/// later phi path recovers the guard; it does not run once the `or` is folded,
+/// so the table would be lost outright (BloxFruits `ImageUtil` getAssetSprite
+/// pc 222-233: `if k2 == a or k2 == b then sel = {k, v2}` became an empty arm
+/// and a `sel` declared but never assigned). Such a chain is left to the old
+/// path.
+fn blocked_table_move(code: &[u32], body: usize, exit: usize) -> Option<usize> {
+    let n = code.len();
+    let mut last_table_write: Vec<usize> = Vec::new();
+    let mut w = body;
+    while w < exit && w < n {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        let size = if op.has_aux() { 2 } else { 1 };
+        let a = insn_a(code[w]) as usize;
+        if op == LuauOpcode::Move {
+            let b = insn_b(code[w]) as usize;
+            if last_table_write.contains(&b) && table_move_blocked(code, w, a) {
+                // p7_w18: a MOVE into a register that is dead at the exit (a
+                // call argument: `for _, f in ipairs({..})`) carries no value
+                // across the join, so there is nothing for the old park to
+                // recover and the chain can fold. Kill-switch:
+                // LUAU_NO_ORLINK_DEAD_MOVE.
+                let dead_at_exit = std::env::var_os("LUAU_NO_ORLINK_DEAD_MOVE").is_none()
+                    && !reg_maybe_live_ex(code, exit, a, true);
+                if !dead_at_exit {
+                    return Some(w);
+                }
+            }
+        }
+        let writes = insn_writes_regs(code, w);
+        last_table_write.retain(|r| !writes.contains(r));
+        if matches!(op, LuauOpcode::NewTable | LuauOpcode::DupTable) {
+            last_table_write.push(a);
+        }
+        w += size;
+    }
+    None
+}
+
+/// Fold the remaining links of `if A or B .. then` into one condition.
+///
+/// `first_fire` is the condition under which the jump at the head of the
+/// chain FIRES (jumps to the body at `target`). On a match of
+/// [`or_link_shape`] each segment's operand computation is lifted and its jump
+/// turned into a term: a link that fires to the body contributes its fire
+/// condition, the last link (which skips the body) its fall-through
+/// condition. Returns the condition under which the body runs and the exit
+/// pc; the caller then lifts the body `[target, exit)` exactly like an
+/// ordinary inline `if`.
+///
+/// A segment must lift to no statement, or to one `local n = v` where `n` is
+/// what its link tests (it is folded back into the term, keeping the operand
+/// short-circuited). Anything else returns None with the register file and
+/// the local tracker restored, and the caller lifts the old way. On success
+/// both are restored too: the operands exist only on the paths that reached
+/// their link, so nothing after the construct may read them.
+#[allow(clippy::too_many_arguments)]
+fn fold_or_link_condition(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    depth: usize,
+    regs: &mut Vec<RegVal>,
+    locals: &mut LocalTracker,
+    in_loop: bool,
+    first_fire: &Expr,
+    jump_next: usize,
+    target: usize,
+    end: usize,
+) -> Option<(Expr, usize)> {
+    if std::env::var("LUAU_NO_OR_LINK").is_ok() {
+        return None;
+    }
+    let code = &proto.code;
+    let (segs, exit) = or_link_shape(code, jump_next, target, end)?;
+    if std::env::var("LUAU_OR_LINK_DUMP").is_ok() {
+        eprintln!(
+            "FOLD_SHAPE jn={} t={} end={} segs={:?} exit={:?} le={:?}",
+            jump_next, target, end, segs, exit, ctx.current_loop_end
+        );
+    }
+    if ctx.current_loop_end.map_or(false, |le| exit >= le) {
+        if std::env::var("LUAU_OR_LINK_DUMP").is_ok() {
+            eprintln!("FOLD_GUARD_LOOP_END exit={:?} le={:?}", exit, ctx.current_loop_end);
+        }
+        return None;
+    }
+    let trace = std::env::var("LUAU_OR_LINK_TRACE").is_ok();
+    if let Some(w) = bound_join_write(ctx, code, regs, target, exit) {
+        if trace {
+            eprintln!(
+                "ORLINK\t{}\trefused\tbody={}\texit={}\tbound_join_write_pc={}",
+                super::current_dce_proto(),
+                target,
+                exit,
+                w
+            );
+        }
+        return None;
+    }
+    if let Some(w) = body_value_branch(code, target, exit, ctx.current_loop_end) {
+        if trace {
+            eprintln!(
+                "ORLINK	{}	refused	body={}	exit={}	value_branch_pc={}",
+                super::current_dce_proto(),
+                target,
+                exit,
+                w
+            );
+        }
+        return None;
+    }
+    if let Some(w) = blocked_table_move(code, target, exit) {
+        if trace {
+            eprintln!(
+                "ORLINK	{}	refused	body={}	exit={}	blocked_table_move_pc={}",
+                super::current_dce_proto(),
+                target,
+                exit,
+                w
+            );
+        }
+        return None;
+    }
+    if let Some(w) = parked_alias_hazard(code, regs, target, exit) {
+        if trace {
+            eprintln!(
+                "ORLINK	{}	refused	body={}	exit={}	parked_alias_move_pc={}",
+                super::current_dce_proto(),
+                target,
+                exit,
+                w
+            );
+        }
+        return None;
+    }
+    // The segment lifts are speculative: their operands are folded into the
+    // condition, and nothing they named or pinned may leak into the body lift.
+    let ctx_pre = ctx.clone();
+    let regs_pre = regs.clone();
+    let locals_pre = locals.clone();
+    let last = segs.len() - 1;
+    // Each link's term and whether it fires to the body (an `or` term) or
+    // skips it (an `and` term, see `or_link_shape`); combined right to left.
+    let mut terms: Vec<(Expr, bool)> = Vec::with_capacity(segs.len());
+    // p7_w18: for a link whose falsy jump lands on a LATER link's start (the
+    // `B` of `A or (B and C) or D`), the index of that link.
+    let mut skips: Vec<Option<usize>> = Vec::with_capacity(segs.len());
+    for (i, &(s, jpc)) in segs.iter().enumerate() {
+        let mut seg = Vec::new();
+        lift_instruction_range(
+            ctx,
+            proto,
+            proto_index,
+            depth + 1,
+            s,
+            jpc,
+            regs,
+            locals,
+            &mut seg,
+            in_loop,
+        );
+        let fall = super::extract_branch_condition(ctx, proto, jpc, regs);
+        let jt = (jpc as i64 + insn_d(code[jpc]) as i64 + 1) as usize;
+        let to_body = i != last && jt == target;
+        let skip_to = if i != last && jt != target && jt != exit {
+            segs.iter().position(|&(s0, _)| s0 == jt).filter(|&k| k > i)
+        } else {
+            None
+        };
+        let mut term = if to_body {
+            super::negate_condition(&fall)
+        } else {
+            fall
+        };
+        let ok = match seg.as_slice() {
+            [] => true,
+            [Stat::Local { names, values }] if names.len() == 1 && values.len() == 1 => {
+                let name = &names[0];
+                let holds = cond_jump_reads(code, jpc)
+                    .iter()
+                    .filter(
+                        |&&r| matches!(regs.get(r), Some(RegVal::Expr(Expr::Name(n))) if n == name),
+                    )
+                    .count();
+                if holds == 1 && !expr_references_name(&values[0], name) {
+                    super::replace_name_in_expr(&mut term, name, &values[0]);
+                    !expr_references_name(&term, name)
+                } else if holds == 0 && std::env::var_os("LUAU_NO_ORLINK_INNER_LOCAL").is_none() {
+                    // `local G = require(m)` read once inside the test
+                    // (`if G.GetQueue`): the call result exists only for this
+                    // operand (JuiceBar getMyNPC `require(game.G).GetQueue`).
+                    fold_link_locals(code, regs, &seg, &mut term, jpc)
+                } else {
+                    false
+                }
+            }
+            // p7_w18: `inst.config.Flag` when one register carries the whole
+            // chain (`Rate2 = Rate2.config; Rate2 = Rate2.Flag`, the entry
+            // value being the tested `inst`): fold it into the link's term.
+            chain if std::env::var_os("LUAU_NO_ORLINK_SELF_FIELD").is_none()
+                && self_field_chain(chain).is_some() =>
+            {
+                let Some((name, composed)) = self_field_chain(chain) else {
+                    return None;
+                };
+                let holds = cond_jump_reads(code, jpc)
+                    .iter()
+                    .filter(
+                        |&&r| matches!(regs.get(r), Some(RegVal::Expr(Expr::Name(n))) if *n == name),
+                    )
+                    .count();
+                if holds == 1 {
+                    super::replace_name_in_expr(&mut term, &name, &composed);
+                    true
+                } else {
+                    false
+                }
+            }
+            many if many.len() > 1 && std::env::var_os("LUAU_NO_ORLINK_INNER_LOCAL").is_none() => {
+                fold_link_locals(code, regs, many, &mut term, jpc)
+            }
+            _ => false,
+        };
+        if !ok {
+            *ctx = ctx_pre;
+            *regs = regs_pre;
+            *locals = locals_pre;
+            if trace {
+                eprintln!("ORLINK\tseg stmts={:?}\tterm={:?}", seg, term);
+                eprintln!(
+                    "ORLINK\t{}\trefused\tbody={}\texit={}\tseg={}..{}",
+                    super::current_dce_proto(),
+                    target,
+                    exit,
+                    s,
+                    jpc
+                );
+            }
+            return None;
+        }
+        terms.push((simplify_expr(&term), to_body));
+        skips.push(skip_to);
+    }
+    if std::env::var("LUAU_OR_LINK_DUMP").is_ok() {
+        for (i, (t, b)) in terms.iter().enumerate() {
+            eprintln!("TERMS[{}] to_body={} {:?}", i, b, t);
+        }
+    }
+    let n_terms = terms.len();
+    if skips.iter().any(|k| k.is_some()) {
+        // `A or (B and C) or D`: compose with the skip links. Refused (state
+        // restored) for any shape the composition does not model.
+        let cond = compose_skip_chain(&terms, &skips).map(|rest| Expr::BinOp {
+            left: Box::new(first_fire.clone()),
+            op: BinOp::Or,
+            right: Box::new(rest),
+        });
+        *ctx = ctx_pre;
+        *regs = regs_pre;
+        *locals = locals_pre;
+        if trace {
+            eprintln!(
+                "ORLINK\t{}\tskipfold\tbody={}\texit={}\tlinks={}\tok={}",
+                super::current_dce_proto(),
+                target,
+                exit,
+                n_terms,
+                cond.is_some()
+            );
+        }
+        return cond.map(|c| (c, exit));
+    }
+    if terms.iter().take(n_terms - 1).all(|(_, b)| *b) {
+        // A plain `or` chain: keep the left-nested shape it always had.
+        let cond = terms
+            .into_iter()
+            .fold(first_fire.clone(), |acc, (t, _)| Expr::BinOp {
+                left: Box::new(acc),
+                op: BinOp::Or,
+                right: Box::new(t),
+            });
+        *ctx = ctx_pre;
+        *regs = regs_pre;
+        *locals = locals_pre;
+        if trace {
+            eprintln!(
+                "ORLINK	{}	fold	body={}	exit={}	links={}",
+                super::current_dce_proto(),
+                target,
+                exit,
+                n_terms
+            );
+        }
+        return Some((cond, exit));
+    }
+    let mut rest: Option<Expr> = None;
+    for (term, to_body) in terms.into_iter().rev() {
+        rest = Some(match rest {
+            None => term,
+            Some(r) => Expr::BinOp {
+                left: Box::new(term),
+                op: if to_body { BinOp::Or } else { BinOp::And },
+                right: Box::new(r),
+            },
+        });
+    }
+    let cond = Expr::BinOp {
+        left: Box::new(first_fire.clone()),
+        op: BinOp::Or,
+        right: Box::new(rest?),
+    };
+    *ctx = ctx_pre;
+    *regs = regs_pre;
+    *locals = locals_pre;
+    if trace {
+        eprintln!(
+            "ORLINK\t{}\tfold\tbody={}\texit={}\tlinks={}",
+            super::current_dce_proto(),
+            target,
+            exit,
+            segs.len()
+        );
+    }
+    Some((cond, exit))
+}
+
+/// Fold a segment that lifted to a chain of `local n = v` statements back
+/// into its link `term`, innermost last: each local must be read exactly once,
+/// by the next local's value (or by `term` for the last), and the host must
+/// evaluate nothing else that calls (so substituting cannot reorder side
+/// effects). A local still held in a register must be dead on both edges of
+/// the link's jump. Leaves `term` unchanged and returns false on a refusal.
+fn fold_link_locals(
+    code: &[u32],
+    regs: &[RegVal],
+    seg: &[Stat],
+    term: &mut Expr,
+    jpc: usize,
+) -> bool {
+    let mut host = term.clone();
+    let mut held_values: Vec<(String, Expr)> = Vec::new();
+    for st in seg {
+        match st {
+            Stat::Local { names, values } if names.len() == 1 && values.len() == 1 => {
+                held_values.push((names[0].clone(), values[0].clone()));
+            }
+            _ => return false,
+        }
+    }
+    // Substitute front to back; the host of local i is the value of local
+    // i + 1 (which then carries it on) or `term` for the last.
+    let n = held_values.len();
+    let mut values: Vec<Expr> = held_values.iter().map(|(_, v)| v.clone()).collect();
+    for i in 0..n {
+        let (name, _) = &held_values[i];
+        let value = values[i].clone();
+        if expr_references_name(&value, name) {
+            return false;
+        }
+        // Later locals may not read it either.
+        if values
+            .iter()
+            .skip(i + 2)
+            .any(|v| expr_references_name(v, name))
+        {
+            return false;
+        }
+        let target_expr: &mut Expr = if i + 1 == n {
+            &mut host
+        } else {
+            &mut values[i + 1]
+        };
+        if super::count_name_reads_in_expr(target_expr, name) != 1 {
+            return false;
+        }
+        if super::expr_contains_call(&value) && !host_calls_only_at_top(target_expr, name) {
+            return false;
+        }
+        let held = regs
+            .iter()
+            .any(|v| matches!(v, RegVal::Expr(Expr::Name(x)) if x == name));
+        if held && !local_reg_dead_after_jump(code, regs, name, jpc) {
+            return false;
+        }
+        super::replace_name_in_expr(target_expr, name, &value);
+        if expr_references_name(target_expr, name) {
+            return false;
+        }
+    }
+    *term = host;
+    true
+}
+
+/// With `name` blanked out, does `host` call nothing except (possibly) at its
+/// top level, a call whose callee and arguments are call-free?
+fn host_calls_only_at_top(host: &Expr, name: &str) -> bool {
+    let mut blank = host.clone();
+    super::replace_name_in_expr(&mut blank, name, &Expr::Nil);
+    match &blank {
+        Expr::Call { func, args } => {
+            !super::expr_contains_call(func) && !args.iter().any(super::expr_contains_call)
+        }
+        Expr::MethodCall { object, args, .. } => {
+            !super::expr_contains_call(object) && !args.iter().any(super::expr_contains_call)
+        }
+        other => !super::expr_contains_call(other),
+    }
+}
+
+/// Is every register holding the local `name` dead on both edges of the
+/// conditional jump at `jpc` (the fall-through and the fire target)?
+fn local_reg_dead_after_jump(code: &[u32], regs: &[RegVal], name: &str, jpc: usize) -> bool {
+    let op = LuauOpcode::from_u8(insn_op(code[jpc]));
+    let next = jpc + if op.has_aux() { 2 } else { 1 };
+    let fire = (jpc as i64 + insn_d(code[jpc]) as i64 + 1) as usize;
+    let held: Vec<usize> = regs
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| matches!(v, RegVal::Expr(Expr::Name(n)) if n == name))
+        .map(|(r, _)| r)
+        .collect();
+    !held.is_empty()
+        && held.iter().all(|&r| {
+            !reg_maybe_live_ex(code, next, r, true) && !reg_maybe_live_ex(code, fire, r, true)
+        })
+}
+
+/// `a and <value> or c` over computed values compiles to
+///
+/// ```text
+///     JUMPIF*  cond -> ELSE        ; cond false: take the `or` arm
+///     <THEN: computes Rx>
+///     JUMPIF   Rx   -> JOIN        ; Rx truthy: keep it, skip the `or` arm
+/// ELSE: <pure arithmetic into Rx>  ; reached from the cond jump AND from the
+///                                  ; fall-through when Rx was falsy
+/// JOIN:
+/// ```
+///
+/// The `then` arm ends in a conditional jump PAST the arm (`target`), which the
+/// arm lift discards, so the `or` arm ran unconditionally after the `if`.
+/// Returns `JOIN` when the shape matches, so the caller can lift the `then` arm
+/// as `[then_start, JOIN)` (its own `JUMPIF` then becomes an inline
+/// `if not Rx then <ELSE> end`) with ELSE also as the plain else arm. ELSE is
+/// duplicated in the output, so it must be straight-line, call-free arithmetic
+/// that nothing else jumps into.
+fn cond_else_skip_join(
+    code: &[u32],
+    then_start: usize,
+    target: usize,
+    end: usize,
+) -> Option<usize> {
+    if std::env::var("LUAU_NO_COND_ELSE_SKIP").is_ok() {
+        return None;
+    }
+    if target <= then_start + 1 || target > code.len() {
+        return None;
+    }
+    let last_pc = target - 1;
+    let last = code[last_pc];
+    let lop = LuauOpcode::from_u8(insn_op(last));
+    if !matches!(lop, LuauOpcode::JumpIf | LuauOpcode::JumpIfNot) {
+        return None;
+    }
+    let join = (last_pc as i32 + insn_d(last) as i32 + 1) as usize;
+    if join <= target || join > end || join > code.len() {
+        return None;
+    }
+    // The tested register must be computed by the arm itself.
+    let reg = insn_a(last) as usize;
+    let mut computed = false;
+    let mut pc = then_start;
+    while pc < last_pc {
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        if is_control_flow_op(op) {
+            return None;
+        }
+        if insn_a(code[pc]) as usize == reg {
+            computed = true;
+        }
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    if !computed {
+        return None;
+    }
+    // ELSE: call-free arithmetic and loads only.
+    let mut pc = target;
+    let mut has_arith = false;
+    while pc < join {
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        match op {
+            LuauOpcode::Add
+            | LuauOpcode::Sub
+            | LuauOpcode::Mul
+            | LuauOpcode::Div
+            | LuauOpcode::Pow
+            | LuauOpcode::AddK
+            | LuauOpcode::SubK
+            | LuauOpcode::MulK
+            | LuauOpcode::DivK
+            | LuauOpcode::PowK
+            | LuauOpcode::SubRK
+            | LuauOpcode::DivRK => {
+                has_arith = true;
+            }
+            LuauOpcode::LoadN | LuauOpcode::LoadK | LuauOpcode::LoadB | LuauOpcode::Move => {}
+            _ => return None,
+        }
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    if !has_arith {
+        return None;
+    }
+    // Nothing may jump into the middle of ELSE.
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        if is_control_flow_op(op) {
+            let t = match op {
+                LuauOpcode::JumpX => pc as i64 + insn_e(code[pc]) as i64 + 1,
+                _ => pc as i64 + insn_d(code[pc]) as i64 + 1,
+            };
+            if t > target as i64 && t < join as i64 {
+                return None;
+            }
+        }
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    Some(join)
 }
 
 fn detect_else_skip(
@@ -520,6 +2313,7 @@ fn detect_else_skip(
     then_start: usize,
     target: usize,
     end: usize,
+    exit_ctx: Option<(&Proto, usize, bool)>,
 ) -> (usize, Option<(usize, usize)>) {
     if target <= then_start || target > code.len() {
         return (target, None);
@@ -536,10 +2330,50 @@ fn detect_else_skip(
         _ => return (target, None),
     };
     let ok = jump_target > target && jump_target <= end;
+    // S1 (guard_to_shared_exit): an else-skip whose destination is where this
+    // range exits to is a jump to the range end; the else arm runs to `end`.
+    // See `oor_guard::else_skip_exit_alias`. Non-loop only (`exit_ctx`).
+    let exit_alias = !ok
+        && jump_target > target
+        && exit_ctx.map_or(false, |(proto, pc, in_loop)| {
+            oor_guard::else_skip_exit_alias(
+                code,
+                proto,
+                pc,
+                then_start,
+                target,
+                end,
+                last_pc,
+                jump_target,
+                in_loop,
+            )
+        });
+    if exit_alias {
+        return (last_pc, Some((target, end)));
+    }
+    // Threaded join (in loops too): the compiler sent the then-arm straight
+    // to the ENCLOSING join because the instruction at `end` is that
+    // enclosing arm's own `JUMP -> jump_target`. The else arm [target, end)
+    // falls off its end into the same jump, so the diamond closes at `end`.
+    // Without this the then-arm's jump is minted as `continue` and skips the
+    // latch (`if v == 31 then n += 1 else n -= 1 end; i += 1` hung).
+    if !ok && jump_target > end && threaded_join_else(code, target, end, jump_target) {
+        if std::env::var("LUAU_ELSE_TRACE").is_ok() {
+            eprintln!(
+                "ELSE_SKIP threaded then=[{},{}) else=[{},{}) join={}",
+                then_start, last_pc, target, end, jump_target
+            );
+        }
+        return (last_pc, Some((target, end)));
+    }
     if std::env::var("LUAU_ELSE_TRACE").is_ok() {
         eprintln!(
             "ELSE_SKIP then_start={} target={} end={} last_pc={} jump_target={} -> {}",
-            then_start, target, end, last_pc, jump_target,
+            then_start,
+            target,
+            end,
+            last_pc,
+            jump_target,
             if ok { "ELSE" } else { "reject" }
         );
     }
@@ -550,12 +2384,54 @@ fn detect_else_skip(
     }
 }
 
+/// Is `[target, end)` an else arm whose fall-off reaches `code[end]`, an
+/// unconditional `JUMP` to `join`? Only then do the then-arm's `JUMP join`
+/// and the else arm meet at `end`. Kill switch `LUAU_NO_THREADED_ELSE`.
+fn threaded_join_else(code: &[u32], target: usize, end: usize, join: usize) -> bool {
+    if std::env::var_os("LUAU_NO_THREADED_ELSE").is_some() || target >= end || end >= code.len() {
+        return false;
+    }
+    if LuauOpcode::from_u8(insn_op(code[end])) != LuauOpcode::Jump {
+        return false;
+    }
+    if (end as i64 + insn_d(code[end]) as i64 + 1) != join as i64 {
+        return false;
+    }
+    // The else arm must be straight-line up to `end`: its last instruction
+    // must not leave (RETURN/JUMP/JUMPBACK) and nothing inside it may jump
+    // outside [target, end].
+    let mut pc = target;
+    let mut last = target;
+    while pc < end {
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        if is_control_flow_op(op) {
+            let t = match op {
+                LuauOpcode::JumpX => pc as i64 + insn_e(code[pc]) as i64 + 1,
+                _ => pc as i64 + insn_d(code[pc]) as i64 + 1,
+            };
+            if t < target as i64 || t > end as i64 {
+                return false;
+            }
+        }
+        last = pc;
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    if pc != end {
+        return false;
+    }
+    let lop = LuauOpcode::from_u8(insn_op(code[last]));
+    !matches!(
+        lop,
+        LuauOpcode::Return | LuauOpcode::Jump | LuauOpcode::JumpBack | LuauOpcode::JumpX
+    )
+}
+
 /// Does any branch or jump in this proto target `want`?
 ///
 /// Used to tell a genuinely dead tail from one the walk merely stopped short
 /// of: an instruction something jumps TO is reachable regardless of the path
 /// that was just abandoned.
-fn pc_is_branch_target(code: &[u32], want: usize) -> bool {
+pub(super) fn pc_is_branch_target(code: &[u32], want: usize) -> bool {
     let mut pc = 0usize;
     while pc < code.len() {
         let op = LuauOpcode::from_u8(insn_op(code[pc]));
@@ -573,8 +2449,262 @@ fn pc_is_branch_target(code: &[u32], want: usize) -> bool {
     false
 }
 
+/// Does control resuming at `resume_pc` leave the loop?
+///
+/// A `while true` loop is lifted block by block, and a block the structurer
+/// left out of the loop body (a loop-exit `return`) is lifted AFTER the loop.
+/// When a guard `if c then continue end` is followed by such a block, control
+/// reaching it exits the loop, and the loop body must end in a `break` there
+/// rather than run on into its latch. Refuses unless every body block at or
+/// past `resume_pc` is a bare back edge, so no real body code can be shadowed
+/// by the `break`.
+pub(super) fn fallthrough_leaves_loop(
+    body: Option<&[(usize, usize)]>,
+    code: &[u32],
+    resume_pc: usize,
+) -> bool {
+    let Some(body) = body else { return false };
+    if body.iter().any(|&(s, e)| s <= resume_pc && resume_pc < e) {
+        return false;
+    }
+    body.iter()
+        .filter(|&&(s, _)| s >= resume_pc)
+        .all(|&(s, e)| {
+            e == s + 1
+                && s < code.len()
+                && matches!(
+                    LuauOpcode::from_u8(insn_op(code[s])),
+                    LuauOpcode::JumpBack | LuauOpcode::ForNLoop | LuauOpcode::ForGLoop
+                )
+        })
+}
+
+/// Emit the out-of-range in-loop guard `if <condition> then continue|break end`.
+/// A `continue` whose fall-through leaves the loop is followed by a `break`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_oor_loop_guard(
+    stmts: &mut Vec<Stat>,
+    condition: Expr,
+    code: &[u32],
+    next_pc: usize,
+    end: usize,
+    target: usize,
+    loop_end: Option<usize>,
+    loop_body: Option<&[(usize, usize)]>,
+    emitted: Option<EmittedLoop>,
+) {
+    let jump_pc = next_pc.saturating_sub(1);
+    let is_continue = forward_target_is_continue(code, jump_pc, target, loop_end, emitted)
+        && !lands_on_loop_exit_pad(code, jump_pc, target, loop_body);
+    stmts.push(Stat::If {
+        condition,
+        then_body: vec![if is_continue {
+            Stat::Continue
+        } else {
+            Stat::Break
+        }],
+        elseif_clauses: vec![],
+        else_body: None,
+    });
+    if is_continue && next_pc == end && fallthrough_leaves_loop(loop_body, code, next_pc) {
+        stmts.push(Stat::Break);
+    }
+}
+
+/// In-loop out-of-range conditional at `cond_pc`'s successor `jump_pc`: when the
+/// conditional skips exactly one instruction (`target == jump_pc + 1`) and that
+/// instruction is a forward `JUMP`, the shape is `if <not taken> then
+/// continue|break end`. Returns `Some(is_continue)`.
+pub(super) fn lone_exit_jump_after(
+    code: &[u32],
+    jump_pc: usize,
+    target: usize,
+    loop_end: Option<usize>,
+    emitted: Option<EmittedLoop>,
+) -> Option<bool> {
+    if jump_pc >= code.len() || target != jump_pc + 1 {
+        return None;
+    }
+    let jt = match LuauOpcode::from_u8(insn_op(code[jump_pc])) {
+        LuauOpcode::Jump => (jump_pc as i64 + insn_d(code[jump_pc]) as i64 + 1) as usize,
+        LuauOpcode::JumpX => (jump_pc as i64 + insn_e(code[jump_pc]) as i64 + 1) as usize,
+        _ => return None,
+    };
+    if jt <= target {
+        return None;
+    }
+    // Only the INNERMOST enclosing loop's own latch is a `continue`. A target
+    // past that latch (even an outer loop's latch, which is where an inner
+    // loop's exit lands when it is the last statement of the outer body) is a
+    // `break`. A mid-body forward skip is neither: leave it alone.
+    // A jump to the latch of the innermost EMITTED loop is a `continue` even
+    // when collapsed raw loops sit between (they are not in the output).
+    // A loop that prints its condition recompute as trailing body statements
+    // must not gain a `continue` from the latch rule: the jump would skip the
+    // recompute. Such a loop keeps the pre-latch-fix reading (`jt < loop_end`).
+    let keeps_recompute = emitted.map_or(false, |e| e.trailing_recompute);
+    let before_latch_rule = loop_end.map_or(false, |le| jt < le);
+    if is_emitted_latch(code, jump_pc, jt, emitted.and_then(|e| e.latch)) {
+        return Some(if keeps_recompute {
+            before_latch_rule
+        } else {
+            true
+        });
+    }
+    match own_latch(code, jump_pc) {
+        Some(latch) if jt == latch => Some(if keeps_recompute {
+            before_latch_rule
+        } else {
+            true
+        }),
+        Some(latch) if jt < latch => None,
+        Some(_) => Some(false),
+        None => {
+            if loop_end.map_or(false, |le| jt < le) {
+                None
+            } else {
+                Some(false)
+            }
+        }
+    }
+}
+
+/// Does `[start, end)` hold a call? A loop header that recomputes its condition
+/// through a call (`Ended()`, `task.wait()`, `IsFocused()`) prints that call as
+/// a trailing body statement; pure loads fold into the condition expression and
+/// leave nothing for a `continue` to skip.
+pub(super) fn range_has_call(code: &[u32], start: usize, end: usize) -> bool {
+    let mut pc = start;
+    while pc < end.min(code.len()) {
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        if matches!(op, LuauOpcode::Call | LuauOpcode::NameCall) {
+            return true;
+        }
+        pc += 1 + op.has_aux() as usize;
+    }
+    false
+}
+
+fn is_back_edge_op(op: LuauOpcode) -> bool {
+    matches!(
+        op,
+        LuauOpcode::ForNLoop | LuauOpcode::ForGLoop | LuauOpcode::JumpBack
+    )
+}
+
+/// The pc of the back-edge instruction (FORNLOOP, FORGLOOP or JUMPBACK) of the
+/// innermost loop that encloses `pc`: the first back-edge after `pc` whose
+/// target (the loop head) is at or before `pc`. For FORGLOOP this is the pc of
+/// the op itself, not its aux word.
+pub(super) fn own_latch(code: &[u32], pc: usize) -> Option<usize> {
+    if pc >= code.len() {
+        return None;
+    }
+    // Walk instruction by instruction: an AUX word can carry any low byte, so
+    // reading it as an opcode would invent a back edge.
+    let mut l = pc + 1 + LuauOpcode::from_u8(insn_op(code[pc])).has_aux() as usize;
+    while l < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[l]));
+        if is_back_edge_op(op) {
+            let head = l as i64 + insn_d(code[l]) as i64 + 1;
+            if head <= pc as i64 {
+                return Some(l);
+            }
+        }
+        l += 1 + op.has_aux() as usize;
+    }
+    None
+}
+
+/// Is `jt` the back-edge op of the innermost EMITTED loop (`emitted`) and does
+/// that loop enclose a jump at `pc`? The raw loops between `pc` and it were
+/// collapsed or peeled, so such a jump is a `continue` of the emitted loop.
+pub(super) fn is_emitted_latch(code: &[u32], pc: usize, jt: usize, emitted: Option<usize>) -> bool {
+    emitted == Some(jt)
+        && jt > pc
+        && jt < code.len()
+        && is_back_edge_op(LuauOpcode::from_u8(insn_op(code[jt])))
+        && jt as i64 + insn_d(code[jt]) as i64 + 1 <= pc as i64
+}
+
+/// Is `reg` read at or after `from` before the first instruction that
+/// overwrites it, scanning in pc order (call results and the NAMECALL self slot
+/// count as overwrites)? Linear, so it ignores branches: a miss only means the
+/// register is rewritten on the straight-line path first.
+pub(super) fn reg_read_before_overwrite(code: &[u32], from: usize, reg: usize) -> bool {
+    let mut pc = from;
+    while pc < code.len() {
+        let insn = code[pc];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        if insn_reads_reg(code, pc, reg) {
+            return true;
+        }
+        let a = insn_a(insn) as usize;
+        let c = insn_c(insn) as usize;
+        let overwrites = match op {
+            LuauOpcode::Call => reg >= a && (c == 0 || reg + 1 < a + c),
+            LuauOpcode::NameCall => reg == a || reg == a + 1,
+            _ => a == reg && insn_defines_reg_a(op),
+        };
+        if overwrites {
+            return false;
+        }
+        pc += 1 + op.has_aux() as usize;
+    }
+    false
+}
+
+/// Kill switch for the in-loop mid-body forward-skip lift and the loop-exit-pad
+/// `break` reading that goes with it. Set `LUAU_NO_MIDBODY_LIFT` to restore the
+/// previous behaviour.
+pub(super) fn midbody_lift_enabled() -> bool {
+    std::env::var("LUAU_NO_MIDBODY_LIFT").is_err()
+}
+
+/// Does a forward jump from `pc` to `target` land on a loop-exit landing pad?
+/// The pad is code between the loop body's last body block and its latch that
+/// the structurer left OUT of the body (it is lifted after the loop). Its pc is
+/// inside the loop's pc span, so the `jt < loop_end` reading called the jump a
+/// `continue`; it leaves the loop, so it is a `break`.
+pub(super) fn lands_on_loop_exit_pad(
+    code: &[u32],
+    pc: usize,
+    target: usize,
+    loop_body: Option<&[(usize, usize)]>,
+) -> bool {
+    midbody_lift_enabled()
+        && loop_body.is_some_and(|body| {
+            !body.is_empty()
+                && !body.iter().any(|&(s, e)| s <= target && target < e)
+                && own_latch(code, pc) != Some(target)
+        })
+}
+
+/// Does a forward jump from `pc` to `jt` inside a loop read as `continue`?
+/// True when `jt` is the latch of the innermost enclosing loop. A back-edge
+/// target that is NOT that latch (an outer loop's) is a `break`. Otherwise the
+/// older `jt < loop_end` reading applies.
+pub(super) fn forward_target_is_continue(
+    code: &[u32],
+    pc: usize,
+    jt: usize,
+    loop_end: Option<usize>,
+    emitted: Option<EmittedLoop>,
+) -> bool {
+    let keeps_recompute = emitted.map_or(false, |e| e.trailing_recompute);
+    if own_latch(code, pc) == Some(jt)
+        || is_emitted_latch(code, pc, jt, emitted.and_then(|e| e.latch))
+    {
+        return !keeps_recompute || loop_end.map_or(false, |le| jt < le);
+    }
+    if jt < code.len() && is_back_edge_op(LuauOpcode::from_u8(insn_op(code[jt]))) {
+        return false;
+    }
+    loop_end.map_or(false, |le| jt < le)
+}
+
 /// Is `op` a control-flow instruction (any branch, jump, loop header or return)?
-fn is_control_flow_op(op: LuauOpcode) -> bool {
+pub(super) fn is_control_flow_op(op: LuauOpcode) -> bool {
     matches!(
         op,
         LuauOpcode::Jump
@@ -623,7 +2753,7 @@ fn is_control_flow_op(op: LuauOpcode) -> bool {
 /// Only a properly remapped `CAPTURE` counts. The structural fallback used
 /// elsewhere for shuffled Roblox bytecode merely *guesses*, and a misfire must
 /// not be escalated into silently dropping a binding.
-fn reg_is_open_ref_capture(code: &[u32], upto_pc: usize, a: usize) -> bool {
+pub(super) fn reg_is_open_ref_capture(code: &[u32], upto_pc: usize, a: usize) -> bool {
     let mut open = false;
     let mut i = 0usize;
     let end = upto_pc.min(code.len());
@@ -651,6 +2781,52 @@ fn reg_is_open_ref_capture(code: &[u32], upto_pc: usize, a: usize) -> bool {
     open
 }
 
+/// Will `reg`, as written by the instruction at `pc`, be captured BY REFERENCE
+/// before anything else rewrites or releases it?
+///
+/// Such a value is observed through the closure's upvalue, so it has no
+/// register-file reader the lazy inliner can see: parking it (a leaf-leaf
+/// `BinOp` such as `ADDK R8 R9 + K` looks inlinable) drops the write and the
+/// closure reads a never-assigned local (HugePartyUtil `isOver = now + 90`).
+/// The scan is linear and stops at the next write of `reg`, a `CLOSEUPVALS`
+/// that releases it, or a `RETURN`.
+///
+/// Only a capture that some forward jump SKIPS counts (the first capture sits
+/// in a conditional arm): that is where the parked value is lost at the join.
+/// When every path reaches the capture, the existing flush-at-capture logic
+/// already materialises the value at its first use.
+pub(super) fn reg_ref_captured_ahead(code: &[u32], pc: usize, reg: usize) -> bool {
+    let first = LuauOpcode::from_u8(insn_op(code[pc]));
+    let mut i = pc + if first.has_aux() { 2 } else { 1 };
+    let mut furthest_jump = 0usize;
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        match op {
+            LuauOpcode::Capture => {
+                if insn_a(insn) == 1 && insn_b(insn) as usize == reg {
+                    return furthest_jump > i;
+                }
+            }
+            LuauOpcode::CloseUpvals if (insn_a(insn) as usize) <= reg => return false,
+            LuauOpcode::Return => return false,
+            _ => {
+                if insn_writes_regs(code, i).contains(&reg) {
+                    return false;
+                }
+                if is_control_flow_op(op) {
+                    let target = i as i64 + 1 + ((insn >> 16) as u16 as i16) as i64;
+                    if target > i as i64 {
+                        furthest_jump = furthest_jump.max(target as usize);
+                    }
+                }
+            }
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
 /// Forward-looking twin of [`reg_is_open_ref_capture`]: the pc of the first
 /// `CLOSEUPVALS` at or after `from_pc` whose A operand closes `reg`
 /// (`A <= reg`), or `code.len()` when the capture stays open to the end of
@@ -672,6 +2848,56 @@ fn ref_capture_close_pc(code: &[u32], from_pc: usize, reg: usize) -> usize {
     code.len()
 }
 
+/// p11_w29 kill-switch: `LUAU_NO_P11W29_ALIAS_PIN` restores the old behaviour
+/// (a pinned write may assign through a read-only upvalue alias).
+pub(super) fn p11_w29_alias_pin_enabled() -> bool {
+    std::env::var_os("LUAU_NO_P11W29_ALIAS_PIN").is_none()
+}
+
+/// p11_w29: the pinned register currently holds a READ-ONLY alias of an
+/// upvalue (a plain GETUPVAL park, `record_alias_name`), the alias name is the
+/// binding the write would target, and this proto never stores that upvalue
+/// back (no SETUPVAL of it anywhere). Assigning to the alias name would then
+/// write the upvalue itself, which the bytecode never does.
+///
+/// Measured shape (v9 FacialAnimationStreaming onAnimatorAdded, pc70-75, the
+/// inlined `clearConnection`):
+///
+/// ```text
+///   GETUPVAL R4 U3          ; R4 = connections   (R4 pinned for the and-chain join)
+///   GETTABLEKS R5 R0 "UserId"
+///   GETTABLE R3 R4[R5]
+///   LOADNIL  R4             ; a NEW value in the scratch slot
+///   SETTABLE R3[R2] R4      ; connections[uid][name] = nil
+/// ```
+///
+/// The pin gate saw `regs[R4] == Name("tbl") == current_name(R4)` and emitted
+/// `tbl = nil` (the module-level connection registry overwritten with nil),
+/// then indexed nil with `tbl[self.UserId][...] = tbl`. Two distinct slots
+/// (the upvalue and the scratch register) were collapsed into one name.
+/// Returning "not consumed" lets the caller park the value in the register,
+/// so the SETTABLE reads `nil` and the upvalue is left untouched.
+fn pinned_alias_write_would_clobber_upvalue(
+    ctx: &DecompileContext,
+    locals: &LocalTracker,
+    a: usize,
+    bound: &str,
+) -> bool {
+    if !p11_w29_alias_pin_enabled() {
+        return false;
+    }
+    let Some((upval, alias, _)) = locals.alias_upval_of(a) else {
+        return false;
+    };
+    if alias != bound {
+        return false;
+    }
+    let Some(proto) = ctx.current_proto_index.and_then(|pi| ctx.chunk.protos.get(pi)) else {
+        return false;
+    };
+    proto_never_setupvals(&proto.code, upval)
+}
+
 /// A write to a register the premateralizer PINNED must be EMITTED as an
 /// assignment to the pinned binding — the pin's whole contract is that the
 /// register's value is observable through another route (a post-join read, a
@@ -683,7 +2909,7 @@ fn ref_capture_close_pc(code: &[u32], from_pc: usize, reg: usize) -> usize {
 /// `store_complex` and the MOVE handler already honor the pin. This helper
 /// gives the DIRECT-PARK handlers (GETUPVAL / LOADNIL / GETGLOBAL — writers
 /// that never route through `store_complex`) the same path. Measured shape
-/// (a corpus module child "OnUpdate"): six nil-seeded locals, both diamond arms
+/// (538_RingPulse child "OnUpdate"): six nil-seeded locals, both diamond arms
 /// filling them purely via GETUPVAL — every arm write was parked, annihilated
 /// at the join, and the post-join reads minted six permanently-nil names.
 ///
@@ -695,8 +2921,93 @@ fn ref_capture_close_pc(code: &[u32], from_pc: usize, reg: usize) -> usize {
 ///    assign to, and a stale alias must not become an assignment target;
 ///  * a self-assign (`n = n`) emits nothing but still counts as consumed, so
 ///    the caller does not re-park an alias over the binding.
+/// The write to `reg` at `pc` is a scratch value for the SETTABLEKS/SETTABLE
+/// immediately after it (the instruction after `pc`, skipping an AUX word),
+/// and the pinned binding's name is still held by another register (the
+/// object alias). Then the write must PARK in `regs[reg]`: reassigning the
+/// pinned name would clobber the object itself (sakura incubator: `R5` pinned
+/// to the Attachment, `LOADK R5 "ChargeGlow"` then `SETTABLEKS R2 Name R5`
+/// became `proximityPrompt2 = "ChargeGlow"` and the field write vanished).
+/// `reg` counts in either slot: as the value (A) or as the object (B) — the
+/// latter is the PointLight build, where parking lets the SETTABLEKS
+/// materialize the constructor as a fresh local instead of reassigning the
+/// attachment's name.
+pub(super) fn pinned_write_is_settable_value(
+    code: &[u32],
+    pc: usize,
+    reg: usize,
+    regs: &[RegVal],
+    name: &str,
+) -> bool {
+    // The first instruction after `pc` (skipping an AUX word) that reads or
+    // writes `reg` must be the SETTABLEKS — a value load for the field
+    // (GETTABLEKS/LOADK into a scratch reg) may sit between the CALL and
+    // the store, but nothing may touch `reg` itself first.
+    let mut next = pc + 1;
+    if code
+        .get(pc)
+        .is_some_and(|&w| LuauOpcode::from_u8(insn_op(w)).has_aux())
+    {
+        next += 1;
+    }
+    let mut i = next;
+    let w = loop {
+        let Some(&w) = code.get(i) else { return false };
+        let op = LuauOpcode::from_u8(insn_op(w));
+        if insn_reads_reg(code, i, reg) || insn_writes_regs(code, i).contains(&reg) {
+            break w;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    };
+    let op = LuauOpcode::from_u8(insn_op(w));
+    if !matches!(
+        op,
+        LuauOpcode::SetTableKS | LuauOpcode::SetTable | LuauOpcode::SetTableN
+    ) || (insn_a(w) as usize != reg && insn_b(w) as usize != reg)
+    {
+        return false;
+    }
+    regs.iter().enumerate().any(|(o, r)| {
+        o != reg && matches!(r, RegVal::Expr(Expr::Name(n)) if n == name)
+    })
+}
+
+/// Is the first instruction ahead of `pc` that touches `reg` (straight-line,
+/// stopping at any jump) one that both reads and overwrites it — a
+/// NAMECALL/CALL/GETTABLEKS consuming the value as its receiver? Then the
+/// value never needs an assignment of its own before the chain.
+fn pinned_write_chain_receiver(code: &[u32], pc: usize, reg: usize) -> bool {
+    let mut next = pc + 1;
+    if code
+        .get(pc)
+        .is_some_and(|&w| LuauOpcode::from_u8(insn_op(w)).has_aux())
+    {
+        next += 1;
+    }
+    let mut i = next;
+    loop {
+        let Some(&w) = code.get(i) else { return false };
+        let op = LuauOpcode::from_u8(insn_op(w));
+        if op == LuauOpcode::Jump || is_cond_jump_op(op) || op == LuauOpcode::Return {
+            return false;
+        }
+        if insn_reads_reg(code, i, reg) || insn_writes_regs(code, i).contains(&reg) {
+            // Only a call consumes the write directly; a GETTABLEKS first
+            // touch is handled by store_complex once the alias is recorded.
+            return insn_reads_reg(code, i, reg)
+                && insn_writes_regs(code, i).contains(&reg)
+                && matches!(
+                    op,
+                    LuauOpcode::NameCall | LuauOpcode::Call | LuauOpcode::CallFb
+                );
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+}
+
 fn pinned_write_consumed(
     ctx: &DecompileContext,
+    code: &[u32],
     regs: &mut [RegVal],
     locals: &LocalTracker,
     stmts: &mut Vec<Stat>,
@@ -707,27 +3018,79 @@ fn pinned_write_consumed(
     if !ctx.is_pinned_reg(a as u8, pc) {
         return false;
     }
+    // The pinned identity is an upvalue ALIAS and this write gives the register
+    // a value of its own that no SETUPVAL stores back: assigning to the pinned
+    // name would assign to the upvalue.
+    if locals.alias_retire_pending(a) {
+        return false;
+    }
     let bound = match regs.get(a) {
         Some(RegVal::Expr(Expr::Name(n))) if locals.current_name(a) == Some(n.as_str()) => {
             n.clone()
         }
-        _ => return false,
+        // A CALL's callee overwrote regs[a] (GETTABLEKS parked the field
+        // expression), so the register no longer holds its own name — but
+        // the tracker binding is still the pinned identity, and a value
+        // consumed by the SETTABLEKS right after must park, not reassign.
+        _ => match locals.current_name(a) {
+            Some(n)
+                if pinned_write_is_settable_value(code, pc, a, regs, n) =>
+            {
+                regs[a] = RegVal::Expr(value);
+                return true;
+            }
+            other => {
+                let _ = other;
+                return false;
+            }
+        },
     };
+    // A value consumed by the SETTABLEKS right after never needs the
+    // assignment at all (in either slot), so it parks even when the pinned
+    // name aliases an upvalue — the clobber veto below is for values read
+    // later through the pinned name.
+    if pinned_write_is_settable_value(code, pc, a, regs, &bound) {
+        regs[a] = RegVal::Expr(value);
+        return true;
+    }
+    if pinned_alias_write_would_clobber_upvalue(ctx, locals, a, &bound) {
+        return false;
+    }
     // A generic `vN` binding is NOT a safe assignment target. Those names are
     // minted per-register (`reg_expr`'s v{idx} family) with no chunk-wide
     // uniqueness, `free_var_decls` folds every same-named orphan into ONE
     // chunk-top `local vN`, and the artifact-cleanup passes deliberately
     // treat `v\d+` locals as disposable (C10j drops, literal propagation).
     // Routing real dataflow through such a name conflates unrelated
-    // variables: on one corpus module the seed "v16" collided with an upvalue and two
+    // variables: on 551_Shop the seed "v16" collided with an upvalue and two
     // other protos' mints, a cleanup pass const-propagated a stale `0` into
     // the new reads, and the output gained `(0):TweenPosition(...)` — a
     // compile failure. Falling through keeps the old alias-park behavior for
     // exactly the generic-named minority.
-    if is_generic_placeholder(&bound) {
+    // A parameter's `argN` is declared in the signature: a real, unique
+    // binding, not a minted placeholder (BeeTypeStatsBox pushRowDef
+    // `else arg3 = Offset`, GETUPVAL into the parameter's register).
+    let is_param_binding = locals.is_param(a) && std::env::var_os("LUAU_NO_PARAM_PIN").is_none();
+    if is_generic_placeholder(&bound) && !is_param_binding {
         return false;
     }
     if matches!(&value, Expr::Name(s) if *s == bound) {
+        return true;
+    }
+    // A write whose value is consumed immediately as a chain receiver
+    // (NAMECALL/CALL/GETTABLEKS on the same register, straight-line ahead)
+    // needs no assignment of its own: the overwriting instruction reads the
+    // register through `regs`, and emitting `pinned = value` first would make
+    // the receiver read back as the pinned name instead of the value
+    // (MusicController `_UpdateSoundGroups`: GETUPVAL into pinned R5 then
+    // `Utility2:GetSetting(..)` emitted `Volume = Utility2` and the call
+    // parked, so the else arm lost the call entirely). Park the value and let
+    // the chain consume it; the CALL's own pinned write then assigns.
+    if std::env::var_os("LUAU_NO_CHAIN_PARK").is_none() && pinned_write_chain_receiver(code, pc, a) {
+        if std::env::var_os("LUAU_CHAIN_PARK_TRACE").is_some() {
+            eprintln!("CHAINPARK pc={pc} a={a} bound={bound} value={value:?}");
+        }
+        regs[a] = RegVal::Expr(value);
         return true;
     }
     stmts.push(Stat::Assign {
@@ -736,6 +3099,120 @@ fn pinned_write_consumed(
     });
     regs[a] = RegVal::Expr(Expr::Name(bound));
     true
+}
+
+/// Inline lift of `r = c and f(..) or nil`:
+/// `JUMPIFNOT c -> L; ..; CALL Rr .. 1; JUMPIF Rr -> L+1; L: LOADNIL Rr`.
+///
+/// The arm defines `r` (its old value is dead on both edges), so it starts a
+/// fresh binding. The generic inline-if path lifts the arm as a block-scoped
+/// `local`, then lets the LOADNIL park nil over the register, so the join reads
+/// a name nothing assigns. Returns the pc to resume at (the LOADNIL, which the
+/// caller's LOADNIL handler then skips) once the selection has been emitted.
+#[allow(clippy::too_many_arguments)]
+fn lift_nil_tail_call_select(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    depth: usize,
+    regs: &mut Vec<RegVal>,
+    locals: &mut LocalTracker,
+    stmts: &mut Vec<Stat>,
+    in_loop: bool,
+    branch_pc: usize,
+    jump_next: usize,
+    target: usize,
+    guard: &Expr,
+) -> Option<usize> {
+    if !super::nil_tail_gate::enabled(proto) {
+        return None;
+    }
+    let code = &proto.code;
+    let r = nil_tail_call_arm_reg(code, jump_next - 1, branch_pc, target)?;
+    if r >= regs.len()
+        || !locals.is_non_param(r)
+        || !super::nil_tail_gate::register_value_is_replaceable(&regs[r])
+    {
+        return None;
+    }
+    let regs_snapshot = regs.clone();
+    locals.forget_binding(r);
+    regs[r] = RegVal::Unknown;
+    let mut then_stmts = Vec::new();
+    // The arm ends with the `JUMPIF Rr` that skips the LOADNIL; it is the
+    // selection itself, not arm code.
+    lift_instruction_range(
+        ctx,
+        proto,
+        proto_index,
+        depth + 1,
+        jump_next,
+        target - 1,
+        regs,
+        locals,
+        &mut then_stmts,
+        in_loop,
+    );
+    let bound = match (&regs[r], then_stmts.last()) {
+        (RegVal::Expr(Expr::Name(n)), Some(Stat::Local { names, values }))
+            if names.len() == 1 && names[0] == *n && values.len() == 1 =>
+        {
+            Some((n.clone(), values[0].clone()))
+        }
+        _ => None,
+    };
+    *regs = regs_snapshot;
+    let Some((name, value)) = bound else {
+        // Unrecognised arm: emit it as the plain guarded block and let the
+        // LOADNIL handler run as before.
+        stmts.push(Stat::If {
+            condition: guard.clone(),
+            then_body: then_stmts,
+            elseif_clauses: vec![],
+            else_body: None,
+        });
+        return Some(target);
+    };
+    if then_stmts.len() == 1 {
+        let selected = Expr::BinOp {
+            left: Box::new(Expr::BinOp {
+                left: Box::new(guard.clone()),
+                op: BinOp::And,
+                right: Box::new(value),
+            }),
+            op: BinOp::Or,
+            right: Box::new(Expr::Nil),
+        };
+        stmts.push(Stat::Local {
+            names: vec![name.clone()],
+            values: vec![selected],
+        });
+    } else {
+        // The arm needs statements of its own (materialised argument calls):
+        // keep them in a real if/else over one declaration.
+        let last = then_stmts.len() - 1;
+        then_stmts[last] = Stat::Assign {
+            targets: vec![Expr::Name(name.clone())],
+            values: vec![value],
+        };
+        stmts.push(Stat::Local {
+            names: vec![name.clone()],
+            values: Vec::new(),
+        });
+        stmts.push(Stat::If {
+            condition: guard.clone(),
+            then_body: then_stmts,
+            elseif_clauses: vec![],
+            else_body: Some(vec![Stat::Assign {
+                targets: vec![Expr::Name(name.clone())],
+                values: vec![Expr::Nil],
+            }]),
+        });
+    }
+    regs[r] = RegVal::Expr(Expr::Name(name));
+    ctx.default_merged_loads.insert((proto_index, target));
+    super::nil_tail_gate::note_fired(proto);
+    Some(target)
 }
 
 /// Restore the pre-branch register view after an arm, optionally KEEPING values
@@ -749,28 +3226,97 @@ fn pinned_write_consumed(
 ///
 /// MEASURED (rotations 121-122), ADOPTED:
 ///     clean 1,125 -> 1,128   defects 17 -> 14
-///     FIXES corpus file A, corpus file B, corpus file C - exactly the three
+///     FIXES 22_NewClickToMove, 53_PathDisplay, 85_Badges - exactly the three
 ///           `UNK_CALL_CLEAR` orphans diagnosed in r117/r118. NO new findings.
 ///     42 files changed; ifs lost 0, loops lost 0, no code removed anywhere.
 ///
 /// CONSTANTS ARE EXCLUDED, and that exclusion is load-bearing. Keeping them let
 /// `collapse_constant_ifs` fold a guard away: with constants in,
-/// `a corpus module` lost its entire auto-jump guard, `doAutoJump()` included,
+/// `21_ClickToMove` lost its entire auto-jump guard, `doAutoJump()` included,
 /// twice (534 -> 528 calls, 348 -> 344 ifs). Keeping nils ALONE was separately
 /// measured byte-neutral, so constants contribute nothing to the fix and all of
 /// the damage.
 ///
 /// `LUAU_ARM_KEEP_TRACE` prints every value kept.
-fn restore_regs_keeping_dead_defs(regs: &mut Vec<RegVal>, snapshot: &[RegVal], pc: usize) {
+/// Does any NEWCLOSURE/DUPCLOSURE in `code[from..to]` capture register `reg`
+/// by reference (CAPTURE type 1, B == reg)?
+fn arm_ref_captures(code: &[u32], from: usize, to: usize, reg: usize) -> bool {
+    let mut pc = from;
+    while pc < to && pc < code.len() {
+        let op = LuauOpcode::from_u8((code[pc] & 0xFF) as u8);
+        if matches!(op, LuauOpcode::NewClosure | LuauOpcode::DupClosure) {
+            let mut cap_pc = pc + 1;
+            while cap_pc < to && cap_pc < code.len() {
+                let cap = code[cap_pc];
+                if LuauOpcode::from_u8((cap & 0xFF) as u8) != LuauOpcode::Capture {
+                    break;
+                }
+                if insn_a(cap) == 1 && insn_b(cap) as usize == reg {
+                    return true;
+                }
+                cap_pc += 1;
+            }
+        }
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+fn restore_regs_keeping_dead_defs(
+    regs: &mut Vec<RegVal>,
+    snapshot: &[RegVal],
+    pc: usize,
+    code: &[u32],
+    join: usize,
+) {
     let trace = std::env::var("LUAU_ARM_KEEP_TRACE").is_ok();
+    // A register nothing reads after the join has no use for the arm's value,
+    // and that value holds on the arm's path only: kept, a later
+    // materialisation printed it after the `if` (Slayers2 Ranked_Rules
+    // `local RepeatWindow = v122 + 1` after a loop, 1 Nov 2026).
+    let keep_dead = std::env::var_os("LUAU_ARM_KEEP_DEAD").is_some();
     let arm = std::mem::take(regs);
     regs.extend_from_slice(snapshot);
+    // A register that held a plain constant (e.g. `nil` from LOADNIL) before
+    // the guard but was bound to a live local by a ref-capture inside the
+    // arm (`emit_local_or_assign` in the NEWCLOSURE handler) keeps that
+    // name: the arm's `local vN = <value>` is function-scoped in Luau, and
+    // while the upvalue is open the allocator cannot rebind the slot, so
+    // post-guard reads must use the name, not the stale constant (folded
+    // `if not nil` and dropped the outer guard, DungeonQuest CaseScript
+    // `frameCamera`). Only when the arm itself ref-captures the register.
+    for (i, slot) in regs.iter_mut().enumerate() {
+        let snap_is_const = matches!(snapshot.get(i), Some(RegVal::Expr(e))
+            if matches!(e, Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::String(_)));
+        if !snap_is_const {
+            continue;
+        }
+        let Some(RegVal::Expr(Expr::Name(_))) = arm.get(i) else {
+            continue;
+        };
+        if !arm_ref_captures(code, pc, join, i) {
+            continue;
+        }
+        if let Some(v @ RegVal::Expr(_)) = arm.get(i) {
+            if trace {
+                let t = format!("{:?}", v);
+                eprintln!(
+                    "ARMKEEP	{}	pc={}	reg={}	value={}",
+                    crate::decompiler::lifter::current_dce_proto(),
+                    pc,
+                    i,
+                    &t[..t.len().min(70)]
+                );
+            }
+            *slot = v.clone();
+        }
+    }
     for (i, slot) in regs.iter_mut().enumerate() {
         if !matches!(slot, RegVal::Unknown) {
             continue;
         }
         // NO CONSTANTS. A kept constant is what lets `collapse_constant_ifs`
-        // fold a guard away: rotation 122 traced `a corpus module` keeping
+        // fold a guard away: rotation 122 traced `21_ClickToMove` keeping
         // `Nil` into `Step@449` reg 2 and `Number(2.0)` into `?@674` reg 8,
         // and that file lost its whole auto-jump guard. Keeping nils ALONE was
         // separately measured byte-neutral (rotation 121), so constants
@@ -780,6 +3326,9 @@ fn restore_regs_keeping_dead_defs(regs: &mut Vec<RegVal>, snapshot: &[RegVal], p
                 e,
                 Expr::Nil | Expr::Bool(_) | Expr::Number(_) | Expr::String(_)
             ) {
+                continue;
+            }
+            if !keep_dead && reg_dead_from(code, join, i) {
                 continue;
             }
             if trace {
@@ -811,7 +3360,7 @@ fn restore_regs_keeping_dead_defs(regs: &mut Vec<RegVal>, snapshot: &[RegVal], p
 /// is never written and the merge reads it undefined. The sibling arm is lost
 /// too: the fresh mint poisons `current_names[reg]` (not snapshotted per-arm),
 /// so its `pinned_write_consumed` name-match guard fails and its write is parked
-/// and annihilated. Measured on `a measured case setTile` R6:
+/// and annihilated. Measured on `rc_0047 setTile` R6:
 ///
 ///     local Text4                       -- seed, never assigned
 ///     if arg2 then
@@ -838,7 +3387,7 @@ fn restore_regs_keeping_dead_defs(regs: &mut Vec<RegVal>, snapshot: &[RegVal], p
 /// pinned register is a merge seed — an ordinary carried local is never pinned,
 /// so never matches. An arm that already bound the seed leaves it in the
 /// register and is skipped, so a correctly-lifted diamond is byte-identical.
-fn bind_arm_merge_seeds(
+pub(super) fn bind_arm_merge_seeds(
     ctx: &DecompileContext,
     regs: &mut [RegVal],
     locals: &mut LocalTracker,
@@ -848,7 +3397,14 @@ fn bind_arm_merge_seeds(
     construct_end: usize,
 ) {
     let nregs = regs.len().min(regs_snapshot.len());
+    let trace = std::env::var_os("LUAU_ARM_TRACE").is_some();
     for reg in 0..nregs {
+        if trace {
+            eprintln!(
+                "ARMCALL reg={} cs={} ce={} snapshot={:?}",
+                reg, construct_start, construct_end, regs_snapshot[reg]
+            );
+        }
         // The seed name the register carried INTO the branch.
         let seed = match &regs_snapshot[reg] {
             RegVal::Expr(Expr::Name(n)) => n.clone(),
@@ -857,9 +3413,21 @@ fn bind_arm_merge_seeds(
         if is_generic_placeholder(&seed) {
             continue;
         }
+        // The seed is only the NAME of an upvalue this register was a read-only
+        // alias of, and the arm gave the register a value of its own with no
+        // SETUPVAL: writing it back to the seed would assign to the upvalue.
+        if locals.retired_alias_of(reg) == Some(seed.as_str()) {
+            continue;
+        }
         // Only a premateralized merge seed is pinned inside the construct span.
         let is_merge_seed =
             (construct_start..construct_end).any(|pc| ctx.is_pinned_reg(reg as u8, pc));
+        if trace {
+            eprintln!(
+                "ARMSEED reg={} seed={} is_merge_seed={} snapshot={:?}",
+                reg, seed, is_merge_seed, regs_snapshot[reg]
+            );
+        }
         if !is_merge_seed {
             continue;
         }
@@ -868,8 +3436,19 @@ fn bind_arm_merge_seeds(
             RegVal::Expr(Expr::Name(n)) => n.clone(),
             _ => continue,
         };
+        if trace {
+            let last = arm_stmts.last().map(|s| match s {
+                Stat::Local { names, .. } => format!("Local({:?})", names),
+                Stat::Assign { targets, .. } => format!("Assign({:?})", targets),
+                _ => "other".to_string(),
+            });
+            eprintln!(
+                "ARMFINAL reg={} seed={} arm_final={:?} last={:?} cs={} ce={}",
+                reg, seed, arm_final, last, construct_start, construct_end
+            );
+        }
         if arm_final == seed {
-            // Arm already bound the seed — nothing to do.
+            // Arm already bound the seed: nothing to do.
             continue;
         }
         // Case A: the arm's last statement declares `arm_final` as a fresh local
@@ -884,6 +3463,12 @@ fn bind_arm_merge_seeds(
                     && names[0] == arm_final
                     && !expr_references_name(&values[0], &arm_final)
         );
+        if trace {
+            eprintln!(
+                "ARMCASE reg={} seed={} arm_final={:?} case_a={}",
+                reg, seed, arm_final, case_a
+            );
+        }
         if case_a {
             if let Some(Stat::Local { values, .. }) = arm_stmts.last() {
                 let value = values[0].clone();
@@ -893,6 +3478,9 @@ fn bind_arm_merge_seeds(
                 };
                 regs[reg] = RegVal::Expr(Expr::Name(seed.clone()));
                 locals.record_name(reg, &seed);
+                if trace {
+                    eprintln!("ARMREBOUND seed={} new_last={:?}", seed, arm_stmts.last());
+                }
             }
             continue;
         }
@@ -919,7 +3507,7 @@ fn bind_arm_merge_seeds(
 /// list so an unrecognised or Roblox-extension opcode counts as a definition:
 /// stopping the scan early under-counts reads, which is the safe direction —
 /// it keeps the historical park-the-literal behaviour.
-fn insn_defines_reg_a(op: LuauOpcode) -> bool {
+pub(super) fn insn_defines_reg_a(op: LuauOpcode) -> bool {
     !matches!(
         op,
         LuauOpcode::Nop
@@ -962,10 +3550,14 @@ fn insn_defines_reg_a(op: LuauOpcode) -> bool {
     )
 }
 
-/// How far ahead `table_needs_binding` will look for a cross-branch use.
-/// Bounded so a proto with many table constructors stays linear-ish; protos
-/// longer than this keep the historical park-the-literal behaviour.
-const TABLE_USE_SCAN_LIMIT: usize = 1024;
+/// How far ahead `table_needs_binding` will look for a later use.
+/// Bounded so a proto with many table constructors stays linear-ish; a use
+/// beyond this keeps the historical park-the-literal behaviour. 1024 was too
+/// short: a module's top-level table is stored into its export early and
+/// captured by a closure 1,000+ instructions later, and the two uses never
+/// met. The scan ends at the first redefinition of the register, so temps
+/// still stop almost at once.
+const TABLE_USE_SCAN_LIMIT: usize = 8192;
 
 /// Should the table created at `pc` in register `a` be materialised as a real
 /// `local NAME = {}` binding instead of being parked as a pending literal?
@@ -988,7 +3580,11 @@ const TABLE_USE_SCAN_LIMIT: usize = 1024;
 /// Returns false for straight-line constructors read at most once, so
 /// one-shot literals like `print(#{1, 2, 3})` and `table.concat({}, ",")`
 /// still inline exactly as before.
-fn table_needs_binding(code: &[u32], pc: usize, a: usize) -> bool {
+pub(in crate::decompiler::lifter) fn table_needs_binding(
+    code: &[u32],
+    pc: usize,
+    a: usize,
+) -> bool {
     if pc >= code.len() {
         return false;
     }
@@ -997,6 +3593,7 @@ fn table_needs_binding(code: &[u32], pc: usize, a: usize) -> bool {
     let scan_end = code.len().min(pc + TABLE_USE_SCAN_LIMIT);
     let mut crossed_branch = false;
     let mut reads = 0usize;
+    let mut captured = false;
     while i < scan_end {
         let insn = code[i];
         let op = LuauOpcode::from_u8(insn_op(insn));
@@ -1004,6 +3601,14 @@ fn table_needs_binding(code: &[u32], pc: usize, a: usize) -> bool {
         let ib = insn_b(insn) as usize;
         if is_control_flow_op(op) {
             crossed_branch = true;
+            // RETURN is classed as control flow but is also a hand-out of
+            // the table when its value range covers `a`.
+            if matches!(op, LuauOpcode::Return) && a >= ia && (ib == 0 || a + 1 < ia + ib) {
+                reads += 1;
+                if reads >= 2 {
+                    return true;
+                }
+            }
         } else {
             // A multret SETLIST (`{ 1, 2, f() }`) splices ALL of the call's
             // results into the array part. There is no statement form that
@@ -1026,7 +3631,48 @@ fn table_needs_binding(code: &[u32], pc: usize, a: usize) -> bool {
                     | LuauOpcode::Length
                     | LuauOpcode::Move
             ) && ib == a;
-            if reads_table {
+            // The table ESCAPING counts as a use too: stored as a value into
+            // another table (SETTABLE* A == a, B != a), captured by a closure,
+            // or returned. Each is a hand-out of the one object, so a second
+            // use of any kind must see the same binding rather than a fresh
+            // constructor.
+            let escapes = match op {
+                LuauOpcode::SetTable | LuauOpcode::SetTableKS | LuauOpcode::SetTableN => {
+                    ia == a && ib != a
+                }
+                // SETUPVAL / SETGLOBAL read R(A) and store it: the table is
+                // handed out under another name. Not counting them cloned the
+                // literal at each store (p4_w5, jsdotlua SchedulerProfiling:
+                // `table.insert({}, log) ; buffer = {} ; log = {}` for ONE
+                // NEWTABLE filled once and stored into two upvalues).
+                LuauOpcode::SetUpval | LuauOpcode::SetGlobal => {
+                    ia == a && std::env::var_os("LUAU_NO_TABLE_STORE_USE").is_none()
+                }
+                // CAPTURE A=kind (0 val, 1 ref, 2 upval) B=register or, for
+                // kind 2, an UPVALUE INDEX that is not a register at all.
+                // Closures capturing the table share one materialised binding
+                // (the first capture declares it), so only the FIRST capture
+                // is a use that can meet another kind of use.
+                LuauOpcode::Capture => {
+                    let first = ia != 2 && ib == a && !captured;
+                    captured |= ia != 2 && ib == a;
+                    first
+                }
+                _ => false,
+            };
+            // A store with A == B == a is the self reference `t.__index = t`.
+            // Folding it into the pending constructor snapshots an EMPTY clone
+            // of the literal (`__index = {}`), so that shape always needs a
+            // binding.
+            if matches!(
+                op,
+                LuauOpcode::SetTableKS | LuauOpcode::SetTableN | LuauOpcode::SetTable
+            ) && ia == a
+                && ib == a
+            {
+                return true;
+            }
+            if reads_table || escapes {
                 reads += 1;
                 if reads >= 2 {
                     return true;
@@ -1063,6 +3709,498 @@ fn table_needs_binding(code: &[u32], pc: usize, a: usize) -> bool {
     false
 }
 
+/// Is the pending table in register `reg` still UNCONSUMED when the MOVE at
+/// `move_pc` copies it out?
+///
+/// Walks from the table's constructor (the last NEWTABLE / DUPTABLE with
+/// A == `reg` before `move_pc`) up to the MOVE and accepts only the
+/// constructor's own fill run: SETTABLE* with B == `reg` storing some OTHER
+/// register, and SETLIST into `reg` from registers above it. Anything else
+/// that mentions `reg` -- the table stored as a value, passed to a call,
+/// captured, returned, concatenated, method-called, field-read, copied, or the
+/// slot overwritten -- means the literal has already been handed out once, so
+/// materialising it again at the MOVE (`bound = {..}`) would mint a SECOND
+/// object where the bytecode has one. Those cases return false and keep the
+/// historical park. A constructor that is not found (the table arrived through
+/// another route) also returns false.
+fn pending_table_unconsumed(code: &[u32], move_pc: usize, reg: usize) -> bool {
+    let end = move_pc.min(code.len());
+    let mut ctor: Option<usize> = None;
+    let mut i = 0usize;
+    while i < end {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        if matches!(op, LuauOpcode::NewTable | LuauOpcode::DupTable) && insn_a(insn) as usize == reg
+        {
+            ctor = Some(i);
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    let Some(ctor_pc) = ctor else {
+        return false;
+    };
+    let ctor_op = LuauOpcode::from_u8(insn_op(code[ctor_pc]));
+    let mut i = ctor_pc + if ctor_op.has_aux() { 2 } else { 1 };
+    while i < end {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let a = insn_a(insn) as usize;
+        let b = insn_b(insn) as usize;
+        let c = insn_c(insn) as usize;
+        if is_control_flow_op(op) {
+            return false;
+        }
+        let consumed = match op {
+            // The fill run itself: R(B) is the table, R(A) the stored value.
+            LuauOpcode::SetTableKS | LuauOpcode::SetTableN => a == reg,
+            LuauOpcode::SetTable => a == reg || c == reg,
+            // SETLIST A B C: values R(B)..R(B+C-2); C == 0 is multret to top.
+            LuauOpcode::SetList => {
+                let in_values = reg >= b && (c == 0 || reg + 1 < b + c);
+                if a == reg {
+                    b <= reg
+                } else {
+                    in_values
+                }
+            }
+            // A call's base and everything above it are read or clobbered.
+            LuauOpcode::Call => a <= reg,
+            LuauOpcode::NameCall => a == reg || a + 1 == reg || b == reg,
+            LuauOpcode::Concat => a == reg || (reg >= b && reg <= c),
+            LuauOpcode::Capture => b == reg,
+            // FASTCALL*'s A is a builtin id, not a register; the CALL that
+            // follows it is what reads the arguments.
+            LuauOpcode::FastCall
+            | LuauOpcode::FastCall1
+            | LuauOpcode::FastCall2
+            | LuauOpcode::FastCall2K
+            | LuauOpcode::FastCall3 => false,
+            // GETVARARGS writes R(A) upward.
+            LuauOpcode::GetVarargs => a <= reg,
+            // B and C both name registers.
+            LuauOpcode::GetTable
+            | LuauOpcode::Add
+            | LuauOpcode::Sub
+            | LuauOpcode::Mul
+            | LuauOpcode::Div
+            | LuauOpcode::Mod
+            | LuauOpcode::Pow
+            | LuauOpcode::IDiv
+            | LuauOpcode::And
+            | LuauOpcode::Or => a == reg || b == reg || c == reg,
+            // Only B names a register (C is a constant, hash slot or index).
+            LuauOpcode::Move
+            | LuauOpcode::GetTableKS
+            | LuauOpcode::GetTableN
+            | LuauOpcode::AddK
+            | LuauOpcode::SubK
+            | LuauOpcode::MulK
+            | LuauOpcode::DivK
+            | LuauOpcode::ModK
+            | LuauOpcode::PowK
+            | LuauOpcode::IDivK
+            | LuauOpcode::AndK
+            | LuauOpcode::OrK
+            | LuauOpcode::Not
+            | LuauOpcode::Minus
+            | LuauOpcode::Length => a == reg || b == reg,
+            // Only C names a register (B is a constant).
+            LuauOpcode::SubRK | LuauOpcode::DivRK => a == reg || c == reg,
+            // Every other opcode: an A match is a use (SETUPVAL, SETGLOBAL) or
+            // a redefinition; either way the pending literal is no longer the
+            // sole, untouched value.
+            _ => a == reg,
+        };
+        if consumed {
+            return false;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    true
+}
+
+/// Does the instruction at `move_pc` sit in the body of an OR-guarded `if`
+/// (`if A or B then ... end`)?
+///
+/// The shape is a conditional branch `b` that jumps FORWARD INTO the body
+/// (target `t`, `b < t <= move_pc`: A held, skip testing B) with another
+/// conditional branch `c` between them (`b < c < t`) that jumps PAST
+/// `move_pc` (B failed: skip the body). The canonical instance is the loop
+/// "keep the best candidate" idiom,
+///
+/// ```text
+///   JUMPXEQKNIL R7 == nil -> body      ; best == nil      (b)
+///   GETTABLEKS  R26 R7."Score"
+///   JUMPIFNOTLT R25 >= R26 -> latch    ; score >= best    (c)
+///   body: DUPTABLE R26 ; SETTABLEKS ... ; MOVE R7 R26
+///   latch: FORGLOOP
+/// ```
+///
+/// (BloxFruits `AimAssist`, PS99 `SphereCast` / `Machines` / `Pet_Slots` /
+/// `SpendFarmingToken`). The lifter only recovers that guard through the
+/// statement-free phi reconstruction; an arm that EMITS a statement is laid
+/// out flat, so emitting the pinned table write there turned a conditional
+/// `best = {..}` into an unconditional one. Callers keep the old park for
+/// such a MOVE.
+fn cond_branch_target(code: &[u32], pc: usize) -> Option<usize> {
+    let insn = code[pc];
+    let op = LuauOpcode::from_u8(insn_op(insn));
+    let conditional = matches!(
+        op,
+        LuauOpcode::JumpIf
+            | LuauOpcode::JumpIfNot
+            | LuauOpcode::JumpIfEq
+            | LuauOpcode::JumpIfNotEq
+            | LuauOpcode::JumpIfLE
+            | LuauOpcode::JumpIfNotLE
+            | LuauOpcode::JumpIfLT
+            | LuauOpcode::JumpIfNotLT
+            | LuauOpcode::JumpXEqKNil
+            | LuauOpcode::JumpXEqKB
+            | LuauOpcode::JumpXEqKN
+            | LuauOpcode::JumpXEqKS
+    );
+    if !conditional {
+        return None;
+    }
+    let t = pc as i64 + insn_d(insn) as i64 + 1;
+    (t >= 0).then_some(t as usize)
+}
+
+fn move_in_or_guarded_arm(code: &[u32], move_pc: usize) -> bool {
+    let end = move_pc.min(code.len());
+    let mut branches: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < end {
+        let op = LuauOpcode::from_u8(insn_op(code[i]));
+        if let Some(t) = cond_branch_target(code, i) {
+            branches.push((i, t));
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    // An arm whose links form a clean `if A or B then` chain is folded by
+    // `fold_or_link_condition`, not laid out flat, so its MOVE is recovered
+    // like any other arm's (BloxFruits DialoguesList `elseif s == "Marine" or
+    // s == "Marine2" then boats = {..}`: blocking it refused the fold, and the
+    // flat lift lost both the second link and the table write).
+    let fold_aware = std::env::var_os("LUAU_NO_ORLINK_UNBLOCK").is_none();
+    branches.iter().any(|&(b, t)| {
+        b < t
+            && t <= move_pc
+            && branches
+                .iter()
+                .any(|&(c, ct)| b < c && c < t && ct > move_pc)
+            && !(fold_aware && {
+                let size = if LuauOpcode::from_u8(insn_op(code[b])).has_aux() {
+                    2
+                } else {
+                    1
+                };
+                or_link_shape(code, b + size, t, code.len()).is_some()
+            })
+    })
+}
+
+/// Does the instruction at `pc` read register `reg`? Covers the opcodes whose
+/// operands genuinely name registers; anything unlisted counts as no read,
+/// which only WIDENS the window `table_move_blocked` inspects (the safe
+/// direction).
+pub(super) fn insn_reads_reg(code: &[u32], pc: usize, reg: usize) -> bool {
+    let insn = code[pc];
+    let op = LuauOpcode::from_u8(insn_op(insn));
+    let a = insn_a(insn) as usize;
+    let b = insn_b(insn) as usize;
+    let c = insn_c(insn) as usize;
+    match op {
+        LuauOpcode::Move
+        | LuauOpcode::GetTableKS
+        | LuauOpcode::GetTableN
+        | LuauOpcode::Not
+        | LuauOpcode::Minus
+        | LuauOpcode::Length
+        | LuauOpcode::AddK
+        | LuauOpcode::SubK
+        | LuauOpcode::MulK
+        | LuauOpcode::DivK
+        | LuauOpcode::ModK
+        | LuauOpcode::PowK
+        | LuauOpcode::IDivK
+        | LuauOpcode::AndK
+        | LuauOpcode::OrK
+        | LuauOpcode::NameCall => b == reg,
+        LuauOpcode::GetTable
+        | LuauOpcode::Add
+        | LuauOpcode::Sub
+        | LuauOpcode::Mul
+        | LuauOpcode::Div
+        | LuauOpcode::Mod
+        | LuauOpcode::Pow
+        | LuauOpcode::IDiv
+        | LuauOpcode::And
+        | LuauOpcode::Or => b == reg || c == reg,
+        LuauOpcode::SubRK | LuauOpcode::DivRK => c == reg,
+        LuauOpcode::SetTableKS | LuauOpcode::SetTableN => a == reg || b == reg,
+        LuauOpcode::SetTable => a == reg || b == reg || c == reg,
+        LuauOpcode::JumpIf
+        | LuauOpcode::JumpIfNot
+        | LuauOpcode::JumpXEqKNil
+        | LuauOpcode::JumpXEqKB
+        | LuauOpcode::JumpXEqKN
+        | LuauOpcode::JumpXEqKS
+        | LuauOpcode::SetUpval
+        | LuauOpcode::SetGlobal => a == reg,
+        LuauOpcode::JumpIfEq
+        | LuauOpcode::JumpIfNotEq
+        | LuauOpcode::JumpIfLE
+        | LuauOpcode::JumpIfNotLE
+        | LuauOpcode::JumpIfLT
+        | LuauOpcode::JumpIfNotLT => {
+            a == reg || code.get(pc + 1).is_some_and(|&aux| aux as usize == reg)
+        }
+        // CALL A B: R(A) is the function, R(A+1)..R(A+B-1) the arguments.
+        LuauOpcode::Call => a <= reg && (b == 0 || reg < a + b),
+        // RETURN A B: R(A)..R(A+B-2).
+        LuauOpcode::Return => a <= reg && (b == 0 || reg + 1 < a + b),
+        LuauOpcode::SetList => a == reg || (reg >= b && (c == 0 || reg + 1 < b + c)),
+        LuauOpcode::Concat => reg >= b && reg <= c,
+        LuauOpcode::Capture => b == reg,
+        LuauOpcode::ForNPrep
+        | LuauOpcode::ForNLoop
+        | LuauOpcode::ForGPrep
+        | LuauOpcode::ForGPrepINext
+        | LuauOpcode::ForGPrepNext
+        | LuauOpcode::ForGLoop => reg >= a && reg <= a + 2,
+        _ => false,
+    }
+}
+
+/// Should the pending-table MOVE into `a` at `move_pc` keep the historical
+/// park because ONE OF ITS SIBLING ARMS cannot be recovered?
+///
+/// The sibling arms of a diamond / if-chain all MOVE into the same merge
+/// register between the last read of it before `move_pc` and the first read
+/// after (the join). If any of those MOVEs sits in an OR-guarded arm
+/// ([`move_in_or_guarded_arm`], which the lifter lays out flat), emitting the
+/// others would recover only part of the merge and silence the orphan-read
+/// symptom while the OR-guarded arm's value is still lost -- RideAPet
+/// `EggPlacing` Conceal (BasePart arm recoverable, `Decal or Texture` and
+/// `ProximityPrompt or ... or Highlight` arms not). The whole merge therefore
+/// stays on the old path, uniformly.
+fn table_move_blocked(code: &[u32], move_pc: usize, a: usize) -> bool {
+    let end = code.len();
+    let mut lo = 0usize;
+    let mut hi = end;
+    let mut i = 0usize;
+    while i < end {
+        let op = LuauOpcode::from_u8(insn_op(code[i]));
+        if i != move_pc && insn_reads_reg(code, i, a) {
+            if i < move_pc {
+                lo = i;
+            } else if hi == end {
+                hi = i;
+            }
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    let mut i = lo;
+    while i < hi {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        if op == LuauOpcode::Move && insn_a(insn) as usize == a && move_in_or_guarded_arm(code, i) {
+            return true;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    post_move_guarded_field_write(code, move_pc, a)
+}
+
+/// The first instruction at or after `from` that consumes register `a`'s
+/// CURRENT value as something other than one of its own fill-run field
+/// writes -- i.e. the table is handed off whole (call argument, return,
+/// stored into another table/upvalue/global, concatenated, etc). A plain
+/// SETTABLEKS/SETTABLEN/SETTABLE/SETLIST that TARGETS `a` (writes a field
+/// into it, guarded or not) does not count, so callers can see every field
+/// write up to the point the finished table actually leaves the register.
+fn table_consumption_point(code: &[u32], from: usize, a: usize) -> usize {
+    let mut i = from;
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let is_own_fill = match op {
+            LuauOpcode::SetTableKS | LuauOpcode::SetTableN | LuauOpcode::SetTable => {
+                insn_b(insn) as usize == a
+            }
+            LuauOpcode::SetList => insn_a(insn) as usize == a,
+            _ => false,
+        };
+        if !is_own_fill && insn_reads_reg(code, i, a) {
+            return i;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    code.len()
+}
+
+/// Is there a field write into register `a` between `move_pc` and `hi` (the
+/// bound table's next read) that only runs on one side of a later `if` --
+/// i.e. a conditional branch between `move_pc` and `hi` whose SKIPPED region
+/// (branch pc+1 .. its jump target) contains a SETTABLEKS/SETTABLEN/SETTABLE/
+/// SETLIST write to `a`?
+///
+/// Reproduced on RIVALS `WrapController`: after the pinned MOVE binds `props`
+/// to a real name, `if v:IsA("MeshPart") then props.TextureID = v.TextureID
+/// end` (pc70 `JUMPIFNOT R10 -> +130`, pc73 `SETTABLEKS R9."TextureID"`) is a
+/// conditional fill on the now-bound register. While `props` stays a parked
+/// pending `Expr::Table`, that guard is preserved by the ordinary statement
+/// structurer around the SETTABLEKS statement. Once the MOVE materialises it
+/// (`bound = {..}`), the existing jump-threaded-if flattening this single-
+/// statement shape goes through folds it into an unconditional
+/// `bound.TextureID = v.TextureID` -- wrong for every non-MeshPart BasePart,
+/// which the baseline never emitted. Any MOVE with such a downstream guarded
+/// write keeps the historical park; sites with a clean, unconditional run to
+/// `hi` still materialise.
+fn post_move_guarded_field_write(code: &[u32], move_pc: usize, a: usize) -> bool {
+    // `table_move_blocked`'s own `hi` (first `insn_reads_reg` hit) is the
+    // WRONG boundary here: for SETTABLEKS/SETTABLEN/SETTABLE,
+    // `insn_reads_reg` counts B == a (the table being fielded into) as a
+    // read, so `hi` lands on the very guarded write this scan exists to
+    // find, and the `j < scan_end` search never reaches it. Use a boundary
+    // that skips over the table's own fill-run writes (including guarded
+    // ones) and only stops at a genuine hand-off -- the table read as a
+    // whole value (call argument, return, stored into another table, etc).
+    let hi = table_consumption_point(code, move_pc + 1, a);
+    let move_op = LuauOpcode::from_u8(insn_op(code[move_pc]));
+    let mut i = move_pc + if move_op.has_aux() { 2 } else { 1 };
+    while i < hi {
+        let op = LuauOpcode::from_u8(insn_op(code[i]));
+        if let Some(t) = cond_branch_target(code, i) {
+            let scan_end = t.min(hi);
+            let branch_len = if op.has_aux() { 2 } else { 1 };
+            let mut j = i + branch_len;
+            while j < scan_end {
+                let insn = code[j];
+                let jop = LuauOpcode::from_u8(insn_op(insn));
+                // SETTABLEKS/SETTABLEN/SETTABLE: A is the stored VALUE, B is the
+                // table register (see `pending_table_unconsumed`'s identical
+                // convention above) -- the table being written into is B, not A.
+                // SETLIST: A is the table register itself.
+                let writes_a = match jop {
+                    LuauOpcode::SetTableKS | LuauOpcode::SetTableN | LuauOpcode::SetTable => {
+                        insn_b(insn) as usize == a
+                    }
+                    LuauOpcode::SetList => insn_a(insn) as usize == a,
+                    _ => false,
+                };
+                if writes_a {
+                    return true;
+                }
+                j += if jop.has_aux() { 2 } else { 1 };
+            }
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// p3f_w1: fold `local t = {..}; t.k1 = v1; ...; t.kN = vN` plus a multret
+/// SETLIST tail into `local t = {.., k1 = v1, ..., kN = vN, <values>}`.
+///
+/// Only string keys are folded (a numeric `t[i] = x` before the SETLIST would
+/// be overwritten by it, so moving it into the constructor ahead of the array
+/// part would invert that). Bails, changing nothing, when a field value or a
+/// SETLIST value reads `t` (it does not exist yet inside its own
+/// constructor), when a key already appears in the constructor, or when the
+/// statements above are anything else. Returns whether it folded.
+fn try_fold_multret_setlist(stmts: &mut Vec<Stat>, target: &str, values: &[Expr]) -> bool {
+    use super::expr_references_name;
+    use super::table_reconstruction::is_valid_luau_identifier;
+
+    let field_key = |s: &Stat| -> Option<String> {
+        let Stat::Assign { targets, values: v } = s else {
+            return None;
+        };
+        if targets.len() != 1 || v.len() != 1 || expr_references_name(&v[0], target) {
+            return None;
+        }
+        match &targets[0] {
+            Expr::Field { object, field } if matches!(&**object, Expr::Name(n) if n == target) => {
+                Some(field.clone())
+            }
+            Expr::Index { object, key } if matches!(&**object, Expr::Name(n) if n == target) => {
+                match &**key {
+                    Expr::String(k) => Some(k.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let mut seed = stmts.len();
+    let mut keys: Vec<String> = Vec::new();
+    while seed > 0 {
+        match field_key(&stmts[seed - 1]) {
+            Some(k) => {
+                keys.push(k);
+                seed -= 1;
+            }
+            None => break,
+        }
+    }
+    if keys.is_empty() || seed == 0 {
+        return false;
+    }
+    if values.iter().any(|v| expr_references_name(v, target)) {
+        return false;
+    }
+    // Duplicate keys among the moved statements would change nothing at
+    // runtime, but keep the shape simple: one constructor entry per key.
+    let mut seen = std::collections::HashSet::new();
+    if !keys.iter().all(|k| seen.insert(k.clone())) {
+        return false;
+    }
+    let seed_ok = match &stmts[seed - 1] {
+        Stat::Local { names, values: lv } if names.len() == 1 && names[0] == target && lv.len() == 1 => {
+            match &lv[0] {
+                Expr::Table { fields } => !fields.iter().any(|f| match f {
+                    TableField::Named(n, _) => seen.contains(n),
+                    TableField::Indexed(Expr::String(n), _) => seen.contains(n),
+                    _ => false,
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if !seed_ok {
+        return false;
+    }
+
+    let moved: Vec<Stat> = stmts.drain(seed..).collect();
+    let Some(Stat::Local { values: lv, .. }) = stmts.last_mut() else {
+        return false; // unreachable: checked above
+    };
+    let Some(Expr::Table { fields }) = lv.first_mut() else {
+        return false; // unreachable: checked above
+    };
+    for s in moved {
+        let key = field_key(&s);
+        if let (Some(k), Stat::Assign { mut values, .. }) = (key, s) {
+            if let Some(val) = values.pop() {
+                if is_valid_luau_identifier(&k) {
+                    fields.push(TableField::Named(k, val));
+                } else {
+                    fields.push(TableField::Indexed(Expr::String(k), val));
+                }
+            }
+        }
+    }
+    for val in values {
+        fields.push(TableField::Sequential(val.clone()));
+    }
+    true
+}
+
 /// Recover SETLIST values when the destination register no longer holds a
 /// pending `Expr::Table`.
 ///
@@ -1084,6 +4222,7 @@ fn store_setlist_values(
     a: usize,
     aux: Option<u32>,
     values: Vec<Expr>,
+    multret_tail: bool,
 ) {
     if values.is_empty() {
         return;
@@ -1096,9 +4235,24 @@ fn store_setlist_values(
         _ => return,
     };
 
+    // p3f_w1: a multret tail (`{ n = 1, ... }`) cannot be written as
+    // `t[k] = ...` - an assignment keeps only the FIRST value. A table with a
+    // hash part is materialized as `local t = {}` at NEWTABLE, so its string
+    // keys arrive as `t.n = 1` statements and the plain back-patch below
+    // (which needs the `local` to be the last statement) misses it. Fold
+    // those field statements into the constructor first, in order, which is
+    // exactly the source's evaluation order, then append the values.
+    if start_index == 1 && multret_tail && try_fold_multret_setlist(stmts, &target, &values) {
+        return;
+    }
+
     // Back-patch the immediately preceding `local <target> = { .. }`.
     if start_index == 1 {
-        if let Some(Stat::Local { names, values: lvals }) = stmts.last_mut() {
+        if let Some(Stat::Local {
+            names,
+            values: lvals,
+        }) = stmts.last_mut()
+        {
             if names.len() == 1 && names[0] == target && lvals.len() == 1 {
                 if let Expr::Table { fields } = &mut lvals[0] {
                     for val in values {
@@ -1159,7 +4313,8 @@ fn require_arg_to_name(arg: &Expr) -> Option<String> {
             None
         }
         Expr::Name(n) => {
-            if is_valid_luau_identifier(n) && !is_generic_placeholder(n)
+            if is_valid_luau_identifier(n)
+                && !is_generic_placeholder(n)
                 && !matches!(n.as_str(), "script" | "game" | "workspace" | "require")
             {
                 Some(n.clone())
@@ -1171,8 +4326,592 @@ fn require_arg_to_name(arg: &Expr) -> Option<String> {
     }
 }
 
+/// A lifted operand prelude as `local` temps: the bound temp names turn each
+/// write into an assignment, but they are straight-line dataflow all the same,
+/// so they fold as a prelude. `None` when any statement is something else.
+/// After `MOVE dst src` at `pc`: is `dst` next written inside a conditional
+/// arm (a forward jump after the MOVE skips over the write) and read at that
+/// jump's target before being overwritten? Then the copy is a variable of its
+/// own, not an alias of `src`.
+/// A source register no instruction can name (registers are 8-bit): passed
+/// when the copy comes from an upvalue, not a register.
+const NO_SOURCE_REG: usize = 256;
+
+/// Does any back edge (`JUMPBACK`, `FORNLOOP`, `FORGLOOP`, backward `JUMP`)
+/// at or after `from` land at or before `pc`?
+fn back_edge_returns_to(code: &[u32], from: usize, pc: usize) -> bool {
+    let mut k = from;
+    while k < code.len() {
+        let insn = code[k];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        if matches!(
+            op,
+            LuauOpcode::JumpBack | LuauOpcode::ForNLoop | LuauOpcode::ForGLoop | LuauOpcode::Jump
+        ) {
+            let target = k as i64 + 1 + insn_d(insn) as i64;
+            if target <= pc as i64 {
+                return true;
+            }
+        }
+        k += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Does any conditional jump sit in `[from, to)`? An arm with its own branches
+/// (a ternary, a guard) is not the single straight-line expression the and/or
+/// value path binds under the source's name.
+fn arm_has_nested_branch(code: &[u32], from: usize, to: usize) -> bool {
+    let mut k = from;
+    let to = to.min(code.len());
+    while k < to {
+        let op = LuauOpcode::from_u8(insn_op(code[k]));
+        if is_cond_jump_op(op) {
+            return true;
+        }
+        k += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Is `upval` never the target of a SETUPVAL anywhere in this proto? Then a
+/// register loaded from it can only ever be a private copy: a write to it that
+/// the emitter spells as an assignment to the upvalue's name is fabricated.
+fn proto_never_setupvals(code: &[u32], upval: usize) -> bool {
+    let mut i = 0;
+    while i < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[i]));
+        if op == LuauOpcode::SetUpval && insn_b(code[i]) as usize == upval {
+            return false;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    true
+}
+
+fn move_copy_rewritten_in_arm(
+    code: &[u32],
+    pc: usize,
+    dst: usize,
+    src: usize,
+    nested_arm_is_copy: bool,
+) -> bool {
+    // `MOVE dst src; JUMPIF[NOT] dst -> t` opens `src and e` / `src or e`.
+    // When `e` makes no call and `src` is dead from `t` on, the and/or path
+    // binds it as one value under `src`'s name, which is correct and clean;
+    // the copy split it into a copy plus an expression re-read at every use
+    // (SAB TraitIncubator `traits = overhead and overhead.BillboardGui.Traits`).
+    // With a call in `e` that path drops the arm value (`v223 = Color:Find..`
+    // never read, same file), so the copy stays.
+    // p9_w22: `GETUPVAL R U; JUMPIF[NOT] R -> t; <arm with its own branches>`
+    // where the proto never stores U back: the register is a private copy.
+    let or_shape = nested_arm_is_copy
+        && code.get(pc + 1).is_some_and(|&next| {
+            matches!(
+                LuauOpcode::from_u8(insn_op(next)),
+                LuauOpcode::JumpIf | LuauOpcode::JumpIfNot
+            ) && insn_a(next) as usize == dst
+                && insn_d(next) > 0
+                && arm_has_nested_branch(code, pc + 2, pc + 2 + insn_d(next) as usize)
+        });
+    if let Some(&next) = code.get(pc + 1) {
+        let op = LuauOpcode::from_u8(insn_op(next));
+        if matches!(op, LuauOpcode::JumpIf | LuauOpcode::JumpIfNot)
+            && insn_a(next) as usize == dst
+            && insn_d(next) > 0
+            && std::env::var_os("LUAU_MOVE_ARM_ANDOR_TOO").is_none()
+        {
+            let t = pc + 2 + insn_d(next) as usize;
+            let arm_calls = (pc + 2..t.min(code.len()))
+                .any(|k| LuauOpcode::from_u8(insn_op(code[k])) == LuauOpcode::Call);
+            // p9_w22: `GETUPVAL R U; JUMPIF R -> t; <arm with its own branches>`
+            // (`Zoom = zoom or (1.5 - s) / (12 - s)` with `s` a ternary) is NOT
+            // the one-expression `U or e` the and/or path takes; it refuses,
+            // and the arm's write then lands on the upvalue's own name
+            // (`v54 = ...`, an upvalue store the bytecode never makes).
+            if !arm_calls
+                && t < code.len()
+                && !super::reg_read_before_write(code, t, code.len(), src)
+                && !or_shape
+            {
+                return false;
+            }
+        }
+    }
+    let mut i = pc + 1;
+    let mut jumps: Vec<usize> = Vec::new();
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        // A back edge to the MOVE or above it means the MOVE runs inside that
+        // loop: give up. A loop wholly after the MOVE is ordinary forward code
+        // (Poppercam_Classic Update: two scans sit between the copy and the
+        // arm that rewrites it), unless LUAU_MOVE_ARM_LOOP_STRICT is set.
+        if op == LuauOpcode::JumpBack || op == LuauOpcode::ForGLoop || op == LuauOpcode::ForNLoop {
+            let target = i as i64 + 1 + insn_d(insn) as i64;
+            if target <= pc as i64 || std::env::var_os("LUAU_MOVE_ARM_LOOP_STRICT").is_some() {
+                return false;
+            }
+        }
+        if is_cond_jump_op(op) && insn_d(insn) > 0 {
+            jumps.push(i + 1 + insn_d(insn) as usize);
+        }
+        // A register-range consumer (call argument, return value, concat or
+        // list slot) means the MOVE staged a temp, not a variable.
+        let (a, b, c) = (
+            insn_a(insn) as usize,
+            insn_b(insn) as usize,
+            insn_c(insn) as usize,
+        );
+        let in_range = match op {
+            LuauOpcode::Call => dst > a && (b == 0 || dst < a + b),
+            LuauOpcode::Return => dst >= a && (b == 0 || dst + 1 < a + b),
+            LuauOpcode::Concat => dst >= b && dst <= c,
+            LuauOpcode::SetList => dst > a,
+            _ => false,
+        };
+        if in_range {
+            return false;
+        }
+        if insn_a(insn) as usize == dst && insn_defines_reg_a(op) && !is_control_flow_op(op) {
+            // A join read by a conditional jump (`if copy ~= last then`)
+            // is a read too: `reg_read_before_write` sees only B/C, and
+            // missing it left `local isDark = eq and eq:f() == k` an alias
+            // of `eq` whose arm value was dropped. Kill-switch
+            // `LUAU_NO_MOVE_ARM_JUMP_READ`.
+            // Not when a later back edge returns to the copy: that write is
+            // the loop's own re-read (`while up do .. end` re-runs GETUPVAL),
+            // and a copy would freeze the loop test.
+            let jump_reads = std::env::var_os("LUAU_NO_MOVE_ARM_JUMP_READ").is_none()
+                && !back_edge_returns_to(code, i, pc);
+            return jumps.iter().any(|&t| {
+                t > i
+                    && t < code.len()
+                    && (super::reg_read_before_write(code, t, code.len(), dst)
+                        || (jump_reads
+                            && super::jump_tests_reg_before_write(code, t, code.len(), dst))
+                        // p9_w22: `reg_read_before_write` ignores CALL/NAMECALL
+                        // argument windows, so `x:Set(copy)` at the join is
+                        // invisible to it. For a copy of an upvalue the proto
+                        // never stores back, any read at the join makes the
+                        // arm's write a write to a private variable.
+                        || (or_shape && reg_live_after(code, t, dst, 0, 0)))
+            });
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Does `[start, end)` end in `f(.., g(..))`: a multret CALL (C = 0) whose
+/// results feed the vararg CALL (B = 0) right after it, that being the last
+/// instruction of the segment?
+fn seg_ends_in_multret_feed(code: &[u32], start: usize, end: usize) -> bool {
+    if end > code.len() {
+        return false;
+    }
+    // The last two real instructions (v12 can follow a CALL with a NOP word).
+    let mut tail = code[start..end]
+        .iter()
+        .rev()
+        .filter(|&&i| LuauOpcode::from_u8(insn_op(i)) != LuauOpcode::Nop);
+    let (Some(&outer), Some(&inner)) = (tail.next(), tail.next()) else {
+        return false;
+    };
+    let is_call = |i: u32| LuauOpcode::from_u8(insn_op(i)) == LuauOpcode::Call;
+    is_call(inner)
+        && is_call(outer)
+        && insn_c(inner) == 0
+        && insn_b(outer) == 0
+        && insn_a(outer) < insn_a(inner)
+}
+
+fn stmts_as_temp_locals(seg: &[Stat]) -> Option<Vec<Stat>> {
+    seg.iter()
+        .map(|st| match st {
+            Stat::Local { .. } => Some(st.clone()),
+            Stat::Assign { targets, values }
+                if targets.len() == 1
+                    && values.len() == 1
+                    && matches!(targets[0], Expr::Name(_)) =>
+            {
+                let Expr::Name(n) = &targets[0] else {
+                    return None;
+                };
+                Some(Stat::Local {
+                    names: vec![n.clone()],
+                    values: values.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(A and B) or C` (plus inner guards) rebuilt as one value. The opening
+/// jump's fall-through condition is `first_cond`: `a` for `JUMPIFNOT a`,
+/// `x ~= nil` for `JUMPXEQKNIL x` (`x ~= nil and x:IsA(..) and x or nil`).
+/// Returns the pc after the construct when it was folded; on refusal the
+/// registers and locals are restored and nothing is emitted.
+/// Lift a straight value span that may hold self-contained value diamonds
+/// (`p and " * " or "*"` inside `c and (a .. (p and " * " or "*") .. b) or a`).
+/// Each diamond becomes `p and A or B` in its result register; that is only
+/// the same value when `A` is truthy, so any other `A` refuses (false).
+#[allow(clippy::too_many_arguments)]
+fn lift_value_span_with_diamonds(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    depth: usize,
+    start: usize,
+    end: usize,
+    regs: &mut Vec<RegVal>,
+    locals: &mut LocalTracker,
+    seg: &mut Vec<Stat>,
+    in_loop: bool,
+) -> bool {
+    let code = &proto.code;
+    let mut cur = start;
+    let mut w = start;
+    while w < end {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        let diamond = matches!(op, LuauOpcode::JumpIf | LuauOpcode::JumpIfNot)
+            .then(|| crate::analysis::bool_idiom::value_diamond_end(code, w, end))
+            .flatten();
+        let Some(after) = diamond else {
+            w += if op.has_aux() { 2 } else { 1 };
+            continue;
+        };
+        lift_instruction_range(
+            ctx,
+            proto,
+            proto_index,
+            depth,
+            cur,
+            w,
+            regs,
+            locals,
+            seg,
+            in_loop,
+        );
+        let cond = super::extract_branch_condition(ctx, proto, w, regs);
+        let f = (w as i64 + insn_d(code[w]) as i64 + 1) as usize;
+        let Some(dest) = crate::analysis::bool_idiom::last_value_dest(code, f, after) else {
+            return false;
+        };
+        let base = regs.clone();
+        let mut arm_values: Vec<Expr> = Vec::new();
+        for &(lo, hi) in &[(w + 1, f - 1), (f, after)] {
+            *regs = base.clone();
+            let mut arm = Vec::new();
+            lift_instruction_range(
+                ctx,
+                proto,
+                proto_index,
+                depth,
+                lo,
+                hi,
+                regs,
+                locals,
+                &mut arm,
+                in_loop,
+            );
+            if !arm.is_empty() {
+                return false;
+            }
+            arm_values.push(reg_expr(regs, dest));
+        }
+        let else_value = arm_values.pop().expect("two arms");
+        let then_value = arm_values.pop().expect("two arms");
+        let then_truthy = match &then_value {
+            Expr::String(_) | Expr::Number(_) => true,
+            Expr::Bool(b) => *b,
+            _ => false,
+        };
+        if !then_truthy {
+            return false;
+        }
+        regs[dest] = RegVal::Expr(Expr::BinOp {
+            left: Box::new(Expr::BinOp {
+                left: Box::new(cond),
+                op: BinOp::And,
+                right: Box::new(then_value),
+            }),
+            op: BinOp::Or,
+            right: Box::new(else_value),
+        });
+        w = after;
+        cur = after;
+    }
+    lift_instruction_range(
+        ctx,
+        proto,
+        proto_index,
+        depth,
+        cur,
+        end,
+        regs,
+        locals,
+        seg,
+        in_loop,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_lift_and_or_value(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    depth: usize,
+    pc: usize,
+    end: usize,
+    regs: &mut Vec<RegVal>,
+    locals: &mut LocalTracker,
+    stmts: &mut Vec<Stat>,
+    in_loop: bool,
+    first_cond: Expr,
+) -> Option<usize> {
+    let code = &proto.code;
+    let recognised = recognize_and_or_value(code, pc, end)
+        .map(|av| (av, Vec::new()))
+        .or_else(|| recognize_guarded_and_or_value(code, pc, end));
+    if let Some((av, guards)) = recognised {
+        let snap = regs.clone();
+        let locals_snap = locals.clone();
+        let mut cond = first_cond;
+        let mut operands: Vec<Expr> = Vec::new();
+        let mut ok = true;
+        // Inner guards (`w and w ~= "" and ..`): each one's
+        // fall-through condition joins the `and` chain. Value code between
+        // guards must stay parked, or be single-use temps that fold into the
+        // guard (`x:IsA("BasePart")` tested by `JUMPIFNOT`).
+        let op0 = LuauOpcode::from_u8(insn_op(code[pc]));
+        let mut guard_seg = pc + if op0.has_aux() { 2 } else { 1 };
+        for &g in &guards {
+            let mut seg = Vec::new();
+            lift_instruction_range(
+                ctx,
+                proto,
+                proto_index,
+                depth + 1,
+                guard_seg,
+                g,
+                regs,
+                locals,
+                &mut seg,
+                in_loop,
+            );
+            let fall = super::extract_branch_condition(ctx, proto, g, regs);
+            let fall = if seg.is_empty() {
+                Some(fall)
+            } else {
+                stmts_as_temp_locals(&seg)
+                    .and_then(|pre| super::prelude_fold::fold_prelude_temps(&pre, fall))
+            };
+            let Some(fall) = fall else {
+                ok = false;
+                break;
+            };
+            cond = Expr::BinOp {
+                left: Box::new(cond),
+                op: BinOp::And,
+                right: Box::new(fall),
+            };
+            let gop = LuauOpcode::from_u8(insn_op(code[g]));
+            guard_seg = g + if gop.has_aux() { 2 } else { 1 };
+        }
+        for &(seg_start, seg_end) in &[av.body, av.fallback] {
+            if !ok {
+                break;
+            }
+            let mut seg = Vec::new();
+            if (seg_start, seg_end) == av.body {
+                if !lift_value_span_with_diamonds(
+                    ctx,
+                    proto,
+                    proto_index,
+                    depth + 1,
+                    seg_start,
+                    seg_end,
+                    regs,
+                    locals,
+                    &mut seg,
+                    in_loop,
+                ) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                lift_instruction_range(
+                    ctx,
+                    proto,
+                    proto_index,
+                    depth + 1,
+                    seg_start,
+                    seg_end,
+                    regs,
+                    locals,
+                    &mut seg,
+                    in_loop,
+                );
+            }
+            let multret_tail = std::env::var_os("LUAU_NO_MULTRET_TAIL_FOLD").is_none()
+                && seg_ends_in_multret_feed(code, seg_start, seg_end);
+            let value = if seg.is_empty() {
+                Some(reg_expr(regs, av.dest))
+            } else {
+                stmts_as_temp_locals(&seg).and_then(|pre| {
+                    if multret_tail {
+                        super::prelude_fold::fold_prelude_temps_multret_tail(
+                            &pre,
+                            reg_expr(regs, av.dest),
+                        )
+                    } else {
+                        super::prelude_fold::fold_prelude_temps(&pre, reg_expr(regs, av.dest))
+                    }
+                })
+            };
+            let Some(value) = value else {
+                if std::env::var_os("LUAU_CHAIN_TRACE").is_some() {
+                    eprintln!(
+                        "ANDOR-REJECT pc={pc} seg={seg_start}..{seg_end} stmts={seg:?} reg={:?}",
+                        regs.get(av.dest)
+                    );
+                }
+                ok = false;
+                break;
+            };
+            operands.push(value);
+        }
+        if ok && operands.len() == 2 {
+            let fallback = operands.pop().expect("two operands");
+            let body_value = operands.pop().expect("two operands");
+            let raw = Expr::BinOp {
+                left: Box::new(Expr::BinOp {
+                    left: Box::new(cond),
+                    op: BinOp::And,
+                    right: Box::new(body_value),
+                }),
+                op: BinOp::Or,
+                right: Box::new(fallback),
+            };
+            let simplified = simplify_expr(&raw);
+            if super::prelude_fold::call_count(&simplified) >= super::prelude_fold::call_count(&raw)
+            {
+                locals.forget_declared_since(&locals_snap, av.dest);
+                // p7_w16: `dest` ALREADY aliased an upvalue before this value
+                // (the skip edge of `if HitboxEnabled then .. end` leaves the
+                // GETUPVAL in the register) and this proto never SETUPVALs it:
+                // the value is a new local, not a write of the upvalue
+                // (svc_119_01182 emitBurst `GetAttribute40 = arg2 and
+                // arg2.Parent or ..` clobbered the captured HitboxEnabled).
+                if crate::analysis::bool_idiom::w16_sub_enabled("LUAU_NO_W16_ANDOR_ALIAS_FRESH")
+                    && std::env::var_os("LUAU_NO_ANDOR_ALIAS_DROP").is_none()
+                {
+                    // The alias flag may already be gone (cleared while the
+                    // arm that skipped it was lifted), so also match the
+                    // register's NAME against this proto's read-only upvalues.
+                    let by_flag = locals_snap
+                        .alias_upval_of(av.dest)
+                        .filter(|_| alias_would_be_written(code, &locals_snap, av.dest))
+                        .map(|(_, n, _)| n);
+                    let by_name = match snap.get(av.dest) {
+                        Some(RegVal::Expr(Expr::Name(n))) => (0..proto.num_upvalues)
+                            .find(|&u| {
+                                ctx.upval_name(proto, proto_index, u) == *n
+                                    && super::setupval_count(proto, u) == 0
+                            })
+                            .map(|_| n.clone()),
+                        _ => None,
+                    };
+                    if let Some(upval_name) = by_flag.or(by_name) {
+                        locals.forget_binding(av.dest);
+                        let fresh = ctx.gen_scoped_name(&upval_name);
+                        let (_, name) = locals.classify_write(av.dest, &fresh);
+                        stmts.push(Stat::Local {
+                            names: vec![name.clone()],
+                            values: vec![simplified],
+                        });
+                        regs[av.dest] = RegVal::Expr(Expr::Name(name));
+                        return Some(av.end_pc);
+                    }
+                }
+                // `t = p and p:IsA(..) and p or nil` re-assigning a live local
+                // (`if not t then t = .. end`, BloxFruits ZiplineRider): the
+                // body/fallback lifts rebound the register, and the store then
+                // minted a fresh `Torso3` while later reads kept `Torso`. Emitted
+                // as a plain assignment: `store_complex`'s name-hint rule renames
+                // a write whose hint differs (`FindFirstChild("Torso")`).
+                if let Some(RegVal::Expr(Expr::Name(n))) = snap.get(av.dest) {
+                    let n = n.clone();
+                    if !expr_references_name(&simplified, &n)
+                        && locals.restore_declared_from(&locals_snap, av.dest, &n)
+                    {
+                        stmts.push(Stat::Assign {
+                            targets: vec![Expr::Name(n.clone())],
+                            values: vec![simplified],
+                        });
+                        regs[av.dest] = RegVal::Expr(Expr::Name(n));
+                        return Some(av.end_pc);
+                    }
+                }
+                // An operand loaded by GETUPVAL (`DEV and A or B`, B an upvalue)
+                // leaves `dest` aliasing that upvalue; storing into the alias
+                // wrote the upvalue (`B = DEV and A or B`, ReactFiberHooks
+                // renderWithHooks), a write the bytecode never makes. The alias
+                // was minted by the operand lift, so the value becomes a new local
+                // under a reserved fresh name (the upvalue's own name would
+                // shadow it for every later read), as the chain path does.
+                if std::env::var_os("LUAU_NO_ANDOR_ALIAS_DROP").is_none()
+                    && locals_snap.alias_upval_of(av.dest).is_none()
+                {
+                    if let Some((_, upval_name, _)) = locals.alias_upval_of(av.dest) {
+                        locals.forget_binding(av.dest);
+                        let fresh = ctx.gen_scoped_name(&upval_name);
+                        let (_, name) = locals.classify_write(av.dest, &fresh);
+                        stmts.push(Stat::Local {
+                            names: vec![name.clone()],
+                            values: vec![simplified],
+                        });
+                        regs[av.dest] = RegVal::Expr(Expr::Name(name));
+                        return Some(av.end_pc);
+                    }
+                }
+                store_complex(ctx, proto, regs, locals, stmts, av.dest, pc, simplified);
+                return Some(av.end_pc);
+            }
+        }
+        regs.clear();
+        regs.extend_from_slice(&snap);
+        *locals = locals_snap;
+    }
+    None
+}
+
 /// Lift a range of instructions [start, end) into statements
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lift_instruction_range(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    depth: usize,
+    start: usize,
+    end: usize,
+    regs: &mut Vec<RegVal>,
+    locals: &mut LocalTracker,
+    stmts: &mut Vec<Stat>,
+    in_loop: bool,
+) {
+    let before = stmts.len();
+    lift_instruction_range_inner(
+        ctx, proto, proto_index, depth, start, end, regs, locals, stmts, in_loop,
+    );
+    super::prefix_dup::note_lift(proto, start, end, before, stmts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_instruction_range_inner(
     ctx: &mut DecompileContext,
     proto: &Proto,
     proto_index: usize,
@@ -1195,7 +4934,10 @@ pub(super) fn lift_instruction_range(
     }
     // Prevent exponential nesting from recursive inline-if lifting
     if depth > 50 {
-        stmts.push(Stat::Comment(format!("-- max nesting depth reached at [{}-{})", start, end)));
+        stmts.push(Stat::Comment(format!(
+            "-- max nesting depth reached at [{}-{})",
+            start, end
+        )));
         return;
     }
 
@@ -1203,19 +4945,27 @@ pub(super) fn lift_instruction_range(
     let mut pc = start;
     // Track pending FastCall builtin ID so the next CALL can use it
     let mut pending_fastcall: Option<(u8, usize)> = None; // (builtin_id, target_reg)
-    // A CALL with nresults==0 produces a VARIABLE number of results, but it is
-    // materialized as a plain `local` (so the expression is not duplicated at
-    // every use site), which loses its multret-ness. Remember where that
-    // statement went so an immediately following RETURN can fold it back in.
-    // (result_reg, index into `stmts`)
-    //
-    // Deliberately narrow: the slot is cleared at the start of EVERY
-    // instruction, so it only ever survives into the instruction directly
-    // after the CALL. That is the shape the compiler emits for
-    // `return a, f(...)`, and it makes it impossible to attach an unrelated
-    // call to a RETURN across a branch or label — a silent semantic
-    // corruption that would be very hard to spot.
+                                                          // A CALL with nresults==0 produces a VARIABLE number of results, but it is
+                                                          // materialized as a plain `local` (so the expression is not duplicated at
+                                                          // every use site), which loses its multret-ness. Remember where that
+                                                          // statement went so an immediately following RETURN can fold it back in.
+                                                          // (result_reg, index into `stmts`)
+                                                          //
+                                                          // Deliberately narrow: the slot is cleared at the start of EVERY
+                                                          // instruction, so it only ever survives into the instruction directly
+                                                          // after the CALL. That is the shape the compiler emits for
+                                                          // `return a, f(...)`, and it makes it impossible to attach an unrelated
+                                                          // call to a RETURN across a branch or label — a silent semantic
+                                                          // corruption that would be very hard to spot.
     let mut pending_multret: Option<(usize, usize)> = None;
+    // p3f_w1: register A of a multret `GETVARARGS A 0` executed by the
+    // PREVIOUS instruction. Its consumer (CALL B=0 / RETURN B=0 / SETLIST C=0)
+    // reads R(start)..R(A) and nothing above: the varargs are always the LAST
+    // value of the range. Without this the consumers scanned upward and
+    // swallowed stale registers (`{ n = 1, ... }` -> `{ n = 1, [1] = ...,
+    // [2] = 1 }`, the `1` being the stale LOADN of `n`). Same narrow lifetime
+    // as `pending_multret`: it survives only into the next real instruction.
+    let mut pending_vararg_top: Option<usize> = None;
     // Registers this range explicitly wrote with LOADNIL. `RegVal::Expr(Expr::Nil)`
     // alone cannot distinguish a real `f(x, nil)` argument from a stale nil left
     // over in an adjacent register, so the trailing-nil leak guard below used to
@@ -1226,6 +4976,9 @@ pub(super) fn lift_instruction_range(
     // once the proto-wide cap has been hit.
     let mut last_len = stmts.len();
     let mut watch_prev: Option<String> = None;
+    // `[start, pc)` write mask for the two parked-read flushes, built once and
+    // extended as `pc` advances (was a full rescan per effect: quadratic).
+    let mut written_cache = RegsWrittenCache::new(start);
     while pc < end && pc < code.len() {
         // Charge the budget for whatever got appended during the previous
         // instruction. `note_stmts_pushed` stamps the sentinel comment and
@@ -1267,11 +5020,22 @@ pub(super) fn lift_instruction_range(
             }
         }
         let multret_from_prev = pending_multret.take();
+        // A default load the if-lift already folded into `c and X or V`.
+        if let Some(&w) = ctx.default_merged_values.get(&(proto_index, pc)) {
+            pc += w;
+            continue;
+        }
         let insn = code[pc];
         let op = LuauOpcode::from_u8(insn_op(insn));
         let a = insn_a(insn) as usize;
         let b = insn_b(insn) as usize;
         let c = insn_c(insn) as usize;
+        // v12 can pad with NOP words; a NOP does not end the multret window.
+        let vararg_top_from_prev = if op == LuauOpcode::Nop {
+            pending_vararg_top
+        } else {
+            pending_vararg_top.take()
+        };
         let d = insn_d(insn);
         crate::decompiler::walk_cover::note(
             proto.debug_name.as_deref().unwrap_or("?"),
@@ -1288,14 +5052,140 @@ pub(super) fn lift_instruction_range(
                         eprintln!(
                             "PC proto={}@{} {:>4} {:?} a={} b={} c={}",
                             proto.debug_name.as_deref().unwrap_or("?"),
-                            proto.line_defined, pc, op, a, b, c
+                            proto.line_defined,
+                            pc,
+                            op,
+                            a,
+                            b,
+                            c
                         );
                     }
                 }
             }
         }
         let e = insn_e(insn);
-        let aux = if op.has_aux() && pc + 1 < code.len() { Some(code[pc + 1]) } else { None };
+        // Upstream v9+ userdata accessors are GETTABLEKS / SETTABLEKS / NAMECALL
+        // with a 16-bit AUX constant index. `remap_chunk` already rewrites them;
+        // this keeps a chunk that reached the lifter without that remap on the
+        // same handlers instead of a second, divergent copy of them.
+        let (op, aux_mask) = match op {
+            LuauOpcode::GetUdataKS => (LuauOpcode::GetTableKS, 0xFFFFu32),
+            LuauOpcode::SetUdataKS => (LuauOpcode::SetTableKS, 0xFFFF),
+            LuauOpcode::NameCallUdata => (LuauOpcode::NameCall, 0xFFFF),
+            other => (other, u32::MAX),
+        };
+        let aux = if op.has_aux() && pc + 1 < code.len() {
+            Some(code[pc + 1] & aux_mask)
+        } else {
+            None
+        };
+        if !env_flag_cached(&NO_FLUSH_READS, "LUAU_NO_FLUSH_READS") {
+            flush_parked_reads_before_effect(
+                ctx,
+                proto,
+                proto_index,
+                op,
+                a,
+                b,
+                c,
+                pc,
+                start,
+                regs,
+                locals,
+                stmts,
+                &mut written_cache,
+            );
+        }
+        if !env_flag_cached(&NO_STALE_NAME_FLUSH, "LUAU_NO_STALE_NAME_FLUSH") {
+            flush_parked_reads_of_overwritten_local(
+                ctx,
+                proto,
+                proto_index,
+                op,
+                a,
+                pc,
+                start,
+                regs,
+                locals,
+                stmts,
+                &mut written_cache,
+            );
+        }
+
+        // An instruction that gives an UPVALUE-ALIAS register a value of its
+        // own, with no SETUPVAL storing it back, must not reuse the upvalue's
+        // name as the write target (the output would assign to an upvalue the
+        // bytecode never stores). Armed per instruction; see `alias_retire`.
+        locals.clear_alias_retire();
+        locals.arm_tail_pin(pc);
+        if std::env::var("LUAU_V55_TRACE").is_ok()
+            && matches!(locals.current_name(a), Some(n) if n == "v54" || n == "v55")
+        {
+            eprintln!("V55 pc={} a={} op={:?} cur={:?} alias_upval={:?} start={} end={} in_loop={}",
+                pc, a, op, locals.current_name(a), locals.alias_upval_of(a),
+                start, end, in_loop);
+        }
+        if op != LuauOpcode::GetUpval && !matches!(op, LuauOpcode::LoadB) && op_writes_a(op) {
+            if let Some((upval, alias, loaded_at)) = locals.alias_upval_of(a) {
+                // Retire only when the write cannot be observed past the join
+                // of the range being lifted: a fresh local declared inside an
+                // arm or a loop body is scoped to it, so a value the register
+                // carries OUT of the range (read after `end`) or INTO the next
+                // iteration (alias loaded before this loop body) would be lost.
+                // A conditional branch that ENDS the range (a guard link's
+                // test) consumes the new value as the `if` condition, at the
+                // level where the fresh local is declared, so its read is not
+                // an escape; reads in either successor still are.
+                let live_end = match code.get(end).map(|&w| LuauOpcode::from_u8(insn_op(w))) {
+                    Some(bop)
+                        if start != 0
+                            && end > pc
+                            && is_control_flow_op(bop)
+                            && !matches!(
+                                bop,
+                                LuauOpcode::Jump | LuauOpcode::JumpBack | LuauOpcode::JumpX
+                            ) =>
+                    {
+                        end + if bop.has_aux() { 2 } else { 1 }
+                    }
+                    _ => end,
+                };
+                let confined = (start == 0
+                    || !reg_live_after(
+                        code,
+                        pc + if op.has_aux() { 2 } else { 1 },
+                        a,
+                        start,
+                        live_end,
+                    ))
+                    && (!in_loop || loaded_at >= start)
+                    && alias_reaches(code, loaded_at, pc)
+                    && !consumer_writes_param(code, pc, a, proto.num_params as usize);
+                if std::env::var("LUAU_V55_TRACE").is_ok()
+                    && (alias == "v54" || alias == "v55")
+                {
+                    eprintln!("GUARD pc={} a={} op={:?} confined={} live_after={} in_loop={} loaded_at={} start={} end={} alias_reaches={} consumer_param={} stored_back={}",
+                        pc, a, op, confined,
+                        !(start == 0 || !reg_live_after(code, pc + if op.has_aux() { 2 } else { 1 }, a, start, live_end)),
+                        in_loop, loaded_at, start, end,
+                        alias_reaches(code, loaded_at, pc),
+                        consumer_writes_param(code, pc, a, proto.num_params as usize),
+                        upval_stored_back(code, pc, a, upval));
+                }
+                // A write to the upvalue anywhere in the proto (even past
+                // the first Return, in a later arm) makes this load a view
+                // of the real upvalue, not a confined local copy: retiring
+                // the alias would mint a fresh name for the then-arm read
+                // while the else-arm write kept the upvalue's own name.
+                if confined && !upval_stored_back(code, pc, a, upval)
+                    && super::setupval_count(proto, upval as u8) == 0
+                {
+                    let fresh = ctx.name_distinct_from(proto, a as u8, pc, &alias);
+                    let proto_key = proto as *const _ as usize;
+                    locals.begin_alias_retire(proto_key, a, alias, fresh);
+                }
+            }
+        }
 
         // Ensure register vector is large enough for any operand we might access
         let max_reg = a.max(b).max(c) + 1;
@@ -1303,16 +5193,33 @@ pub(super) fn lift_instruction_range(
             regs.resize(max_reg + 8, RegVal::Unknown);
         }
 
+        if ctx.preloaded_exit_loads.contains(&(proto_index, pc)) {
+            pc += 1;
+            continue;
+        }
         match op {
             LuauOpcode::Nop | LuauOpcode::Break | LuauOpcode::Coverage
             | LuauOpcode::NativeCall | LuauOpcode::CloseUpvals
-            | LuauOpcode::PrepVarargs | LuauOpcode::Capture => {}
+            | LuauOpcode::PrepVarargs | LuauOpcode::Capture
+            // remap_chunk rewrites FASTPCALL to FASTCALL, so this is unreachable in
+            // practice; listed so the match stays exhaustive.
+            | LuauOpcode::FastPCall
+            // The userdata forms are aliased to their table forms above, and
+            // `remap_chunk` rewrites CMPPROTO to a JUMP onto the generic path, so
+            // neither reaches this match after a normal decode. FINCONSTRUCT
+            // (v100) is a fastcall-shaped mirror of the CALL that follows it and
+            // is skipped like one. Listed so the match stays exhaustive.
+            | LuauOpcode::GetUdataKS | LuauOpcode::SetUdataKS
+            | LuauOpcode::NameCallUdata | LuauOpcode::CmpProto
+            | LuauOpcode::FinConstruct => {}
 
             LuauOpcode::LoadNil => {
                 // A pinned register's nil write is as much a write as any
                 // other: emit `<bound> = nil` (and do NOT mark the register
                 // as an explicit-nil park — it still holds its binding).
-                if pinned_write_consumed(ctx, regs, locals, stmts, a, pc, Expr::Nil) {
+                if ctx.default_merged_loads.contains(&(proto_index, pc)) {
+                    // The if-lift already declared the merged value (`c and X or nil`).
+                } else if pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, Expr::Nil) {
                     // consumed
                 } else {
                     // Just store nil in register for inlining — don't emit `local vN = nil`.
@@ -1355,7 +5262,18 @@ pub(super) fn lift_instruction_range(
                 // the "string-as-object" pattern where LOADK's string gets materialized
                 // as a named variable and then used as a table object by GETTABLEKS/
                 // SETTABLEKS/NAMECALL.
+                let loads_nil_const = matches!(proto.constants.get(d_unsigned), Some(Constant::Nil));
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, expr);
+                // p11_w27: a nil constant loaded by LOADK is as deliberate as a
+                // LOADNIL (`table.insert(t, nil)`). Without the marker the call
+                // collector reads the register as a stale leak and trims the
+                // trailing nil argument.
+                if loads_nil_const
+                    && p11_w27_nil_const_arg_enabled()
+                    && matches!(regs.get(a), Some(RegVal::Expr(Expr::Nil)))
+                {
+                    explicit_nil_regs.insert(a);
+                }
             }
             LuauOpcode::LoadKX => {
                 if let Some(kidx) = aux {
@@ -1428,12 +5346,64 @@ pub(super) fn lift_instruction_range(
                 // name. `acc = bit32.bxor(...)` compiles to `CALL R4` +
                 // `MOVE R0 R4`, and swallowing that MOVE left `acc` never
                 // updated while `acc`'s later reads resolved to the loop-body
-                // temp. Table sources stay pending so SETTABLEKS can still fill
-                // them in place.
+                // temp.
+                //
+                // A pending TABLE source is emitted too (`bound = {..}`), and the
+                // source register is re-pointed at `bound` so both registers keep
+                // ONE identity (a later SETTABLEKS through either register emits
+                // `bound.k = v`, never fills a throwaway clone). Excluding tables
+                // here parked the literal in the pinned slot, both arms of the
+                // diamond reached the join holding structurally different
+                // pending tables, and `merge_regs` reset the slot to Unknown --
+                // dropping the table AND every field written into it. Measured
+                // on PS99 `Library_Universal_Charms` (and 17 sibling
+                // `Library_Universal_*` modules sharing the template): each arm
+                // is `DUPTABLE R3 ; SETTABLEKS R3."GetPower" R4 ; MOVE R1 R3`
+                // into the nil-seeded, pinned merge slot R1, and the post-join
+                // `table.freeze(R1)` read an unbound `v1`. Only a literal that
+                // is still UNCONSUMED qualifies (`pending_table_unconsumed`):
+                // re-emitting one that was already stored or passed somewhere
+                // would mint a second object; that case keeps the old park.
+                // And, as in `pinned_write_consumed`, the register must hold
+                // its OWN tracked binding: PS99 `CustomPet` initSerialFX pinned
+                // R14 under an inner seed `sel14` while the tracker still bound
+                // R14 to the outer `rainbowDecals3`; writing the table into the
+                // inner shadow lost the outer variable entirely (it const-folded
+                // to nil at every later read). Finally, if this MOVE or any
+                // sibling arm MOVE into the same merge register sits in the
+                // body of an OR-guarded `if`, the whole merge keeps the park
+                // (`table_move_blocked`): only the statement-free phi path
+                // recovers that guard, and a partial recovery would hide the
+                // arm that is still lost.
+                // p3f_w1: a table built from a multret `...` (`t = {...}`) is
+                // never re-derivable at a join, so parking it only loses the
+                // write: its one read inlines a fresh `({...})` and the
+                // variable keeps its OLD value for every later read. Measured
+                // on ldv2 05def462ee8ab5a2 (VM handler 185, pc 1095: `NEWTABLE
+                // R25; GETVARARGS R26 all; SETLIST; MOVE R6 R25`, R6 = the VM
+                // state var read again by a later handler). Such a MOVE keeps
+                // its assignment even when the OR-guard merge is blocked.
+                let vararg_table = matches!(&src_expr, Expr::Table { fields }
+                    if fields.iter().any(|f| matches!(f, TableField::Sequential(Expr::Varargs))));
+                let table_ok = match &src_expr {
+                    Expr::Table { .. } => {
+                        pending_table_unconsumed(code, pc, b)
+                            && (vararg_table || !table_move_blocked(code, pc, a))
+                            && matches!(
+                                regs.get(a),
+                                Some(RegVal::Expr(Expr::Name(n)))
+                                    if locals.current_name(a) == Some(n.as_str())
+                            )
+                    }
+                    _ => true,
+                };
+                if std::env::var("LUAU_MOVE_TRACE").is_ok() {
+                    eprintln!("MOVE pc={} a={} b={} pinned={} table_ok={} unconsumed={} blocked={} cur={:?} dst={:?} src={:?}", pc, a, b, ctx.is_pinned_reg(a as u8, pc), table_ok, pending_table_unconsumed(code, pc, b), table_move_blocked(code, pc, a), locals.current_name(a),regs.get(a).map(|v| format!("{:?}", v).chars().take(60).collect::<String>()), format!("{:?}", src_expr).chars().take(60).collect::<String>());
+                }
                 let pinned_dest = match regs.get(a) {
                     Some(RegVal::Expr(Expr::Name(n)))
                         if ctx.is_pinned_reg(a as u8, pc)
-                            && !matches!(&src_expr, Expr::Table { .. })
+                            && table_ok
                             && !matches!(&src_expr, Expr::Name(s) if *s == *n) =>
                     {
                         Some(n.clone())
@@ -1441,13 +5411,74 @@ pub(super) fn lift_instruction_range(
                     _ => None,
                 };
                 if let Some(bound) = pinned_dest {
+                    let src_is_table = matches!(&src_expr, Expr::Table { .. });
+                    if src_is_table && std::env::var("LUAU_TABLEPIN_TRACE").is_ok() {
+                        eprintln!(
+                            "TABLEPIN\t{}\tpc={}\tdst=R{}\tsrc=R{}\tbound={}\tcurrent={:?}",
+                            proto.debug_name.as_deref().unwrap_or("?"),
+                            pc,
+                            a,
+                            b,
+                            bound,
+                            locals.current_name(a)
+                        );
+                    }
                     stmts.push(Stat::Assign {
                         targets: vec![Expr::Name(bound.clone())],
                         values: vec![src_expr],
                     });
-                    regs[a] = RegVal::Expr(Expr::Name(bound));
+                    regs[a] = RegVal::Expr(Expr::Name(bound.clone()));
+                    if src_is_table && b != a && b < regs.len() {
+                        regs[b] = RegVal::Expr(Expr::Name(bound));
+                    }
                     pc += 1;
                     continue;
+                }
+                // A copy of an overlapped-diamond shadow (`MOVE R4 R5` after the
+                // `a and <arith> or c` join) must be a real local when R5 is
+                // rewritten while R4 is still read: the rewrite is emitted as an
+                // assignment to the shared name and would change the alias.
+                if let Expr::Name(n) = &src_expr {
+                    if b != a
+                        && (super::is_overlap_seed(proto, n) || super::is_cond_join(proto, pc))
+                        && super::move_alias_goes_stale(code, pc, a, b)
+                    {
+                        // A FRESH name: the register's own earlier binding may still
+                        // be read by pending expressions (`v42 + 0.46832`).
+                        let fresh = ctx.gen_scoped_name(&format!("sel{}", a));
+                        let copy_name = locals.reseed_shadow(a, &fresh);
+                        stmts.push(Stat::Local { names: vec![copy_name.clone()], values: vec![src_expr] });
+                        regs[a] = RegVal::Expr(Expr::Name(copy_name));
+                        pc += 1;
+                        continue;
+                    }
+                }
+                // `local y = x; if c then y = x / d end; use(y)`: the copy is its
+                // own variable when its register is next written inside a
+                // conditional arm and read at that arm's join. As an alias the
+                // arm write had no binding (a dead `local x2 = x / d`) and the
+                // join read `x` (DQR Ui_trading formatGoldNumber).
+                if let Expr::Name(n) = &src_expr {
+                    if b != a
+                        && std::env::var_os("LUAU_NO_MOVE_ARM_COPY").is_none()
+                        && locals.current_name(b) == Some(n.as_str())
+                        && move_copy_rewritten_in_arm(code, pc, a, b, false)
+                    {
+                        // The source is dead after the copy: the copy IS the
+                        // variable from here on, so it keeps the source's name.
+                        if !reg_read_before_overwrite(code, pc + 1, b) {
+                            locals.record_name(a, n);
+                            regs[a] = RegVal::Expr(src_expr);
+                            pc += 1;
+                            continue;
+                        }
+                        let fresh = ctx.gen_scoped_name(n);
+                        let copy_name = locals.reseed_shadow(a, &fresh);
+                        stmts.push(Stat::Local { names: vec![copy_name.clone()], values: vec![src_expr] });
+                        regs[a] = RegVal::Expr(Expr::Name(copy_name));
+                        pc += 1;
+                        continue;
+                    }
                 }
                 match &src_expr {
                     Expr::Name(_) | Expr::Nil | Expr::Bool(_) | Expr::Number(_)
@@ -1462,17 +5493,19 @@ pub(super) fn lift_instruction_range(
             }
 
             LuauOpcode::GetGlobal => {
-                // GETGLOBAL A D [AUX]: K[D] is the global name, AUX is a hash/index.
-                // Try K[D] first (canonical), then AUX multi-fallback.
+                // GETGLOBAL A C [AUX]: K[AUX] is the global name (VM_KV(aux));
+                // C is a hash slot, so D = C<<8 is NOT an index. See
+                // resolve_global_name for the rule and its evidence.
                 // When all resolution fails, the instruction is likely a misaligned
                 // data word — absorb silently instead of emitting garbage.
                 if let Some(name) = resolve_global_name(proto, &ctx.chunk.strings, d, aux) {
                     // A global read into a pinned register is a write like any
                     // other — emit it, or the join annihilates it.
-                    if !pinned_write_consumed(ctx, regs, locals, stmts, a, pc, Expr::Name(name.clone())) {
+                    if !pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, Expr::Name(name.clone())) {
                         regs[a] = RegVal::Expr(Expr::Name(name));
                     }
                 } else {
+                    record_last_value(a, &regs[a]);
                     regs[a] = RegVal::Unknown;
                     crate::decompiler::mint_trace::note_unknown("UNK_GETGLOBAL_UNRESOLVED", a);
                 }
@@ -1489,13 +5522,19 @@ pub(super) fn lift_instruction_range(
 
             LuauOpcode::GetUpval => {
                 let name = ctx.upval_name(proto, proto_index, b as u8);
+                if std::env::var("LUAU_GETUPVAL_TRACE").is_ok() {
+                    eprintln!("GETUPVAL	{}	pc={}	a={}	pinned={}	retire={}	cur={:?}	reg={:?}",
+                        super::current_dce_proto(), pc, a, ctx.is_pinned_reg(a as u8, pc),
+                        locals.alias_retire_pending(a), locals.current_name(a),
+                        regs.get(a).map(|r| format!("{:?}", r)));
+                }
                 // A pinned destination register (premateralized branch seed,
                 // loop-carried accumulator, or open ref-capture span) must
                 // have this write EMITTED: the alias park below never reaches
                 // the AST, and inside an arm span the join annihilates it —
                 // the RingPulse shape (six GETUPVAL-only arm writes, all
                 // lost, six permanently-nil post-join reads).
-                if pinned_write_consumed(ctx, regs, locals, stmts, a, pc, Expr::Name(name.clone())) {
+                if pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, Expr::Name(name.clone())) {
                     pc += 1;
                     continue;
                 }
@@ -1520,7 +5559,7 @@ pub(super) fn lift_instruction_range(
                 // lifted as `(X < Y)(X)` — a statement beginning with `(`,
                 // which the Luau compiler rejects outright ("ambiguous
                 // syntax"). Same signature in five more corpus files, with
-                // bases like `(new74 + new74)`, `("someString")` and `(0)` on
+                // bases like `(new74 + new74)`, `("Sticker")` and `(0)` on
                 // calls and namecalls. When the stale value happened to be a
                 // plain name the result still compiled and was silently wrong —
                 // the worse outcome.
@@ -1534,6 +5573,50 @@ pub(super) fn lift_instruction_range(
                 // ever does clobber a live module-table binding, the damage is
                 // a VISIBLE wrong name at the table's use sites — strictly
                 // better than an invisible stale expression at the call site.
+                // The register is about to be modified in place inside a
+                // conditional arm or loop body with no SETUPVAL: it is a
+                // private COPY of the upvalue, not an alias. Declare the copy
+                // here so the in-place write targets it, never the upvalue.
+                // Likewise when the upvalue is overwritten (SETUPVAL from
+                // another register) while this register still holds the old
+                // value and is read afterwards: it is a snapshot.
+                // Also a copy that an arm overwrites and the join reads
+                // (`local n = anim; if not k then n = "idle" end`, BloxFruits
+                // Animate stepAnimate): as an alias the arm's write was lost.
+                let arm_rewritten = std::env::var_os("LUAU_NO_UPVAL_ARM_COPY").is_none()
+                    && { let __nv = proto_never_setupvals(code, b);
+                    move_copy_rewritten_in_arm(
+                        code,
+                        pc,
+                        a,
+                        NO_SOURCE_REG,
+                        !env_flag_cached(&NO_UPVAL_ORARM_COPY, "LUAU_NO_UPVAL_ORARM_COPY")
+                            && __nv,
+                    ) };
+                if copy_modified_in_arm_or_loop(code, pc, a, b)
+                    || arm_rewritten
+                    || (std::env::var("LUAU_NO_UPVAL_SNAPSHOT").is_err()
+                        && copy_read_after_setupval(code, pc, a, b))
+                    // p9_w21: captured BY VALUE before any rewrite: the closure
+                    // keeps this value even after the upvalue moves on
+                    // (`local token = gen; task.spawn(function() if token ~=
+                    // gen ...`). As an alias the child compared `gen ~= gen`.
+                    || (super::capture_snapshot::enabled()
+                        && super::capture_snapshot::val_captured_before_rewrite(code, pc, a))
+                {
+                    // Reserve the copy's name so no later register is given it.
+                    let fresh = ctx.gen_scoped_name(&name);
+                    let proto_key = proto as *const _ as usize;
+                    locals.begin_alias_retire(proto_key, a, name.clone(), fresh.clone());
+                    let (_, copy_name) = locals.classify_write(a, &fresh);
+                    regs[a] = RegVal::Expr(Expr::Name(copy_name.clone()));
+                    stmts.push(Stat::Local {
+                        names: vec![copy_name],
+                        values: vec![Expr::Name(name.clone())],
+                    });
+                    pc += 1;
+                    continue;
+                }
                 regs[a] = RegVal::Expr(Expr::Name(name.clone()));
                 // The register is now an ALIAS of an existing binding (the
                 // upvalue), not a fresh slot. Without recording that, the
@@ -1544,6 +5627,7 @@ pub(super) fn lift_instruction_range(
                 // deleted, silently dropping the upvalue write entirely.
                 locals.pre_declare(a);
                 locals.record_alias_name(a, &name);
+                locals.record_alias_upval(a, b, pc);
             }
             LuauOpcode::SetUpval => {
                 // Phase C2 pass #1 — SETUPVAL upval backscan.
@@ -1570,7 +5654,13 @@ pub(super) fn lift_instruction_range(
                 let upval_idx = b;
                 if upval_idx < proto.num_upvalues as usize {
                     if let RegVal::Expr(Expr::Name(ref candidate)) = regs[a] {
-                        let is_generic_placeholder_name = is_generic_placeholder(candidate);
+                        // p4_w5: `tbl` / `tblN` is the name the lifter mints for
+                        // a bound table constructor, not evidence of what the
+                        // upvalue is. Adopting it renames the upvalue to the
+                        // local, turning `eventLog = tbl` into `tbl = tbl`,
+                        // which is dropped as a self-assignment.
+                        let is_generic_placeholder_name = is_generic_placeholder(candidate)
+                            || super::is_minted_table_name(candidate);
                         if !candidate.is_empty()
                             && is_valid_luau_identifier(candidate)
                             && !is_stdlib_shadow_name(candidate)
@@ -1628,6 +5718,7 @@ pub(super) fn lift_instruction_range(
                 }
 
                 let name = ctx.upval_name(proto, proto_index, b as u8);
+                ctx.stored_upvalue_names.entry(proto_index).or_default().insert(name.clone());
                 // B0.127: sanitize stdlib-name strings in assignment value.
                 emit_assign(stmts, Expr::Name(name), sanitize_leaked_global_string(reg_expr(regs, a)));
             }
@@ -1780,13 +5871,15 @@ pub(super) fn lift_instruction_range(
                 let is_pending_table = matches!(&regs[b], RegVal::Expr(Expr::Table { .. }));
                 let key_is_const = matches!(&key_expr, Expr::Number(_) | Expr::String(_));
                 if is_pending_table && key_is_const {
-                    if let RegVal::Expr(Expr::Table { fields }) = &regs[b] {
-                        let mut new_fields = fields.clone();
+                    // Mutated in place: cloning the whole pending field list per
+                    // store was O(n^2) on big data tables (0f2030dd2d83e61e, p3c3).
+                    if let RegVal::Expr(Expr::Table { fields }) = &mut regs[b] {
+                        let new_fields = fields;
                         // Named-field shortcut when key is a valid identifier string.
                         match &key_expr {
                             Expr::String(s) if super::table_reconstruction::is_valid_luau_identifier(s) => {
                                 let mut replaced = false;
-                                for f in &mut new_fields {
+                                for f in new_fields.iter_mut() {
                                     if let TableField::Named(n, _) = f {
                                         if n == s {
                                             *f = TableField::Named(s.clone(), val.clone());
@@ -1813,7 +5906,6 @@ pub(super) fn lift_instruction_range(
                                 new_fields.push(TableField::Indexed(key_expr.clone(), val));
                             }
                         }
-                        regs[b] = RegVal::Expr(Expr::Table { fields: new_fields });
                     }
                 } else {
                     // Phase B0.51: materialize R(B) as a local if never written.
@@ -1845,6 +5937,9 @@ pub(super) fn lift_instruction_range(
                     .unwrap_or_else(|| format!("field_{}", c));
                 // B0.127: sanitize stdlib-name strings in assignment value.
                 let val = sanitize_leaked_global_string(reg_expr(regs, a));
+                if std::env::var_os("LUAU_CALL_TRACE").is_some() && matches!(field.as_str(), "Name" | "Position" | "Parent") {
+                    eprintln!("SETTABLEKS pc={pc} field={field} b={b} a={a} val={val:?} regs_a={:?}", regs.get(a));
+                }
 
                 // Phase B0.51: if R(B) was never written (typical of
                 // module-style patterns where NEWTABLE is unmapped), emit
@@ -1852,16 +5947,20 @@ pub(super) fn lift_instruction_range(
                 // assigns have a declared target that B0.47/B0.48 can absorb.
                 ensure_table_reg_declared(ctx, proto, regs, locals, stmts, b, pc);
 
+                if std::env::var_os("LUAU_CALL_TRACE").is_some() && (110..=134).contains(&pc) {
+                    eprintln!("SETTABLEKS pc={pc} field={field} b={b} a={a} regs_b={:?} regs_a={:?}", regs.get(b), regs.get(a));
+                }
                 // Check if the table is still "pending" (hasn't been emitted as a statement yet).
                 // A table is pending if the register contains a Table literal directly (not a Name ref).
                 let is_pending_table = matches!(&regs[b], RegVal::Expr(Expr::Table { .. }));
 
                 if is_pending_table {
                     // Table hasn't been emitted yet — we can add the field inline
-                    if let RegVal::Expr(Expr::Table { fields }) = &regs[b] {
-                        let mut new_fields = fields.clone();
+                    // In place (see SETTABLE): no per-store clone of the field list.
+                    if let RegVal::Expr(Expr::Table { fields }) = &mut regs[b] {
+                        let new_fields = fields;
                         let mut found = false;
-                        for f in &mut new_fields {
+                        for f in new_fields.iter_mut() {
                             if let TableField::Named(name, _) = f {
                                 if name == &field {
                                     *f = TableField::Named(field.clone(), val.clone());
@@ -1873,7 +5972,6 @@ pub(super) fn lift_instruction_range(
                         if !found {
                             new_fields.push(TableField::Named(field.clone(), val.clone()));
                         }
-                        regs[b] = RegVal::Expr(Expr::Table { fields: new_fields });
                     }
                 } else {
                     // Table already emitted as a local/assign — emit field assignment.
@@ -1887,8 +5985,18 @@ pub(super) fn lift_instruction_range(
                     // C10e: drop `x.MethodName = y` where MethodName is a
                     // known Roblox Instance method — always a decompiler
                     // artifact (you can't mutate inherited methods).
-                    if !is_self_referential_field_assign(&target, &val)
-                        && !is_roblox_method_lvalue_artifact(&target)
+                    // Self-referential filter: its premise (NAMECALL misread
+                    // as SETTABLEKS) needs a guessed opmap. On an exact decode
+                    // the store is in the bytecode, but a textual match with
+                    // A != B is still just two registers sharing one minted
+                    // name, so only the literal `R(B).k = R(B)` (A == B) is
+                    // exempt from the filter there.
+                    let is_closure_val = matches!(val, Expr::Function { .. });
+                    let is_self_ref = !is_closure_val
+                        && !(a == b && !is_inferred_opmap_decode())
+                        && is_self_referential_field_assign(&target, &val);
+                    if !is_self_ref
+                        && (is_closure_val || !is_roblox_method_lvalue_artifact(&target))
                     {
                         emit_assign(stmts, target, val);
                     }
@@ -1914,8 +6022,9 @@ pub(super) fn lift_instruction_range(
                 let idx1 = (c + 1) as f64;
                 let is_pending_table = matches!(&regs[b], RegVal::Expr(Expr::Table { .. }));
                 if is_pending_table {
-                    if let RegVal::Expr(Expr::Table { fields }) = &regs[b] {
-                        let mut new_fields = fields.clone();
+                    // In place (see SETTABLE): no per-store clone of the field list.
+                    if let RegVal::Expr(Expr::Table { fields }) = &mut regs[b] {
+                        let new_fields = fields;
                         // Sequential-part append when key is the next contiguous
                         // 1-based index (counting only Sequential entries already
                         // present). Otherwise emit as Indexed.
@@ -1927,7 +6036,6 @@ pub(super) fn lift_instruction_range(
                         } else {
                             new_fields.push(TableField::Indexed(Expr::Number(idx1), val));
                         }
-                        regs[b] = RegVal::Expr(Expr::Table { fields: new_fields });
                     }
                 } else {
                     // Phase B0.51: materialize R(B) as a local table if never written.
@@ -1951,7 +6059,7 @@ pub(super) fn lift_instruction_range(
             // propagation (no-op when A==B, copy when A≠B in theory, but
             // A==B==C by definition here).
             LuauOpcode::Add => {
-                if a == b && b == c {
+                if a == b && b == c && !lift_self_arith(regs, a) {
                     // B0.73: self-add passthrough guard — Roblox repurposed ADD A,A,A
                     // as type-annotation passthrough (6 corpus hits, all nonsensical).
                     // Phase C4: if the register holds a non-numeric value
@@ -1959,62 +6067,62 @@ pub(super) fn lift_instruction_range(
                     // visible in the output.
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "ADD");
                 } else {
-                    let e = mk_binop(regs, b, c, BinOp::Add); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+                    let e = self_or_binop(regs, a, b, c, BinOp::Add); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
                 }
             }
             LuauOpcode::Sub => {
-                if a == b && b == c {
+                if a == b && b == c && !lift_self_arith(regs, a) {
                     // B0.71: self-sub passthrough guard
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "SUB");
                 } else {
-                    let e = mk_binop(regs, b, c, BinOp::Sub); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+                    let e = self_or_binop(regs, a, b, c, BinOp::Sub); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
                 }
             }
             LuauOpcode::Mul => {
-                if a == b && b == c {
+                if a == b && b == c && !lift_self_arith(regs, a) {
                     // B0.73: self-mul passthrough guard — corpus evidence:
-                    //  a corpus module (12×): callback closures with `v0 * v0` body, no return
-                    //  a corpus module (6×): `math.clamp(table * table, ...)` — nonsensical
-                    //  a corpus module: `v10 * v10 * (v10 * v10)` in a field context
-                    //  a corpus module: `math.rad(CFrame * CFrame)` — nonsensical
+                    //  StatsUtil.lua (12×): callback closures with `v0 * v0` body, no return
+                    //  Season.lua (6×): `math.clamp(table * table, ...)` — nonsensical
+                    //  PetRender.lua: `v10 * v10 * (v10 * v10)` in GroupIndex context
+                    //  Enchanter.lua: `math.rad(CFrame * CFrame)` — nonsensical
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "MUL");
                 } else {
-                    let e = mk_binop(regs, b, c, BinOp::Mul); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+                    let e = self_or_binop(regs, a, b, c, BinOp::Mul); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
                 }
             }
             LuauOpcode::Div => {
-                if a == b && b == c {
+                if a == b && b == c && !lift_self_arith(regs, a) {
                     // B0.71: self-div passthrough guard
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "DIV");
                 } else {
-                    let e = mk_binop(regs, b, c, BinOp::Div); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+                    let e = self_or_binop(regs, a, b, c, BinOp::Div); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
                 }
             }
             LuauOpcode::Mod => {
-                if a == b && b == c {
+                if a == b && b == c && !lift_self_arith(regs, a) {
                     // B0.71: self-mod passthrough guard
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "MOD");
                 } else {
-                    let e = mk_binop(regs, b, c, BinOp::Mod); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+                    let e = self_or_binop(regs, a, b, c, BinOp::Mod); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
                 }
             }
             LuauOpcode::Pow => {
-                if a == b && b == c {
+                if a == b && b == c && !lift_self_arith(regs, a) {
                     // B0.73: self-pow passthrough guard — corpus evidence:
-                    //  a corpus module: v18 = v18 ^ v18 — self-assignment passthrough
-                    //  a corpus module: for i = v6, v3^v3, v5 — nonsensical loop bound
-                    //  a corpus module: v0^v0 & "table" — pow AND string
+                    //  arrow.lua: v18 = v18 ^ v18 — self-assignment passthrough
+                    //  QuestHUDTask.lua: for i = v6, v3^v3, v5 — nonsensical loop bound
+                    //  SiteEventsBoard.lua: v0^v0 & "table" — pow AND string
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "POW");
                 } else {
-                    let e = mk_binop(regs, b, c, BinOp::Pow); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+                    let e = self_or_binop(regs, a, b, c, BinOp::Pow); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
                 }
             }
             LuauOpcode::IDiv => {
-                if a == b && b == c {
+                if a == b && b == c && !lift_self_arith(regs, a) {
                     // B0.71: self-idiv passthrough guard
                     maybe_emit_self_arith_guard(regs, stmts, a, insn, "IDIV");
                 } else {
-                    let e = mk_binop(regs, b, c, BinOp::IDiv); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+                    let e = self_or_binop(regs, a, b, c, BinOp::IDiv); store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
                 }
             }
 
@@ -2049,7 +6157,7 @@ pub(super) fn lift_instruction_range(
 
             // B0.73: AND/OR passthrough when B==C (x and x = x, x or x = x).
             // Handles both A==B==C (all same) and A!=B, B==C (idempotent).
-            // 27 corpus B==C patterns: a corpus module's ReplicatedStorage chains, etc.
+            // 27 corpus B==C patterns: Bubble.lua ReplicatedStorage chains, etc.
             LuauOpcode::And => {
                 if b == c {
                     let val = regs.get(b).cloned().unwrap_or(RegVal::Unknown);
@@ -2114,9 +6222,19 @@ pub(super) fn lift_instruction_range(
                             insn
                         )));
                     }
-                    let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
-                    if a < regs.len() {
-                        regs[a] = val;
+                    // A passthrough into a pinned register is a write like a
+                    // MOVE: emit it, or the join drops it (v9 ChinaPolicyService
+                    // `elseif v.Name == "DisableGroupCheck" then Value2 = v.Value`
+                    // lost its whole arm once the parked `v.Name` was cleared).
+                    let src_expr = reg_expr(regs, b as usize);
+                    let consumed = std::env::var_os("LUAU_NO_PASSTHRU_PIN").is_none()
+                        && matches!(regs.get(b as usize), Some(RegVal::Expr(_)))
+                        && pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, src_expr);
+                    if !consumed {
+                        let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
+                        if a < regs.len() {
+                            regs[a] = val;
+                        }
                     }
                 }
             }
@@ -2154,9 +6272,19 @@ pub(super) fn lift_instruction_range(
                             k, insn
                         )));
                     }
-                    let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
-                    if a < regs.len() {
-                        regs[a] = val;
+                    // A passthrough into a pinned register is a write like a
+                    // MOVE: emit it, or the join drops it (v9 ChinaPolicyService
+                    // `elseif v.Name == "DisableGroupCheck" then Value2 = v.Value`
+                    // lost its whole arm once the parked `v.Name` was cleared).
+                    let src_expr = reg_expr(regs, b as usize);
+                    let consumed = std::env::var_os("LUAU_NO_PASSTHRU_PIN").is_none()
+                        && matches!(regs.get(b as usize), Some(RegVal::Expr(_)))
+                        && pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, src_expr);
+                    if !consumed {
+                        let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
+                        if a < regs.len() {
+                            regs[a] = val;
+                        }
                     }
                 }
             }
@@ -2173,7 +6301,7 @@ pub(super) fn lift_instruction_range(
                 //   `Color3.fromRGB(Image2, Item6, #v15)` — length as color channel
                 //   `CFrame.new(#v23, #v23, #v23, ...)` — length as CFrame components
                 //   `(#v14)(v14, v15)` — calling length result as function
-                //   `SomeUtil = #v44` — assigning length to module name
+                //   `ShrineUtil = #v44` — assigning length to module name
                 //   `v0.ThrottleFloat = throttle >> #v8` — shift by length
                 // No RBX_EXT slot for real LENGTH identified.
                 //
@@ -2200,9 +6328,19 @@ pub(super) fn lift_instruction_range(
                             k, insn
                         )));
                     }
-                    let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
-                    if a < regs.len() {
-                        regs[a] = val;
+                    // A passthrough into a pinned register is a write like a
+                    // MOVE: emit it, or the join drops it (v9 ChinaPolicyService
+                    // `elseif v.Name == "DisableGroupCheck" then Value2 = v.Value`
+                    // lost its whole arm once the parked `v.Name` was cleared).
+                    let src_expr = reg_expr(regs, b as usize);
+                    let consumed = std::env::var_os("LUAU_NO_PASSTHRU_PIN").is_none()
+                        && matches!(regs.get(b as usize), Some(RegVal::Expr(_)))
+                        && pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, src_expr);
+                    if !consumed {
+                        let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
+                        if a < regs.len() {
+                            regs[a] = val;
+                        }
                     }
                 }
             }
@@ -2256,7 +6394,7 @@ pub(super) fn lift_instruction_range(
                     // nothing, and went out with merge_regs' terminal reset
                     // along with every SETTABLEKS that had mutated it in place.
                     let empty = Expr::Table { fields: vec![] };
-                    if !pinned_write_consumed(ctx, regs, locals, stmts, a, pc, empty.clone()) {
+                    if !pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, empty.clone()) {
                         regs[a] = RegVal::Expr(empty);
                     }
                 }
@@ -2275,7 +6413,7 @@ pub(super) fn lift_instruction_range(
                 // the far side of a branch, a parked pending table is cloned at
                 // every read, so a cross-branch SETTABLEKS mutates a throwaway
                 // copy and is discarded at the merge (`floor25 extends Amount6`
-                // in a measured case). Materialise eagerly in that case so the field
+                // in lv_0129). Materialise eagerly in that case so the field
                 // write becomes a real `t.Amount = ...` Stat that survives; keep
                 // the pending-literal inline path otherwise so short
                 // `return {a=1, b=2}` tables still inline. See table_needs_binding.
@@ -2297,7 +6435,7 @@ pub(super) fn lift_instruction_range(
                         }
                     }
                     regs[a] = RegVal::Expr(Expr::Name(name));
-                } else if !pinned_write_consumed(ctx, regs, locals, stmts, a, pc, expr.clone()) {
+                } else if !pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, expr.clone()) {
                     // Honour a pinned destination, as LoadNil / GetUpval / GetGlobal
                     // all do. Parking unconditionally ignores a pin that was set
                     // before the branch, so both arms reach the merge holding
@@ -2335,7 +6473,12 @@ pub(super) fn lift_instruction_range(
                     // Scan forward from B collecting known values until we hit Unknown.
                     let mut values = Vec::new();
                     let mut last_reg: Option<usize> = None;
-                    let limit = proto.max_stack_size as usize;
+                    let mut limit = proto.max_stack_size as usize;
+                    // A multret GETVARARGS right before ends the range
+                    // exactly at its register (see `pending_vararg_top`).
+                    if let Some(top) = vararg_top_from_prev.filter(|&t| t >= b) {
+                        limit = limit.min(top + 1);
+                    }
                     for i in b..limit.min(regs.len()).min(b + 256) {
                         match regs.get(i) {
                             Some(RegVal::Expr(e)) if !matches!(e, Expr::Nil) => {
@@ -2379,26 +6522,24 @@ pub(super) fn lift_instruction_range(
                             }
                         }
                     }
-                    if let RegVal::Expr(Expr::Table { fields }) = &regs[a] {
-                        let mut new_fields = fields.clone();
+                    if let RegVal::Expr(Expr::Table { fields }) = &mut regs[a] {
+                        // In place (see SETTABLE): no per-SETLIST clone.
                         for val in values {
-                            new_fields.push(TableField::Sequential(val));
+                            fields.push(TableField::Sequential(val));
                         }
-                        regs[a] = RegVal::Expr(Expr::Table { fields: new_fields });
                     } else {
-                        store_setlist_values(regs, stmts, a, aux, values);
+                        store_setlist_values(regs, stmts, a, aux, values, true);
                     }
                 } else {
                     // Fixed count: collect exactly `count` values from B..B+count-1
                     let values: Vec<Expr> = (0..count.min(256)).map(|i| reg_expr(regs, b + i)).collect();
-                    if let RegVal::Expr(Expr::Table { fields }) = &regs[a] {
-                        let mut new_fields = fields.clone();
+                    if let RegVal::Expr(Expr::Table { fields }) = &mut regs[a] {
+                        // In place (see SETTABLE): no per-SETLIST clone.
                         for val in values {
-                            new_fields.push(TableField::Sequential(val));
+                            fields.push(TableField::Sequential(val));
                         }
-                        regs[a] = RegVal::Expr(Expr::Table { fields: new_fields });
                     } else {
-                        store_setlist_values(regs, stmts, a, aux, values);
+                        store_setlist_values(regs, stmts, a, aux, values, false);
                     }
                 }
             }
@@ -2531,6 +6672,21 @@ pub(super) fn lift_instruction_range(
                         })
                 };
 
+                // A populated `child_protos` (v10+ containers) is the authority on
+                // what this proto can instantiate. When D is outside it (NEWCLOSURE)
+                // or does not name a closure constant (DUPCLOSURE), the word is not
+                // a closure instruction - an opmap misreading - and the Roblox-era
+                // fallbacks above would lift an arbitrary proto in its place.
+                let proto_idx = if proto.child_protos.is_empty() {
+                    proto_idx
+                } else if op == LuauOpcode::NewClosure {
+                    proto_idx.filter(|_| d_unsigned < proto.child_protos.len())
+                } else {
+                    proto_idx.filter(|_| {
+                        matches!(proto.constants.get(d_unsigned), Some(Constant::Closure(_)))
+                    })
+                };
+
                 // Recursion guard: prevent decompiling a proto that's already on our stack
                 let child_idx_usize = proto_idx.map(|idx| idx as usize);
                 let is_recursive = child_idx_usize.map_or(false, |idx| ctx.proto_stack.contains(&idx));
@@ -2574,6 +6730,10 @@ pub(super) fn lift_instruction_range(
                     // recognize CAPTUREs by their structural pattern: A ≤ 2.
                     let mut cap_pc = pc + if op.has_aux() { 2 } else { 1 };
                     let mut inferred_upval_names: Vec<String> = Vec::new();
+                    // (parent register, child upvalue slot) for every REF
+                    // capture, so after the child lift we can stale-out a
+                    // register the closure writes (see below).
+                    let mut ref_captures: Vec<(usize, usize)> = Vec::new();
                     let expected_upvals = child.num_upvalues as usize;
                     // NOTE: CAPTUREs always immediately follow NEWCLOSURE/DUPCLOSURE
                     // in Luau bytecode, regardless of control-flow region boundaries.
@@ -2882,6 +7042,9 @@ pub(super) fn lift_instruction_range(
                             // bound local (`regs` name == tracker name) — a
                             // register that never got a binding here is the
                             // census's 1a family, not this one.
+                            if cap_type == 1 {
+                                ref_captures.push((cap_idx as usize, inferred_upval_names.len()));
+                            }
                             if cap_op == LuauOpcode::Capture && cap_type == 1 {
                                 if let Some(RegVal::Expr(Expr::Name(n))) =
                                     regs.get(cap_idx as usize)
@@ -2896,23 +7059,52 @@ pub(super) fn lift_instruction_range(
                                 }
                             }
 
-                            // Record a trusted global-ref capture: the name is one
-                            // of the three Roblox instance globals AND the source
-                            // register genuinely held that exact global expression
-                            // at capture time. `upval_name` uses this to let the
-                            // name through the stdlib-shadow guard — safe because
-                            // the captured value IS that global.
-                            if cap_op == LuauOpcode::Capture
-                                && matches!(name.as_str(), "game" | "workspace" | "script")
+                            // Record a trusted global-ref capture: the name is a
+                            // stdlib/Roblox global (`is_stdlib_shadow_name` — the
+                            // three Roblox instance globals, or any other stdlib
+                            // name such as `pcall`/`error`/`task`/`coroutine`) AND
+                            // the capture genuinely produces that exact global,
+                            // never a usage-based guess. `upval_name` uses this to
+                            // let the name through the stdlib-shadow guard — safe
+                            // because the captured value IS that global.
+                            //
+                            // Originally scoped to game/workspace/script only;
+                            // widened to any stdlib name because the identical
+                            // loss (CAPTURE -> `upval_N` / a wrong usage-guessed
+                            // placeholder like `func`/`lib`) reproduces for
+                            // `local error = error`-style captures of ordinary
+                            // stdlib globals, not just the three Roblox globals.
+                            if cap_op == LuauOpcode::Capture && is_stdlib_shadow_name(name.as_str())
                             {
-                                if let Some(RegVal::Expr(Expr::Name(n))) = regs.get(cap_idx as usize)
-                                {
-                                    if n == &name {
-                                        ctx.capture_global_upvals
-                                            .entry(child_global_idx)
-                                            .or_default()
-                                            .insert(inferred_upval_names.len() as u8);
-                                    }
+                                let trusted = match cap_type {
+                                    // LCL_VAL / LCL_REF: `cap_idx` is a register
+                                    // in THIS proto. Trust only when it currently,
+                                    // literally holds the Name we are about to
+                                    // register — the same double-check the
+                                    // game/workspace/script precedent used.
+                                    0 | 1 => matches!(
+                                        regs.get(cap_idx as usize),
+                                        Some(RegVal::Expr(Expr::Name(n))) if n == &name
+                                    ),
+                                    // LCL_UPVAL: re-captures the PARENT's own
+                                    // upvalue at slot `cap_idx`. `cap_idx` is an
+                                    // upvalue INDEX here, never a register, so it
+                                    // must never be probed through `regs` (that
+                                    // would test an unrelated register that just
+                                    // happens to share the same small index).
+                                    // Trust propagates iff the parent's own slot
+                                    // is already trusted.
+                                    2 => ctx
+                                        .capture_global_upvals
+                                        .get(&proto_index)
+                                        .is_some_and(|s| s.contains(&cap_idx)),
+                                    _ => false,
+                                };
+                                if trusted {
+                                    ctx.capture_global_upvals
+                                        .entry(child_global_idx)
+                                        .or_default()
+                                        .insert(inferred_upval_names.len() as u8);
                                 }
                             }
                             inferred_upval_names.push(name);
@@ -2939,6 +7131,26 @@ pub(super) fn lift_instruction_range(
 
                     // B0.135c: lift_proto_inner owns the proto_stack push/pop (B0.134b).
                     let body = lift_proto_inner(ctx, child, child_idx_usize.unwrap_or(0), depth + 1);
+
+                    // A REF capture the closure WRITES makes the parent
+                    // register's current value stale: later reads must not
+                    // reuse it. Without this, a register LOADNIL'd before a
+                    // callback that assigns it (e.g. a corners callback
+                    // writing a bounds register) kept `Nil`, so a following
+                    // `not` of it folded to `true` and simplify_stmts dropped
+                    // the whole else arm. Name/LoopVar bindings keep their
+                    // (correct) name; only concrete stale values are dropped.
+                    for (cap_idx, slot) in ref_captures {
+                        if cap_idx < regs.len()
+                            && !proto_never_setupvals(&child.code, slot)
+                            && !matches!(
+                                regs[cap_idx],
+                                RegVal::Expr(Expr::Name(_)) | RegVal::LoopVar(_)
+                            )
+                        {
+                            regs[cap_idx] = RegVal::Unknown;
+                        }
+                    }
 
                     // B0.64 (continued): now that the child's proto_naming is
                     // populated by lift_proto_inner, we can compute params
@@ -2968,7 +7180,7 @@ pub(super) fn lift_instruction_range(
                     // shadowing `local` so the subsequent code references the
                     // new name as a local — NOT a global.  Fixes the
                     // `reverse_k_arith = function()...end` bug in
-                    // `a corpus module` where two NEWCLOSUREs to R1 with
+                    // `ModuleScript.lua` where two NEWCLOSUREs to R1 with
                     // distinct debug_names used to produce a global write.
                     // Storing into a register that an earlier closure captured by
                     // reference, and which still holds that binding: this is an
@@ -2991,6 +7203,23 @@ pub(super) fn lift_instruction_range(
                         });
                         regs[a] = RegVal::Expr(Expr::Name(existing));
                         pc = cap_pc;
+                        continue;
+                    }
+
+                    // p7_w17: `DUPCLOSURE/NEWCLOSURE R(a); SETGLOBAL R(a), "name"` defines
+                    // a GLOBAL function. When another proto reads that name with
+                    // GETGLOBAL, a `local function name` at the definition site
+                    // leaves every caller emitted before it reading a global that
+                    // is never set (nil call). Keep it a global assignment.
+                    if let Some((gname, next_pc)) =
+                        setglobal_function_target(ctx, proto, proto_index, code, cap_pc, a, locals)
+                    {
+                        stmts.push(Stat::Assign {
+                            targets: vec![Expr::Name(gname.clone())],
+                            values: vec![func_expr],
+                        });
+                        regs[a] = RegVal::Expr(Expr::Name(gname));
+                        pc = next_pc;
                         continue;
                     }
 
@@ -3096,6 +7325,13 @@ pub(super) fn lift_instruction_range(
                         Expr::Name(oname)
                     }
                 };
+                // The operand guard at the top of this function covers A, B and
+                // C, not A+1. A valid NAMECALL has A+1 <= 254, so this grows
+                // the register file only where the index was out of bounds and
+                // the lift used to panic (A = 255 in malformed bytecode).
+                if a + 1 >= regs.len() {
+                    regs.resize(a + 2, RegVal::Unknown);
+                }
                 regs[a + 1] = RegVal::Expr(obj_named.clone());
                 regs[a] = RegVal::Expr(Expr::MethodCall {
                     object: Box::new(obj_named),
@@ -3175,7 +7411,7 @@ pub(super) fn lift_instruction_range(
                 // exactly 12, and it is everywhere in Roblox code. The clamp
                 // could not tell that from garbage, so it called the whole call
                 // a statement, and the register clear below then wiped all 12
-                // results to Unknown. `a corpus module` returned
+                // results to Unknown. `893_Utils_Matrix3D` returned
                 // `{v4, v5, v6, 1, ...}` reading twelve names nothing assigns.
                 //
                 // The bytecode bounds this exactly, so guessing is unnecessary:
@@ -3187,6 +7423,9 @@ pub(super) fn lift_instruction_range(
                 // aggressive register scanning that over-collects stale
                 // arguments from previous calls.
                 let raw_nresults = c;
+                if std::env::var_os("LUAU_CALL_TRACE").is_some() && (110..=134).contains(&pc) {
+                    eprintln!("CALL pc={pc} a={a} b={b} c={c} func={func:?}");
+                }
                 let captured = raw_nresults.saturating_sub(1) as usize;
                 let fits_frame = a + captured <= proto.max_stack_size as usize;
                 let nresults = if raw_nresults != 0 && !fits_frame { 1 } else { raw_nresults };
@@ -3203,7 +7442,13 @@ pub(super) fn lift_instruction_range(
                     // picking up stale values from previous calls that happen to remain
                     // in adjacent registers.
                     let start = a + arg_start;
-                    let max_args = (proto.max_stack_size as usize).min(regs.len()).saturating_sub(start);
+                    let mut max_args = (proto.max_stack_size as usize).min(regs.len()).saturating_sub(start);
+                    // A multret GETVARARGS right before ends the args exactly
+                    // at its register (see `pending_vararg_top`): anything
+                    // above is a stale value, not an argument.
+                    if let Some(top) = vararg_top_from_prev.filter(|&t| t >= start) {
+                        max_args = max_args.min(top + 1 - start);
+                    }
                     // `max_args` is already the frame bound, so the extra
                     // `.min(10)` was a second guess on top of an exact limit.
                     for i in 0..max_args {
@@ -3288,6 +7533,35 @@ pub(super) fn lift_instruction_range(
                     }
                 }
 
+                // P13W37PROBE-BEGIN
+                if std::env::var_os("LUAU_ARGS_PROBE").is_some() {
+                    let implied: Option<usize> = if b != 0 {
+                        Some(nargs + 1 - arg_start)
+                    } else if pc > 0 {
+                        let p = code[pc - 1];
+                        let pop = LuauOpcode::from_u8(insn_op(p));
+                        let pa = insn_a(p) as usize;
+                        if (pop == LuauOpcode::Call && insn_c(p) == 0)
+                            || (pop == LuauOpcode::GetVarargs && insn_b(p) == 0)
+                        {
+                            (pa + 1).checked_sub(a + arg_start)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(imp) = implied {
+                        if args.len() < imp {
+                            eprintln!(
+                                "ARGPROBE proto={} pc={} b={} c={} implied={} got={}",
+                                proto.debug_name.as_deref().unwrap_or("?"),
+                                pc, b, c, imp, args.len()
+                            );
+                        }
+                    }
+                }
+                // P13W37PROBE-END
                 // Phase B0.114b: materialize Table arguments in require() calls.
                 // require() takes a ModuleScript, never a table constructor.
                 // Table args here come from pending NEWTABLE+SETTABLEKS that
@@ -3346,7 +7620,9 @@ pub(super) fn lift_instruction_range(
                         | "FindFirstChildOfClass" | "FindFirstChildWhichIsA"
                         | "IsA" | "GetAttribute" | "SetAttribute"
                     ));
-                if is_string_arg_method {
+                // Detector-era salvage only: on an exact opmap LOADN is exact and
+                // the Number is the real argument (e.g. a WaitForChild timeout).
+                if is_string_arg_method && is_inferred_opmap_decode() {
                     for arg in args.iter_mut() {
                         if let Expr::Number(n) = arg {
                             let idx = *n as u32;
@@ -3417,7 +7693,9 @@ pub(super) fn lift_instruction_range(
                 // Fix: scan backwards through raw instructions to find one whose
                 // A field matches the argument register. Extract its D field as a
                 // constant index and resolve it to a String if possible.
-                if is_string_arg_method {
+                // Detector-era salvage only: on an exact opmap a Name argument is a
+                // live variable and the back-scan would swap it for a stale constant.
+                if is_string_arg_method && is_inferred_opmap_decode() {
                     for (i, arg) in args.iter_mut().enumerate() {
                         let is_name_arg = matches!(arg, Expr::Name(n)
                             if !n.is_empty() && !matches!(n.as_str(), "game" | "workspace" | "script"));
@@ -3432,13 +7710,41 @@ pub(super) fn lift_instruction_range(
                             let prev_a = insn_a(prev_insn) as usize;
                             let prev_d = insn_d(prev_insn);
                             if prev_a == arg_reg {
-                                // This instruction targeted our argument register.
-                                // Try interpreting its D field as a constant index.
-                                let kidx = prev_d as u16 as usize;
-                                if let Some(Constant::String(s)) = proto.constants.get(kidx) {
-                                    if is_valid_luau_identifier(s) {
-                                        *arg = Expr::String(s.clone());
-                                        resolved = true;
+                                // Ground truth (MobileUIController.lua:297,
+                                // "Cooldown:SetAttribute('Percentage', Text2)"
+                                // decoded as ...SetAttribute('Percentage',
+                                // 'CooldownLabel')): the writer here was a real
+                                // `MOVE R19 R15` (an ABC-format instruction,
+                                // copying a live DIV-result local into the arg
+                                // register), not a LOADK. MOVE has no constant
+                                // index — its D-field reinterpretation is just
+                                // the B/C register bytes read back as a number
+                                // (here B=15 the source register, which by raw
+                                // coincidence equals a VALID string constant
+                                // slot, K15="CooldownLabel", the completely
+                                // unrelated string this same proto loads a few
+                                // lines earlier for `FindFirstChild`). Reading
+                                // any instruction's D field as a constant index
+                                // is only sound when that instruction actually
+                                // is an AD-format LOADK: require the decoded
+                                // opcode to match before trusting prev_d. A
+                                // genuinely misidentified LOADK still decodes
+                                // as LuauOpcode::LoadK once the opmap DB has
+                                // resolved the byte (measured DB, not detector
+                                // guessing), so real opcode-shuffling cases this
+                                // heuristic exists for are unaffected; only a
+                                // same-register write by an unrelated ABC op
+                                // (MOVE/ADD/DIV/GETTABLE/...) is now rejected.
+                                let prev_op = LuauOpcode::from_u8(insn_op(prev_insn));
+                                if prev_op == LuauOpcode::LoadK {
+                                    // This instruction targeted our argument register.
+                                    // Try interpreting its D field as a constant index.
+                                    let kidx = prev_d as u16 as usize;
+                                    if let Some(Constant::String(s)) = proto.constants.get(kidx) {
+                                        if is_valid_luau_identifier(s) {
+                                            *arg = Expr::String(s.clone());
+                                            resolved = true;
+                                        }
                                     }
                                 }
                                 break;
@@ -3500,6 +7806,9 @@ pub(super) fn lift_instruction_range(
                     }
                 };
 
+                if std::env::var_os("LUAU_CALL_TRACE").is_some() && (110..=134).contains(&pc) {
+                    eprintln!("CALL pc={pc} nresults={nresults} raw={raw_nresults} fits={fits_frame} pinned={} alias_pending={}", ctx.is_pinned_reg(a as u8, pc), locals.alias_retire_pending(a));
+                }
                 if nresults == 1 {
                     // nresults==1 means 0 return values captured → statement
                     stmts.push(Stat::ExprStat(call_expr));
@@ -3541,21 +7850,23 @@ pub(super) fn lift_instruction_range(
                             // producing nested MethodCall expressions instead of
                             // intermediate local variables.
                             regs[a] = RegVal::Expr(call_expr);
-                        } else if pinned_write_consumed(
-                            ctx, regs, locals, stmts, a, pc, call_expr.clone(),
+                        } else if pinned_write_consumed(ctx, code, regs, locals, stmts, a, pc, call_expr.clone(),
                         ) {
                             // Round 4: a call result landing in a PINNED
                             // register is an arm/loop write like any other —
                             // it must be emitted as an assignment to the
                             // pinned identity, not classified into a fresh
                             // arm-local that the join annihilates
-                            // (a corpus module: `R2 = tbl.GetLocalPlayer
+                            // (16_StickerPlacer: `R2 = tbl.GetLocalPlayer
                             // CanvasSet()` inside the else arm became `local
                             // GetLocalPlayerCanvasSet3 = ...` and the merge
                             // read minted `v2`).
                         } else {
                             // Phase B0.49: classify_write for shadow-on-rename.
                             let (kind, name) = locals.classify_write(a, &new_name);
+                            if std::env::var_os("LUAU_CALL_TRACE").is_some() && (110..=134).contains(&pc) {
+                                eprintln!("CALL pc={pc} classify kind={kind:?} name={name} new_name={new_name} regs_a={:?}", regs.get(a));
+                            }
                             match kind {
                                 WriteKind::FirstDecl | WriteKind::Shadow => {
                                     stmts.push(Stat::Local {
@@ -3590,7 +7901,39 @@ pub(super) fn lift_instruction_range(
                         // multi-assignment must be all-local or all-assign, so
                         // if any target is new we emit `local` for the group.
                         let any_new = (0..names.len()).any(|i| !locals.declared.contains(&(a + i)));
-                        if any_new {
+                        // p9_w22: every register is already declared BY NUMBER,
+                        // but `names` are minted fresh (`Track2`, `result220`)
+                        // and no scope binds them (the earlier declaration was
+                        // a sibling arm's `local`). A bare `a, b = f()` is then
+                        // hoisted to the top of the CHUNK by the free-var pass,
+                        // so inside a closure it becomes a SETUPVAL the bytecode
+                        // never had (svc_119_01764 `_resolveSource`).
+                        let unbound_fresh = !any_new
+                            && !env_flag_cached(&NO_MULTIRESULT_BIND, "LUAU_NO_MULTIRESULT_BIND")
+                            && (0..names.len())
+                                .any(|i| locals.current_name(a + i) != Some(names[i].as_str()));
+                        let mut declare_group = any_new;
+                        if unbound_fresh {
+                            // A fresh `local` is scoped to the arm/loop body that
+                            // lifts it: only safe when no result is observed past
+                            // the range and no loop carries it to the next pass.
+                            // `start == 0` is the proto's top-level range: a local
+                            // declared there is visible to everything after it
+                            // (the same convention the single-write alias retire
+                            // uses above).
+                            let scoped_ok = !in_loop
+                                && (start == 0
+                                    || (0..names.len()).all(|i| {
+                                        !reg_live_after(code, pc + 1, a + i, start, end)
+                                    }));
+                            // A result observed past the range keeps the old
+                            // emission: rebinding it to the register's previous
+                            // name would clobber an unrelated (or still-read)
+                            // local, and a `local` here would hide it from the
+                            // code that reads it.
+                            declare_group = scoped_ok;
+                        }
+                        if declare_group {
                             for i in 0..names.len() {
                                 locals.pre_declare(a + i);
                                 // Phase B0.49: keep current_names in sync so
@@ -3697,7 +8040,7 @@ pub(super) fn lift_instruction_range(
                 // measured (rotation 42) and REVERTED. It raised the score to
                 // 1,125/22 and corrupted loop variables: keeping the binding
                 // alive made later temporaries write THROUGH that local's name,
-                // so a corpus module emitted `i = someExpr...`,
+                // so 861_StickerPrinterAnimator emitted `i = StickerRoll...`,
                 // `i = i.CFrame` over its own `for` variable.
                 if std::env::var("LUAU_FRAME_TRACE").is_ok() {
                     let hi = locals.declared.iter().copied().max().unwrap_or(0);
@@ -3715,6 +8058,12 @@ pub(super) fn lift_instruction_range(
                     }
                 }
                 for r in clear_start..regs.len() {
+                    // Capture the value this register holds right before the
+                    // call clears it, so a later read (often inside a nested
+                    // closure) recovers the real expression instead of minting
+                    // a bare `vN`. Only recovered on an Unknown read, so a
+                    // scratch register nothing reads stays cleared (rotation 42).
+                    record_last_value(r, &regs[r]);
                     regs[r] = RegVal::Unknown;
                     // CORRECT by construction: a call leaves everything above
                     // its results genuinely holding nothing. Tagged so this can
@@ -3773,6 +8122,14 @@ pub(super) fn lift_instruction_range(
                             values.push(sanitize_leaked_global_string(reg_expr(regs, i)));
                         }
                         values.push(call_expr);
+                    } else if let Some(top) = vararg_top_from_prev.filter(|&t| t >= a) {
+                        // `return a, b, ...`: a multret GETVARARGS right before
+                        // ends the list exactly at its register (see
+                        // `pending_vararg_top`), so read R(A)..R(top) - no
+                        // guessing at the end of the run, no stale tail.
+                        for i in a..=top {
+                            values.push(sanitize_leaked_global_string(reg_expr(regs, i)));
+                        }
                     } else {
                         // B0.127: sanitize stdlib-name string leakage in return values.
                         let expr = sanitize_leaked_global_string(reg_expr(regs, a));
@@ -3801,9 +8158,12 @@ pub(super) fn lift_instruction_range(
                     }
                 } else {
                     let raw_count = b - 1; // B=1 means 0 values, B=2 means 1
-                    // Clamp to sane max; very large B is likely corrupted.
-                    // Clamp to 1 (not 0) so we don't silently drop everything.
-                    let count = if raw_count > 10 { 1 } else { raw_count };
+                    // B is exact bytecode: obfuscated VM handlers legitimately
+                    // return 12-13 values. Only a window that leaves the proto
+                    // frame is corruption; clamp that to 1 (not 0) so we don't
+                    // silently drop everything.
+                    let fits_frame = a + raw_count <= proto.max_stack_size as usize;
+                    let count = if raw_count > 10 && !fits_frame { 1 } else { raw_count };
                     for i in 0..count {
                         // B0.127: sanitize stdlib-name string leakage in return values.
                         values.push(sanitize_leaked_global_string(reg_expr(regs, a + i)));
@@ -3817,7 +8177,7 @@ pub(super) fn lift_instruction_range(
                 // is lifted as its own sub-range and would otherwise satisfy
                 // `pc + 1 >= end` — the range end cannot tell the function's
                 // implicit final RETURN from a real early return that merely
-                // sits at a sub-range boundary. `a measured case` drops
+                // sits at a sub-range boundary. `lv_0883 monitorSegments` drops
                 // two in-loop `return` guards this way once the generic-for is
                 // recovered and the guards become their own InlineIfThenInLoop
                 // sub-ranges.
@@ -3828,7 +8188,7 @@ pub(super) fn lift_instruction_range(
                 }
                 // A Return terminates its BLOCK, not necessarily the span.
                 // Same fault as the unconditional-jump arm (rotation 88), third
-                // variant. `a corpus module::OnInputBegin`:
+                // variant. `277_DragManager::OnInputBegin`:
                 //
                 //     15: JUMPIFNOT R2 -> 17    `if pulling or dragging then`
                 //     16: RETURN                    return end
@@ -3892,10 +8252,13 @@ pub(super) fn lift_instruction_range(
                     continue;
                 } else if target > pc {
                     // Forward jump out of range
-                    if in_loop {
+                    if in_loop && !oor_guard::take_consumed_jump(proto, pc) {
                         // A forward jump that stays INSIDE the loop skips the
                         // rest of the iteration; it is `continue`, not `break`.
-                        if ctx.current_loop_end.map_or(false, |le| target < le) {
+                        if forward_target_is_continue(
+                            code, pc, target, ctx.current_loop_end,
+                            ctx.emitted_latches.last().copied(),
+                        ) && !lands_on_loop_exit_pad(code, pc, target, ctx.current_loop_body.as_deref()) {
                             stmts.push(Stat::Continue);
                         } else {
                             stmts.push(Stat::Break);
@@ -3903,7 +8266,7 @@ pub(super) fn lift_instruction_range(
                     }
                     // "Remaining instructions are dead code" is only true when
                     // the span was carved correctly. Measured false on
-                    // `a corpus module::ConstructCell`: the span 22..99
+                    // `368_HoneycombTools::ConstructCell`: the span 22..99
                     // holds `57: JUMP -> 216`, and pc 58 is the OTHER side of a
                     // conditional above it - reachable, not dead. Breaking
                     // there abandoned 58..98, so `98: CALL R19` never ran and
@@ -3915,11 +8278,17 @@ pub(super) fn lift_instruction_range(
                     //
                     // MEASURED (rotation 88), ADOPTED:
                     //     clean 1,105 -> 1,106   defects 38 -> 37
-                    //     fixes a corpus module; NO new findings
+                    //     fixes 368_HoneycombTools; NO new findings
                     //     7 files changed; EVERY delta non-negative -
                     //     calls gained in six, nothing lost anywhere
                     let next_pc = pc + if op.has_aux() { 2 } else { 1 };
                     if next_pc < end && pc_is_branch_target(code, next_pc) {
+                        // The path through this JUMP skips everything the walk
+                        // resumes into; no out-of-range guard there may fire
+                        // on it (`oor_guard::on_foreign_path`).
+                        if !in_loop {
+                            oor_guard::note_dropped(proto, target);
+                        }
                         pc = next_pc;
                         continue;
                     }
@@ -3942,10 +8311,41 @@ pub(super) fn lift_instruction_range(
                     }
                     // Unconditional jump — remaining instructions are dead code
                     break;
+                } else if target == pc && std::env::var_os("LUAU_NO_SELF_JUMP_LOOP").is_none() {
+                    // p7_w18: a jump to ITSELF (`JUMPBACK -1`) is the
+                    // one-instruction loop `while true do end`. Neither arm
+                    // above matched, so it emitted nothing and the guard that
+                    // led to it (`if k == key then <hang> end`, the deobf-tools
+                    // `7d` gmatch trap) was dropped with an empty body.
+                    if std::env::var_os("LUAU_SELFJUMP_TRACE").is_some() {
+                        eprintln!("SELFJUMP pc={pc} range={start}..{end}");
+                    }
+                    stmts.push(Stat::While {
+                        condition: Expr::Bool(true),
+                        body: Vec::new(),
+                    });
+                    // Nothing after a self-jump is reachable from this path.
+                    break;
                 } else if target < pc {
                     // Backward jump → continue (only valid inside a loop body)
                     if in_loop {
                         stmts.push(Stat::Continue);
+                    }
+                    // The code after a back edge is the loop's exit path
+                    // when some branch targets it; resume there so the
+                    // instructions between the latch and the next region
+                    // (e.g. a numeric-for setup) still lift. Mirror of the
+                    // forward-jump resume above. Without this the span
+                    // `55..75` in `from_keypoints` broke at the latch and
+                    // PCs 71-74 (`LOADN R7 2; LENGTH R8 #R4; SUBK R5 R8 - 1;
+                    // LOADN R6 1`) never stored, so the for-loop absorbed
+                    // stale registers and printed `for i = v7, pull_from4, v6`.
+                    if !in_loop {
+                        let next_pc = pc + if op.has_aux() { 2 } else { 1 };
+                        if next_pc < end && pc_is_branch_target(code, next_pc) {
+                            pc = next_pc;
+                            continue;
+                        }
                     }
                     // Unconditional backward jump — remaining instructions are dead code
                     break;
@@ -3961,7 +8361,7 @@ pub(super) fn lift_instruction_range(
                 // term becomes its own tiny `if` and NO SINGLE `if` OWNS THE
                 // BODY, so the body lands at the outer level. When that body
                 // ends in `return`, `eliminate_dead_code` then correctly cuts
-                // everything after it. `a measured case IndexController` proto #9 loses
+                // everything after it. `rc_0047 IndexController` proto #9 loses
                 // 30 of its 52 calls exactly this way:
                 //
                 //     136: JUMPIFNOT R13 -> 140   fires when !R13, jumps to BODY
@@ -3974,6 +8374,20 @@ pub(super) fn lift_instruction_range(
                 // OR the FIRE conditions of every jump targeting the body, then
                 // OR the NEGATED fire condition of the final jump, which is the
                 // one that skips the body.
+                // `(A and B) or C` with A tested in a register other than the
+                // result: the first jump lands inside the `or` chain's last
+                // operand. Rebuild the value instead of splitting it into
+                // `if A then r = B end; r = C`, which clobbers B.
+                if op == LuauOpcode::JumpIfNot {
+                    let first_cond = reg_expr(regs, a);
+                    if let Some(next) = try_lift_and_or_value(
+                        ctx, proto, proto_index, depth, pc, end, regs, locals, stmts, in_loop,
+                        first_cond,
+                    ) {
+                        pc = next;
+                        continue;
+                    }
+                }
                 if let Some((chain_cond, body, exit_pc)) =
                     compose_guard_chain(code, regs, pc, end)
                 {
@@ -3996,8 +8410,19 @@ pub(super) fn lift_instruction_range(
                         continue;
                     }
                 }
+                if std::env::var("LUAU_PC_TRACE").is_ok() && crate::decompiler::lifter::current_dce_proto().starts_with("copyAccessory@") {
+                    eprintln!("PCTRACE pc={} op={:?} a={} d={} reg={:?}", pc, op, a, d, regs.get(a));
+                }
+                if std::env::var("LUAU_PC_TRACE").is_ok() && crate::decompiler::lifter::current_dce_proto().starts_with("copyAccessory@") {
+                    eprintln!("PCTRACE2 pc={} op={:?} a={} d={} reg={:?}", pc, op, a, d, regs.get(a));
+                }
                 let cond = reg_expr(regs, a);
                 let mut target = (pc as i32 + d as i32 + 1) as usize;
+                // S1 EXIT ALIAS (non-loop): a target past `end` that is where
+                // this range exits to is a jump to the range end.
+                if let Some(al) = oor_guard::range_exit_alias(code, proto, pc, start, end, target, in_loop && !target_stays_in_loop(ctx, target)) {
+                    target = al;
+                }
                 // The RAW jump target, before `extended_arm_end` may push it out
                 // to a later construct end. The type-guard fold only applies when
                 // this jump directly skips to the else; a jump that lands INSIDE
@@ -4011,9 +8436,10 @@ pub(super) fn lift_instruction_range(
                 // bare `break`/`continue` - or, outside a loop, to nothing at
                 // all. See `extended_arm_end` for the gate and the two files
                 // that forced its exact shape.
+                let declined_ext;
                 {
                     let arm_start = pc + 1 + if op.has_aux() { 1 } else { 0 };
-                    target = extended_arm_end(code, arm_start, target, end);
+                    (target, declined_ext) = arm_end_unless_or_chain(code, arm_start, target, end);
                 }
 
                 // `local x = <cond>` compiles to a branch over a LOADB pair.
@@ -4049,13 +8475,45 @@ pub(super) fn lift_instruction_range(
                 // `a or b or c` / `a and b and c` merge their operands in one
                 // register. Rebuild the expression rather than lowering it to
                 // control flow, which loses every operand but the first.
-                if let Some(chain) = recognize_or_and_chain(code, pc) {
+                // A chain whose JOIN lies past this range and is a terminal
+                // RETURN block is left to the S2 terminal-return guard below,
+                // which emits the exact `if A then return A end`. See
+                // `oor_guard::chain_yields_to_terminal_return`.
+                let chain = recognize_or_and_chain(code, pc).filter(|c| {
+                    !oor_guard::chain_yields_to_terminal_return(ctx, proto, regs, c.end_pc, end, target, a, in_loop)
+                });
+                if let Some(chain) = chain {
+                    // p7_w16: a STALE upvalue alias on the chain's register. The
+                    // alias flag is cleared only by a NAMED write, so a register
+                    // that held `GETUPVAL U2` and was then overwritten by a
+                    // copy-propagated `MOVE` (or clobbered by a CALL) still reads
+                    // as an alias here. Every gate below then rejected the chain
+                    // and `local skin = sa and sa:GetAttribute(..)` lost its join:
+                    // the call became a bare statement and later reads of the
+                    // register rendered `sa` (live_after_pet_rig rig-2, pc 59/70).
+                    // The old binding is provably dead (the register was
+                    // rewritten after the GETUPVAL), so drop it.
+                    // Both must hold: a write between the GETUPVAL and here, AND
+                    // the register no longer renders as the alias name.
+                    if crate::analysis::bool_idiom::w16_sub_enabled("LUAU_NO_W16_STALE_ALIAS") {
+                        if let Some((_, alias, loaded_at)) = locals.alias_upval_of(chain.dest) {
+                            let still_names_alias = matches!(
+                                regs.get(chain.dest),
+                                Some(RegVal::Expr(Expr::Name(n))) if *n == alias
+                            );
+                            if !still_names_alias
+                                && !super::reg_unwritten_between(code, chain.dest, loaded_at, pc)
+                            {
+                                locals.forget_binding(chain.dest);
+                            }
+                        }
+                    }
                     // SPECULATIVE. The segment lifts below write into the SHARED
                     // register file, and when the chain is rejected (`ok = false`)
                     // control falls through to the inline-if path with those
                     // writes still in place.
                     //
-                    // Measured on `a corpus module::?@74` (rotations 124-129, all
+                    // Measured on `54_Controls::?@74` (rotations 124-129, all
                     // pass-stamped): R3 holds `Name("SteeringVelocity3")` at the
                     // top of pc 17, a speculative lift of 18..22 runs, and the
                     // enclosing pass then builds its arm with R3 = `Expr(Nil)` -
@@ -4067,8 +8525,15 @@ pub(super) fn lift_instruction_range(
                     // Snapshot and restore on the reject path only; the accept
                     // path deliberately keeps its writes.
                     let chain_snapshot = regs.clone();
+                    // The segment lifts also DECLARE locals; a rejected chain that only
+                    // became visible through the CALLFB/prelude work must not leave them
+                    // behind, or the real lift assigns to names that are never declared
+                    // (AdoptMe FireHydrantPerformance `step`). Chains the old recogniser
+                    // already speculated on keep the old behaviour.
+                    let locals_snapshot = locals.clone();
                     let mut acc = reg_expr(regs, chain.dest);
                     let mut ok = true;
+                    let mut seg_folded: Vec<bool> = Vec::new();
                     for &(seg_start, seg_end) in &chain.segments {
                         let mut seg_stmts = Vec::new();
                         lift_instruction_range(
@@ -4089,10 +8554,50 @@ pub(super) fn lift_instruction_range(
                                 {
                                     values[0].clone()
                                 }
+                                // One temp read once by a nested chain's value
+                                // (`g or (U:IsAprilFools() and not h)`: the call is
+                                // bound, the inner `and` parks `U2 and not h`).
+                                // Inline it when that cannot reorder effects;
+                                // rejecting kept only `if not g then local U2 = ..
+                                // end return g` (RIVALS DuelLibrary).
+                                Stat::Local { names, values }
+                                    if names.len() == 1 && values.len() == 1
+                                        && std::env::var_os("LUAU_NO_CHAIN_ONE_TEMP").is_none() =>
+                                {
+                                    match super::prelude_fold::fold_prelude_temps(
+                                        &seg_stmts,
+                                        reg_expr(regs, chain.dest),
+                                    ) {
+                                        Some(e) => {
+                                            seg_folded.push(true);
+                                            e
+                                        }
+                                        None => { ok = false; break; }
+                                    }
+                                }
                                 _ => { ok = false; break; }
                             },
-                            // Anything else has side effects we cannot inline.
-                            _ => { ok = false; break; }
+                            // A prelude of single-use temps (`local T = F.x;
+                            // local R = T:Get()`): inline them back when that
+                            // cannot reorder calls. Otherwise reject the chain.
+                            // A segment with a branch of its own is not a prelude: the
+                            // branch's far arm lies outside the lifted range and is
+                            // silently dropped (DungeonQuestReborn characterSwapUI
+                            // `or (Name == "label" and ...)`).
+                            _ if segment_has_branch(code, seg_start, seg_end) => {
+                                ok = false;
+                                break;
+                            }
+                            _ => match super::prelude_fold::fold_prelude_temps(
+                                &seg_stmts,
+                                reg_expr(regs, chain.dest),
+                            ) {
+                                Some(e) => {
+                                    seg_folded.push(true);
+                                    e
+                                }
+                                None => { ok = false; break; }
+                            },
                         };
                         acc = Expr::BinOp {
                             left: Box::new(acc),
@@ -4100,27 +8605,208 @@ pub(super) fn lift_instruction_range(
                             right: Box::new(operand),
                         };
                     }
+                    // A chain that only became visible through Fix A (CALLFB NOP) or Fix B
+                    // (prelude fold) must not store into an UPVALUE ALIAS the bytecode
+                    // never writes back: the last operand parks the upvalue's name in
+                    // `dest`, and `store_complex` would reuse it as the write target
+                    // (`Workspace = self.Parent or ... or Workspace`). Keep the old
+                    // behaviour (reject) rather than fabricate an upvalue write.
+                    if ok && chain_is_newly_visible(code, &chain, &seg_folded)
+                        && alias_would_be_written(code, locals, chain.dest)
+                    {
+                        ok = false;
+                    }
+                    // Same shape when the bytecode DOES write the upvalue back
+                    // (`if not v then v = f() end`): the chain would be stored under a
+                    // fresh name that is never declared (`Move2 = v6 or ...`).
+                    // A chain that only became foldable through the prelude work must be
+                    // the sole way into its own span: an outside jump landing inside is
+                    // the `x and f() or g()` ternary, whose first operand is not the
+                    // register's value (AdoptMe profileViewSaveServer).
+                    if ok && chain_is_newly_visible(code, &chain, &seg_folded)
+                        && crate::analysis::bool_idiom::span_has_external_entry(code, pc, chain.end_pc)
+                    {
+                        ok = false;
+                    }
+                    if ok && chain_is_newly_visible(code, &chain, &seg_folded)
+                        && locals_snapshot.alias_upval_of(chain.dest).is_some()
+                    {
+                        ok = false;
+                    }
+                    // Simplification must not discard an operand's call
+                    // (`nil and x:GetAttribute(..)` -> `nil`): a newly visible chain
+                    // that would lose a call keeps the old shape (BloxFruits
+                    // AuraVisuals `enable`).
+                    let simplified = simplify_expr(&acc);
+                    if ok && chain_is_newly_visible(code, &chain, &seg_folded)
+                        && super::prelude_fold::call_count(&simplified)
+                            < super::prelude_fold::call_count(&acc)
+                    {
+                        ok = false;
+                    }
+                    // Folding a calling operand into an expression removes the branch
+                    // that used to force earlier lazily-parked reads into locals; they
+                    // would then be inlined past the call (AdoptMe StorageCatalogHeader:
+                    // `value4.createElement` and `self.layout_order` read after five
+                    // calls). Keep the branch (old shape) in that case.
+                    let crossing = if ok && chain_is_newly_visible(code, &chain, &seg_folded) {
+                        pending_reads_crossing_call(code, &chain_snapshot, &chain)
+                    } else {
+                        Vec::new()
+                    };
+                    if !crossing.is_empty() {
+                        ok = false;
+                    }
                     if ok {
-                        let acc = simplify_expr(&acc);
-                        store_complex(ctx, proto, regs, locals, stmts, chain.dest, pc, acc);
-                        pc = chain.end_pc;
-                        continue;
+                        let acc = simplified;
+                        let stmts_before = stmts.len();
+                        // An operand loaded by GETUPVAL leaves `dest` aliasing the
+                        // upvalue; storing the chain into that alias wrote the
+                        // upvalue (`up = d.Tween or up` for `local t = d.Tween or
+                        // up`), a write the bytecode never makes when this proto
+                        // has no SETUPVAL of it. The chain's value is a new local.
+                        // The new local takes a reserved fresh name: reusing the
+                        // upvalue's name would shadow it for every later read.
+                        if let Some((_, upval_name, _)) = locals
+                            .alias_upval_of(chain.dest)
+                            .filter(|_| alias_would_be_written(code, locals, chain.dest))
+                        {
+                            locals.forget_binding(chain.dest);
+                            let fresh = ctx.gen_scoped_name(&upval_name);
+                            let (_, name) = locals.classify_write(chain.dest, &fresh);
+                            stmts.push(Stat::Local { names: vec![name.clone()], values: vec![acc] });
+                            regs[chain.dest] = RegVal::Expr(Expr::Name(name));
+                        } else {
+                            store_complex(ctx, proto, regs, locals, stmts, chain.dest, pc, acc);
+                        }
+                        // The same span lifted twice in one run declares the result twice
+                        // (BloxFruits QuestPro, RideAPet PetRenderer): drop an exact repeat
+                        // of the statements just before.
+                        if chain_is_newly_visible(code, &chain, &seg_folded) {
+                            let added = stmts.len() - stmts_before;
+                            if added > 0
+                                && stmts_before >= added
+                                && format!("{:?}", &stmts[stmts_before - added..stmts_before])
+                                    == format!("{:?}", &stmts[stmts_before..])
+                            {
+                                stmts.truncate(stmts_before);
+                            }
+                        }
+                        // A newly visible chain must not be stored as a bare assignment to
+                        // a name that was never declared: it would be hoisted to module
+                        // scope later (BloxFruits CannonController `Cannon`).
+                        let undeclared_write = chain_is_newly_visible(code, &chain, &seg_folded)
+                            && stmts[stmts_before..].iter().any(|st| matches!(
+                                st,
+                                Stat::Assign { targets, .. }
+                                    if matches!(targets.as_slice(), [Expr::Name(n)]
+                                        if !locals_snapshot.is_bound_name(n))
+                            ));
+                        if undeclared_write {
+                            if std::env::var_os("LUAU_CHAIN_TRACE").is_some() {
+                                eprintln!(
+                                    "CHAIN-UNDECLARED pc={} dest={} stmts={:?}",
+                                    pc, chain.dest, &stmts[stmts_before..]
+                                );
+                            }
+                            stmts.truncate(stmts_before);
+                            *locals = locals_snapshot.clone();
+                            ok = false;
+                        } else {
+                            // The branch this chain replaced always named its result. A
+                            // result parked lazily in the register would be re-evaluated
+                            // (reads, even calls) at every later use, so name it here;
+                            // single-use names are inlined back by the later passes.
+                            if chain_is_newly_visible(code, &chain, &seg_folded)
+                                && stmts.len() == stmts_before
+                            {
+                                if let Some(RegVal::Expr(value)) = regs.get(chain.dest).cloned() {
+                                    if super::prelude_fold::reads_or_calls(&value) {
+                                        let fresh = ctx.reg_name(proto, chain.dest as u8, pc);
+                                        let (kind, name) = locals.classify_write(chain.dest, &fresh);
+                                        // Only a genuine new declaration; a reassignment
+                                        // keeps the parked value (old behaviour).
+                                        if kind != WriteKind::Reassign {
+                                            stmts.push(Stat::Local {
+                                                names: vec![name.clone()],
+                                                values: vec![value],
+                                            });
+                                            regs[chain.dest] = RegVal::Expr(Expr::Name(name));
+                                        }
+                                    }
+                                }
+                            }
+                            if seg_folded.iter().any(|&f| f)
+                                && chain_is_newly_visible(code, &chain, &seg_folded)
+                            {
+                                locals.forget_declared_since(&locals_snapshot, chain.dest);
+                            }
+                            pc = chain.end_pc;
+                            continue;
+                        }
+                    }
+                    if std::env::var("LUAU_CHAIN_TRACE").is_ok() {
+                        eprintln!(
+                            "CHAIN-REJECT pc={} dest={} newly={} folded={:?} crossing={:?} acc={:?}",
+                            pc, chain.dest, chain_is_newly_visible(code, &chain, &seg_folded),
+                            seg_folded, crossing, acc
+                        );
+                        for r in &crossing {
+                            eprintln!("CHAIN-REJECT   r{}={:?}", r, chain_snapshot.get(*r));
+                        }
                     }
                     // Rejected: undo the speculation.
                     //
                     // MEASURED (rotation 130), ADOPTED:
                     //     clean 1,128 -> 1,130   defects 14 -> 12
-                    //     FIXES a corpus module (the diagnosed reproducer) and
-                    //           a corpus module. NO new findings.
+                    //     FIXES 54_Controls (the diagnosed reproducer) and
+                    //           958_Drakkarmon. NO new findings.
                     //     121 files changed; calls lost 0, loops lost 0;
                     //     total emitted calls 38,459 -> 38,461.
                     //     Two files show one fewer `if` and BOTH are recoveries:
-                    //     `a corpus module` collapses a flattened short-circuit into
+                    //     `388_Sticker` collapses a flattened short-circuit into
                     //     `x and (self.Amount or 1) <= #x` (the discarded value
-                    //     is now assigned), and `a corpus module` gains a
+                    //     is now assigned), and `464_LocalFlyingEntity` gains a
                     //     17-line table constructor.
                     regs.clear();
                     regs.extend_from_slice(&chain_snapshot);
+                    // (`ends_in_nop`: the old recogniser never saw such a chain, so it
+                    // never speculated on it either.)
+                    if chain.segments.iter().any(|&(s, e)| ends_in_nop(code, s, e)) {
+                        *locals = locals_snapshot;
+                    } else if let Some(RegVal::Expr(Expr::Name(n))) = chain_snapshot.get(chain.dest) {
+                        // The rejected operand lift may have rebound the chain's own
+                        // register (`t = t or <p and p:IsA(..) and p or nil>`,
+                        // BloxFruits ZiplineRider): the real lift then wrote a fresh
+                        // `local Torso3` in the arm while every later read kept `Torso`.
+                        let n = n.clone();
+                        locals.restore_declared_from(&locals_snapshot, chain.dest, &n);
+                    }
+                    // The branch region used to name live pending tables before it
+                    // split; the flat path does not, so a table holding a field read
+                    // would be built after the calls that follow it. Name it here.
+                    for r in crossing {
+                        let RegVal::Expr(value @ Expr::Table { .. }) = regs[r].clone() else {
+                            continue;
+                        };
+                        let fresh = ctx.reg_name(proto, r as u8, pc);
+                        let (kind, name) = locals.classify_write(r, &fresh);
+                        match kind {
+                            WriteKind::FirstDecl | WriteKind::Shadow => {
+                                stmts.push(Stat::Local {
+                                    names: vec![name.clone()],
+                                    values: vec![value],
+                                });
+                            }
+                            WriteKind::Reassign => {
+                                stmts.push(Stat::Assign {
+                                    targets: vec![Expr::Name(name.clone())],
+                                    values: vec![value],
+                                });
+                            }
+                        }
+                        regs[r] = RegVal::Expr(Expr::Name(name));
+                    }
                 }
 
                 // A jump that reaches the END of the enclosing loop leaves it,
@@ -4139,11 +8825,48 @@ pub(super) fn lift_instruction_range(
                         Expr::UnOp { op: UnOp::Not, operand: Box::new(cond) } // JumpIf: skip when true
                     };
                     let base_condition = condition.clone();
-                    let jump_next = pc + 1 + if op.has_aux() { 1 } else { 0 };
+                    let mut jump_next = pc + 1 + if op.has_aux() { 1 } else { 0 };
+
+                    // `if A or B then`: this jump fires INTO the body and the
+                    // "arm" before `target` is B's link. See `or_link_shape`.
+                    // Tried at the RAW target even when `extended_arm_end` moved
+                    // `target`: a link whose escaping jump leaves the arm, with
+                    // the swallowed block ending in the range-end join, is
+                    // `if not A or not B then <x> else <y> end` laid out with
+                    // the pass path last (`x and x:IsA(T)` inlined; PetSim99
+                    // DragDelete getTitleText, BloxFruits Fireflies). The
+                    // extension read it as `if A then .. end` and lost the
+                    // second term and the whole else.
+                    {
+                        let fire = super::negate_condition(&condition);
+                        if let Some((or_cond, exit)) = fold_or_link_condition(
+                            ctx, proto, proto_index, depth, regs, locals, in_loop,
+                            &fire, jump_next, raw_target, end,
+                        ) {
+                            condition = or_cond;
+                            jump_next = raw_target;
+                            target = exit;
+                        } else if let Some(ext) = declined_ext {
+                            target = ext;
+                        }
+                    }
 
                     // If/else diamond: see the JumpXEqK* arm below.
                     let (then_end, else_range) =
-                        detect_else_skip(code, jump_next, target, end);
+                        detect_else_skip(code, jump_next, target, end, Some((proto, pc, in_loop)));
+
+                    // `r = c and f(..) or nil`: the arm defines a register that
+                    // carries a new value across the join. See
+                    // `lift_nil_tail_call_select`.
+                    if else_range.is_none() {
+                        if let Some(np) = lift_nil_tail_call_select(
+                            ctx, proto, proto_index, depth, regs, locals, stmts, in_loop,
+                            pc, jump_next, target, &condition,
+                        ) {
+                            pc = np;
+                            continue;
+                        }
+                    }
 
                     // Name any parked literal this branch overwrites and later
                     // code reads, BEFORE snapshotting — otherwise the restore
@@ -4152,7 +8875,7 @@ pub(super) fn lift_instruction_range(
                     // JumpIfEq-family arm. Split arms (round 4) so a register
                     // with NO pre-branch binding written by BOTH arms gets a
                     // seeded identity instead of a minted `vN` at the join —
-                    // a corpus module proto 10, whose diamond sits INSIDE the outer
+                    // 162_Badges proto 10, whose diamond sits INSIDE the outer
                     // `if arg2.Badges` arm and lifts through this inline path.
                     let construct_end = else_range.map_or(target, |(_, ee)| ee);
                     // Rotation 126: the two-suspect window from r125. Name before and
@@ -4174,9 +8897,9 @@ pub(super) fn lift_instruction_range(
                         // was invisible here and the seed was rejected as
                         // "not used after merge" even though the read plainly
                         // exists. That rejection is 7 of the 13 `vN`
-                        // declared-never-assigned defects on the measured corpus
-                        // (case A v5, case B v3, case C v19, case D v11,
-                        // case E v3 and v9, case F v15) - the gate declined to
+                        // declared-never-assigned defects on the union corpus
+                        // (lv_0883 v5, lv_0934 v3, rc_0037 v19, rc_0046 v11,
+                        // rc_0065 v3 and v9, rc_0100 v15) - the gate declined to
                         // seed a register the semantic checker can see being
                         // read. The usage question is about the whole proto.
                         (jump_next, then_end), else_range, construct_end, proto.code.len(), pc,
@@ -4197,7 +8920,7 @@ pub(super) fn lift_instruction_range(
                     let mut then_stmts = Vec::new();
                     // Rotation 125: the arm's register state at ENTRY.
                     // r122 instrumented what an arm's writes do on the way OUT;
-                    // `a corpus module` shows a receiver arriving as `Nil` on the way
+                    // `54_Controls` shows a receiver arriving as `Nil` on the way
                     // IN, and that has never been printed.
                     if let Ok(w) = std::env::var("LUAU_ARM_ENTRY") {
                         if let Ok(w) = w.parse::<usize>() {
@@ -4213,108 +8936,12 @@ pub(super) fn lift_instruction_range(
                         }
                     }
 
-                    // SHORT-CIRCUIT TYPE-GUARD FOLD.
-                    //
-                    // `if x and x:IsA(T) then keep else make end` compiles to two
-                    // JUMPIFNOTs that BOTH skip to the else: the first tests `x`,
-                    // the second tests the `x:IsA(T)` call. This outer jump owns
-                    // `if x`; the inner one -- whose target is the else, one past
-                    // this arm's end -- is otherwise dropped, parking the call as a
-                    // dead `local` and running the arm body unconditionally, so the
-                    // type check is lost (`a measured case`, and the corpus-wide
-                    // `dropped_arm_value` shape). Fold each such leading guard into
-                    // the condition as an `and` term so the check survives and the
-                    // arm body starts past it. Gated to the call-producing guard
-                    // idiom; kill-switch `LUAU_NO_TG` restores the old behaviour.
-                    //
-                    // Decide the fold PURELY STRUCTURALLY first, before lifting
-                    // anything: the guard-span lift mints names into the shared
-                    // context, which cannot be rolled back, so a lift-then-abort
-                    // corrupts later naming. Phase 1 walks the guard chain with no
-                    // side effects; phase 2 gates it; only then does phase 3 lift.
-                    let mut arm_start = jump_next;
-                    if std::env::var("LUAU_NO_TG").is_err() {
-                        // Only fold when this jump skips DIRECTLY to the else. If
-                        // `extended_arm_end` moved the target, the jump lands
-                        // inside the then-arm — an `a or b` whose first operand
-                        // jumps to the body — and folding it as `and` would drop
-                        // that operand's path (`a measured case`).
-                        if let Some((else_start, _)) =
-                            else_range.filter(|(es, _)| *es == raw_target)
-                        {
-                            // Phase 1: locate the guard chain (no lifting).
-                            let mut probe = jump_next;
-                            loop {
-                                match find_leading_guard_jump(code, probe, then_end, else_start) {
-                                    Some((g, _, _)) if g > probe => probe = g + 1,
-                                    _ => break,
-                                }
-                            }
-                            // Phase 2: only fold when an arm carries a real side
-                            // effect, so the resulting `if` survives later passes.
-                            // A pure value-select branch can be dropped once its
-                            // register turns out dead, which would degrade the
-                            // short-circuit guard call into an unconditional one
-                            // that errors on nil (`a measured case`). See
-                            // `range_has_side_effect`.
-                            let else_effect = else_range
-                                .map_or(false, |(es, ee)| range_has_side_effect(code, es, ee));
-                            let do_fold = probe > jump_next
-                                && (range_has_side_effect(code, probe, then_end) || else_effect);
-                            // Phase 3: lift each guard span and fold its call into
-                            // the condition as an `and` term.
-                            if do_fold {
-                                loop {
-                                    let Some((g, g_is_if, g_reg)) =
-                                        find_leading_guard_jump(code, arm_start, then_end, else_start)
-                                    else {
-                                        break;
-                                    };
-                                    if g <= arm_start {
-                                        break;
-                                    }
-                                    let before_len = then_stmts.len();
-                                    lift_instruction_range(
-                                        ctx, proto, proto_index, depth + 1, arm_start, g, regs,
-                                        locals, &mut then_stmts, in_loop,
-                                    );
-                                    match recover_guard_expr(&mut then_stmts, regs, g_reg, before_len)
-                                    {
-                                        Some(rc) => {
-                                            // Body runs when the guard does NOT fire:
-                                            // JUMPIFNOT fires on falsy (needs `rc`),
-                                            // JUMPIF fires on truthy (needs `not rc`).
-                                            let term = if g_is_if {
-                                                Expr::UnOp {
-                                                    op: UnOp::Not,
-                                                    operand: Box::new(rc),
-                                                }
-                                            } else {
-                                                rc
-                                            };
-                                            condition = Expr::BinOp {
-                                                left: Box::new(condition),
-                                                op: BinOp::And,
-                                                right: Box::new(simplify_expr(&term)),
-                                            };
-                                            arm_start = g + 1;
-                                        }
-                                        None => {
-                                            // Defensive: the structural match said
-                                            // this was a clean call guard but the
-                                            // lift disagreed. Abandon and lift the
-                                            // arm as it was (rare; naming may drift).
-                                            *regs = regs_snapshot.clone();
-                                            condition = base_condition.clone();
-                                            then_stmts.clear();
-                                            arm_start = jump_next;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // SHORT-CIRCUIT TYPE-GUARD FOLD: see `fold_type_guard_chain`.
+                    let arm_start = fold_type_guard_chain(
+                        ctx, proto, proto_index, depth, regs, locals, in_loop,
+                        jump_next, then_end, else_range, raw_target, construct_end,
+                        &mut condition, &base_condition, &regs_snapshot, &mut then_stmts,
+                    );
 
                     lift_instruction_range(ctx, proto, proto_index, depth + 1, arm_start, then_end, regs, locals, &mut then_stmts, in_loop);
                     bind_arm_merge_seeds(ctx, regs, locals, &mut then_stmts, &regs_snapshot, jump_next, construct_end);
@@ -4324,12 +8951,23 @@ pub(super) fn lift_instruction_range(
                         let mut else_stmts = Vec::new();
                         lift_instruction_range(ctx, proto, proto_index, depth + 1, es, ee, regs, locals, &mut else_stmts, in_loop);
                         bind_arm_merge_seeds(ctx, regs, locals, &mut else_stmts, &regs_snapshot, jump_next, construct_end);
+                        if std::env::var("LUAU_ARM_TRACE").is_ok() {
+                            eprintln!("ARMIFBUILT {} cs={} ce={} else_last={:?}", crate::decompiler::lifter::current_dce_proto(), jump_next, construct_end, else_stmts.last());
+                        }
                         Some(else_stmts)
                     } else {
                         None
                     };
 
-                    restore_regs_keeping_dead_defs(regs, &regs_snapshot, pc);
+                    restore_regs_keeping_dead_defs(regs, &regs_snapshot, pc, &proto.code, construct_end);
+                    if std::env::var("LUAU_IFPUSHED").is_ok() {
+                        eprintln!(
+                            "IFPUSHED-C\t{}\tpc={}\telse_last={:?}",
+                            crate::decompiler::lifter::current_dce_proto(),
+                            pc,
+                            else_body.as_ref().and_then(|e| e.last())
+                        );
+                    }
                     stmts.push(Stat::If {
                         condition,
                         then_body: then_stmts,
@@ -4343,9 +8981,35 @@ pub(super) fn lift_instruction_range(
                     // Forward jump beyond our range (or out of the loop)
                     if std::env::var("LUAU_OOR_TRACE").is_ok() {
                         eprintln!(
-                            "OOR pc={} op={:?} target={} end={} in_loop={} loop_end={:?}",
-                            pc, op, target, end, in_loop, ctx.current_loop_end
+                            "OOR proto={} pc={} op={:?} target={} end={} in_loop={} loop_end={:?}",
+                            crate::decompiler::lifter::current_dce_proto(), pc, op, target, end, in_loop, ctx.current_loop_end
                         );
+                    }
+                    // S2 TERMINAL-RETURN GUARD (non-loop): a jump to a terminal
+                    // RETURN block is exactly `if <fire> then return .. end`.
+                    // See `oor_guard::terminal_return_at`.
+                    if !in_loop {
+                        if let Some(plan) = oor_guard::oor_terminal_return(ctx, proto, regs, pc, target, end, &[a], true) {
+                            let bound = oor_guard::plan_operand(&plan).map(|r| {
+                                let v = reg_expr(regs, r);
+                                emit_local_or_assign(ctx, proto, regs, locals, stmts, r, pc, v);
+                                reg_expr(regs, r)
+                            });
+                            let cond = reg_expr(regs, a);
+                            let fire = if op == LuauOpcode::JumpIf {
+                                cond
+                            } else {
+                                Expr::UnOp { op: UnOp::Not, operand: Box::new(cond) }
+                            };
+                            if let Some(ret) = oor_guard::build_return(plan, bound.as_ref()) {
+                                stmts.push(Stat::If {
+                                    condition: fire,
+                                    then_body: vec![ret],
+                                    elseif_clauses: vec![],
+                                    else_body: None,
+                                });
+                            }
+                        }
                     }
                     if in_loop {
                         let condition = if op == LuauOpcode::JumpIf {
@@ -4353,16 +9017,28 @@ pub(super) fn lift_instruction_range(
                         } else {
                             Expr::UnOp { op: UnOp::Not, operand: Box::new(cond) }
                         };
-                        stmts.push(Stat::If {
-                            condition,
-                            then_body: vec![if ctx.current_loop_end.map_or(false, |le| target < le) {
-                                Stat::Continue
-                            } else {
-                                Stat::Break
-                            }],
-                            elseif_clauses: vec![],
-                            else_body: None,
-                        });
+                        if let Some(is_continue) = lone_exit_jump_after(
+                            code, pc + 1, target, ctx.current_loop_end,
+                            ctx.emitted_latches.last().copied(),
+                        ) {
+                            stmts.push(Stat::If {
+                                condition: super::negate_condition(&condition),
+                                then_body: vec![if is_continue { Stat::Continue } else { Stat::Break }],
+                                elseif_clauses: vec![],
+                                else_body: None,
+                            });
+                            oor_guard::note_consumed_jump(proto, target - 1);
+                            if is_continue && fallthrough_leaves_loop(ctx.current_loop_body.as_deref(), code, target) {
+                                stmts.push(Stat::Break);
+                            }
+                            pc = target;
+                            continue;
+                        }
+                        push_oor_loop_guard(
+                            stmts, condition, code, pc + 1, end, target,
+                            ctx.current_loop_end, ctx.current_loop_body.as_deref(),
+                            ctx.emitted_latches.last().copied(),
+                        );
                     }
                     // In non-loop context, out-of-range forward jumps are skipped
                 } else {
@@ -4409,7 +9085,11 @@ pub(super) fn lift_instruction_range(
                     other => other,
                 };
                 let condition = Expr::BinOp { left: Box::new(left.clone()), op: cmp, right: Box::new(right.clone()) };
-                let target = (pc as i32 + d as i32 + 1) as usize;
+                let mut target = (pc as i32 + d as i32 + 1) as usize;
+                // S1 EXIT ALIAS (non-loop): see the JumpIf arm.
+                if let Some(al) = oor_guard::range_exit_alias(code, proto, pc, start, end, target, in_loop && !target_stays_in_loop(ctx, target)) {
+                    target = al;
+                }
 
                 // `local x = a < b` compiles to a branch over a LOADB pair —
                 // store the comparison as a value, not as control flow.
@@ -4433,6 +9113,20 @@ pub(super) fn lift_instruction_range(
                     pc = idiom.end_pc;
                     continue;
                 }
+                // `dots = dots < 3 and dots + 1 or 0`: see `try_lift_and_or_value`.
+                if crate::analysis::bool_idiom::cmp_andor_enabled() {
+                    let fall = Expr::BinOp {
+                        left: Box::new(left.clone()),
+                        op: neg_cmp,
+                        right: Box::new(right.clone()),
+                    };
+                    if let Some(next) = try_lift_and_or_value(
+                        ctx, proto, proto_index, depth, pc, end, regs, locals, stmts, in_loop, fall,
+                    ) {
+                        pc = next;
+                        continue;
+                    }
+                }
 
                 // See the JumpIf arm: a jump reaching the end of the enclosing
                 // loop exits it, even when still inside the current lift range.
@@ -4440,14 +9134,74 @@ pub(super) fn lift_instruction_range(
                 if target > pc && target <= end && !exits_loop {
                     // Forward jump within range → inline if-then block
                     // Isolate register state so then-body doesn't corrupt fall-through.
-                    let guard_cond = Expr::BinOp { left: Box::new(left), op: neg_cmp, right: Box::new(right) };
-                    let jump_next = pc + 2; // comparison jumps have AUX word
+                    let mut guard_cond = Expr::BinOp { left: Box::new(left), op: neg_cmp, right: Box::new(right) };
+                    let base_guard = guard_cond.clone();
+                    let raw_target = target;
+                    let mut jump_next = pc + 2; // comparison jumps have AUX word
+
+                    // `if A or B then`: this jump fires INTO the body and the
+                    // "arm" before `target` is B's link. See `or_link_shape`.
+                    if let Some((or_cond, exit)) = fold_or_link_condition(
+                        ctx, proto, proto_index, depth, regs, locals, in_loop,
+                        &condition, jump_next, target, end,
+                    ) {
+                        guard_cond = or_cond;
+                        jump_next = target;
+                        target = exit;
+                    }
+
+                    // In-loop guard over a lone `JUMP` to the latch: `if <fall>
+                    // then continue|break end`, then lift the body from `target`.
+                    // Without this `detect_else_skip` below reads the same jump
+                    // as an else-skip (empty then-arm, body as else) and the
+                    // empty-then prune inverts it to `if <taken> then <body>
+                    // end` — semantically equal, but the guard spelling is the
+                    // source shape (`if max < 60 then continue end`).
+                    if in_loop {
+                        if let Some(is_continue) = lone_exit_jump_after(
+                            code, jump_next, target, ctx.current_loop_end,
+                            ctx.emitted_latches.last().copied(),
+                        ) {
+                            stmts.push(Stat::If {
+                                condition: guard_cond,
+                                then_body: vec![if is_continue { Stat::Continue } else { Stat::Break }],
+                                elseif_clauses: vec![],
+                                else_body: None,
+                            });
+                            oor_guard::note_consumed_jump(proto, target - 1);
+                            if is_continue && fallthrough_leaves_loop(ctx.current_loop_body.as_deref(), code, target) {
+                                stmts.push(Stat::Break);
+                            }
+                            pc = target;
+                            continue;
+                        }
+                    }
 
                     // If/else diamond: see the JumpXEqK* arm below. Without this
                     // the compiler's else-skip JUMP falls through to the
                     // out-of-range handler and becomes a spurious `break`.
                     let (then_end, else_range) =
-                        detect_else_skip(code, jump_next, target, end);
+                        detect_else_skip(code, jump_next, target, end, Some((proto, pc, in_loop)));
+                    let (then_end, else_range) = match (else_range, cond_else_skip_join(code, jump_next, target, end)) {
+                        (None, Some(join)) => {
+                            super::note_cond_join(proto, pc, join);
+                            (join, Some((target, join)))
+                        }
+                        other => (then_end, other.0),
+                    };
+
+                    // `r = c and f(..) or nil`: the arm defines a register that
+                    // carries a new value across the join. See
+                    // `lift_nil_tail_call_select`.
+                    if else_range.is_none() {
+                        if let Some(np) = lift_nil_tail_call_select(
+                            ctx, proto, proto_index, depth, regs, locals, stmts, in_loop,
+                            pc, jump_next, target, &guard_cond,
+                        ) {
+                            pc = np;
+                            continue;
+                        }
+                    }
 
                     // Name any parked literal this branch overwrites and later
                     // code reads, BEFORE snapshotting — otherwise the restore
@@ -4474,9 +9228,9 @@ pub(super) fn lift_instruction_range(
                         // was invisible here and the seed was rejected as
                         // "not used after merge" even though the read plainly
                         // exists. That rejection is 7 of the 13 `vN`
-                        // declared-never-assigned defects on the measured corpus
-                        // (case A v5, case B v3, case C v19, case D v11,
-                        // case E v3 and v9, case F v15) - the gate declined to
+                        // declared-never-assigned defects on the union corpus
+                        // (lv_0883 v5, lv_0934 v3, rc_0037 v19, rc_0046 v11,
+                        // rc_0065 v3 and v9, rc_0100 v15) - the gate declined to
                         // seed a register the semantic checker can see being
                         // read. The usage question is about the whole proto.
                         (jump_next, then_end), else_range, construct_end, proto.code.len(), pc,
@@ -4488,7 +9242,7 @@ pub(super) fn lift_instruction_range(
                     let mut then_stmts = Vec::new();
                     // Rotation 125: the arm's register state at ENTRY.
                     // r122 instrumented what an arm's writes do on the way OUT;
-                    // `a corpus module` shows a receiver arriving as `Nil` on the way
+                    // `54_Controls` shows a receiver arriving as `Nil` on the way
                     // IN, and that has never been printed.
                     if let Ok(w) = std::env::var("LUAU_ARM_ENTRY") {
                         if let Ok(w) = w.parse::<usize>() {
@@ -4503,20 +9257,48 @@ pub(super) fn lift_instruction_range(
                             );
                         }
                     }
-                    lift_instruction_range(ctx, proto, proto_index, depth + 1, jump_next, then_end, regs, locals, &mut then_stmts, in_loop);
+                    // SHORT-CIRCUIT TYPE-GUARD FOLD (compare-headed `a == b and c`):
+                    // the inner link jumps to the else, one past the arm, and was
+                    // otherwise stranded as an out-of-range `break` in loops.
+                    // Kill-switch `LUAU_NO_CMP_TG`.
+                    let arm_start = if std::env::var_os("LUAU_NO_CMP_TG").is_none() {
+                        fold_type_guard_chain(
+                            ctx, proto, proto_index, depth, regs, locals, in_loop,
+                            jump_next, then_end, else_range, raw_target, construct_end,
+                            &mut guard_cond, &base_guard, &regs_snapshot, &mut then_stmts,
+                        )
+                    } else {
+                        jump_next
+                    };
+                    lift_instruction_range(ctx, proto, proto_index, depth + 1, arm_start, then_end, regs, locals, &mut then_stmts, in_loop);
                     bind_arm_merge_seeds(ctx, regs, locals, &mut then_stmts, &regs_snapshot, jump_next, construct_end);
 
                     let else_body = if let Some((es, ee)) = else_range {
                         *regs = regs_snapshot.clone();
                         let mut else_stmts = Vec::new();
                         lift_instruction_range(ctx, proto, proto_index, depth + 1, es, ee, regs, locals, &mut else_stmts, in_loop);
+                        let n_before = else_stmts.len();
                         bind_arm_merge_seeds(ctx, regs, locals, &mut else_stmts, &regs_snapshot, jump_next, construct_end);
+                        if std::env::var("LUAU_GETUPVAL_TRACE").is_ok() {
+                            eprintln!("CMPELSE	{}	pc={}	else={}..{}	stmts={}->{}", super::current_dce_proto(), pc, es, ee, n_before, else_stmts.len());
+                        }
+                        if std::env::var("LUAU_ARM_TRACE").is_ok() {
+                            eprintln!("ARMIFBUILT {} cs={} ce={} else_last={:?}", crate::decompiler::lifter::current_dce_proto(), jump_next, construct_end, else_stmts.last());
+                        }
                         Some(else_stmts)
                     } else {
                         None
                     };
 
-                    restore_regs_keeping_dead_defs(regs, &regs_snapshot, pc);
+                    restore_regs_keeping_dead_defs(regs, &regs_snapshot, pc, &proto.code, construct_end);
+                    if std::env::var("LUAU_IFPUSHED").is_ok() {
+                        eprintln!(
+                            "IFPUSHED-GC\t{}\tpc={}\telse_last={:?}",
+                            crate::decompiler::lifter::current_dce_proto(),
+                            pc,
+                            else_body.as_ref().and_then(|e| e.last())
+                        );
+                    }
                     stmts.push(Stat::If {
                         condition: guard_cond,
                         then_body: then_stmts,
@@ -4537,21 +9319,49 @@ pub(super) fn lift_instruction_range(
                 } else {
                     if std::env::var("LUAU_OOR_TRACE").is_ok() {
                         eprintln!(
-                            "OOR-XEQK pc={} op={:?} target={} end={} in_loop={} loop_end={:?}",
-                            pc, op, target, end, in_loop, ctx.current_loop_end
+                            "OOR-XEQK proto={} pc={} op={:?} target={} end={} in_loop={} loop_end={:?}",
+                            crate::decompiler::lifter::current_dce_proto(), pc, op, target, end, in_loop, ctx.current_loop_end
                         );
                     }
+                    // S2 TERMINAL-RETURN GUARD (non-loop): see the JumpIf arm.
+                    if !in_loop {
+                        if let Some(plan) = oor_guard::oor_terminal_return(ctx, proto, regs, pc, target, end, &[a, aux_reg], false) {
+                            if let Some(ret) = oor_guard::build_return(plan, None) {
+                                stmts.push(Stat::If {
+                                    condition: condition.clone(),
+                                    then_body: vec![ret],
+                                    elseif_clauses: vec![],
+                                    else_body: None,
+                                });
+                            }
+                        }
+                    }
                     if in_loop {
-                        stmts.push(Stat::If {
-                            condition,
-                            then_body: vec![if ctx.current_loop_end.map_or(false, |le| target < le) {
-                                Stat::Continue
-                            } else {
-                                Stat::Break
-                            }],
-                            elseif_clauses: vec![],
-                            else_body: None,
-                        });
+                        if let Some(is_continue) = lone_exit_jump_after(
+                            code, pc + if op.has_aux() { 2 } else { 1 }, target, ctx.current_loop_end,
+                            ctx.emitted_latches.last().copied(),
+                        ) {
+                            // `if <fall-through> then continue|break end`: the
+                            // conditional skips a lone `JUMP` to the loop latch
+                            // or exit, so the guard is the negated condition.
+                            stmts.push(Stat::If {
+                                condition: super::negate_condition(&condition),
+                                then_body: vec![if is_continue { Stat::Continue } else { Stat::Break }],
+                                elseif_clauses: vec![],
+                                else_body: None,
+                            });
+                            oor_guard::note_consumed_jump(proto, target - 1);
+                            if is_continue && fallthrough_leaves_loop(ctx.current_loop_body.as_deref(), code, target) {
+                                stmts.push(Stat::Break);
+                            }
+                            pc = target;
+                            continue;
+                        }
+                        push_oor_loop_guard(
+                            stmts, condition, code, pc + if op.has_aux() { 2 } else { 1 }, end, target,
+                            ctx.current_loop_end, ctx.current_loop_body.as_deref(),
+                            ctx.emitted_latches.last().copied(),
+                        );
                     }
                 }
             }
@@ -4575,12 +9385,23 @@ pub(super) fn lift_instruction_range(
                 let neg_cmp = if negated { BinOp::Eq } else { BinOp::NotEq };
                 let condition = Expr::BinOp { left: Box::new(left.clone()), op: cmp, right: Box::new(right.clone()) };
                 let mut target = (pc as i32 + d as i32 + 1) as usize;
+                // S1 EXIT ALIAS (non-loop): see the JumpIf arm.
+                if let Some(al) = oor_guard::range_exit_alias(code, proto, pc, start, end, target, in_loop && !target_stays_in_loop(ctx, target)) {
+                    target = al;
+                }
+                let raw_target = target;
                 // A branch inside this arm targeting past it is the construct's
                 // own continuation; cutting here strands it into a bare
                 // `continue`. See `extended_arm_end`.
+                let declined_ext;
                 {
                     let arm_start = pc + 1 + if op.has_aux() { 1 } else { 0 };
-                    target = extended_arm_end(code, arm_start, target, end);
+                    (target, declined_ext) = arm_end_unless_or_chain(code, arm_start, target, end);
+                    if std::env::var("LUAU_OR_LINK_TRACE").is_ok() {
+                        eprintln!("XEQK	{}	pc={}	raw={}	target={}	declined={:?}	start={}	end={}	shape={:?}",
+                            super::current_dce_proto(), pc, raw_target, target, declined_ext, start, end,
+                            or_link_shape(code, arm_start, raw_target, end).map(|x| x.1));
+                    }
                 }
 
                 // `local x = a < b` compiles to a branch over a LOADB pair —
@@ -4605,14 +9426,44 @@ pub(super) fn lift_instruction_range(
                     pc = idiom.end_pc;
                     continue;
                 }
+                // `x ~= nil and x:IsA(..) and x or nil`: see `try_lift_and_or_value`.
+                {
+                    let fall = Expr::BinOp {
+                        left: Box::new(left.clone()),
+                        op: neg_cmp,
+                        right: Box::new(right.clone()),
+                    };
+                    if let Some(next) = try_lift_and_or_value(
+                        ctx, proto, proto_index, depth, pc, end, regs, locals, stmts, in_loop, fall,
+                    ) {
+                        pc = next;
+                        continue;
+                    }
+                }
 
                 // See the JumpIf arm: a jump reaching the end of the enclosing
                 // loop exits it, even when still inside the current lift range.
                 let exits_loop = ctx.current_loop_end.map_or(false, |le| target >= le);
                 if target > pc && target <= end && !exits_loop {
                     // Forward jump within range → inline if-then block
-                    let guard_cond = Expr::BinOp { left: Box::new(left), op: neg_cmp, right: Box::new(right) };
-                    let jump_next = pc + 2; // these have AUX word
+                    let mut guard_cond = Expr::BinOp { left: Box::new(left), op: neg_cmp, right: Box::new(right) };
+                    let base_guard = guard_cond.clone();
+                    let mut jump_next = pc + 2; // these have AUX word
+
+                    // `if A or B then`: see `or_link_shape`. Only for the raw
+                    // target (not one `extended_arm_end` moved).
+                    if target == raw_target {
+                        if let Some((or_cond, exit)) = fold_or_link_condition(
+                            ctx, proto, proto_index, depth, regs, locals, in_loop,
+                            &condition, jump_next, target, end,
+                        ) {
+                            guard_cond = or_cond;
+                            jump_next = target;
+                            target = exit;
+                        } else if let Some(ext) = declined_ext {
+                            target = ext;
+                        }
+                    }
 
                     // If/else diamond: when the then-range's LAST instruction is
                     // an unconditional forward JUMP past `target`, that jump is
@@ -4621,7 +9472,20 @@ pub(super) fn lift_instruction_range(
                     // handler and becomes a spurious `break` inside loops, and
                     // the else body is lifted as if it were unconditional.
                     let (then_end, else_range) =
-                        detect_else_skip(code, jump_next, target, end);
+                        detect_else_skip(code, jump_next, target, end, Some((proto, pc, in_loop)));
+
+                    // `r = c and f(..) or nil`: the arm defines a register that
+                    // carries a new value across the join. See
+                    // `lift_nil_tail_call_select`.
+                    if else_range.is_none() {
+                        if let Some(np) = lift_nil_tail_call_select(
+                            ctx, proto, proto_index, depth, regs, locals, stmts, in_loop,
+                            pc, jump_next, target, &guard_cond,
+                        ) {
+                            pc = np;
+                            continue;
+                        }
+                    }
 
                     // Name any parked literal this branch overwrites and later
                     // code reads, BEFORE snapshotting — otherwise the restore
@@ -4649,9 +9513,9 @@ pub(super) fn lift_instruction_range(
                         // was invisible here and the seed was rejected as
                         // "not used after merge" even though the read plainly
                         // exists. That rejection is 7 of the 13 `vN`
-                        // declared-never-assigned defects on the measured corpus
-                        // (case A v5, case B v3, case C v19, case D v11,
-                        // case E v3 and v9, case F v15) - the gate declined to
+                        // declared-never-assigned defects on the union corpus
+                        // (lv_0883 v5, lv_0934 v3, rc_0037 v19, rc_0046 v11,
+                        // rc_0065 v3 and v9, rc_0100 v15) - the gate declined to
                         // seed a register the semantic checker can see being
                         // read. The usage question is about the whole proto.
                         (jump_next, then_end), else_range, construct_end, proto.code.len(), pc,
@@ -4663,7 +9527,7 @@ pub(super) fn lift_instruction_range(
                     let mut then_stmts = Vec::new();
                     // Rotation 125: the arm's register state at ENTRY.
                     // r122 instrumented what an arm's writes do on the way OUT;
-                    // `a corpus module` shows a receiver arriving as `Nil` on the way
+                    // `54_Controls` shows a receiver arriving as `Nil` on the way
                     // IN, and that has never been printed.
                     if let Ok(w) = std::env::var("LUAU_ARM_ENTRY") {
                         if let Ok(w) = w.parse::<usize>() {
@@ -4678,7 +9542,13 @@ pub(super) fn lift_instruction_range(
                             );
                         }
                     }
-                    lift_instruction_range(ctx, proto, proto_index, depth + 1, jump_next, then_end, regs, locals, &mut then_stmts, in_loop);
+                    // SHORT-CIRCUIT TYPE-GUARD FOLD: see `fold_type_guard_chain`.
+                    let arm_start = fold_type_guard_chain(
+                        ctx, proto, proto_index, depth, regs, locals, in_loop,
+                        jump_next, then_end, else_range, raw_target, construct_end,
+                        &mut guard_cond, &base_guard, &regs_snapshot, &mut then_stmts,
+                    );
+                    lift_instruction_range(ctx, proto, proto_index, depth + 1, arm_start, then_end, regs, locals, &mut then_stmts, in_loop);
                     bind_arm_merge_seeds(ctx, regs, locals, &mut then_stmts, &regs_snapshot, jump_next, construct_end);
 
                     let else_body = if let Some((es, ee)) = else_range {
@@ -4686,12 +9556,23 @@ pub(super) fn lift_instruction_range(
                         let mut else_stmts = Vec::new();
                         lift_instruction_range(ctx, proto, proto_index, depth + 1, es, ee, regs, locals, &mut else_stmts, in_loop);
                         bind_arm_merge_seeds(ctx, regs, locals, &mut else_stmts, &regs_snapshot, jump_next, construct_end);
+                        if std::env::var("LUAU_ARM_TRACE").is_ok() {
+                            eprintln!("ARMIFBUILT {} cs={} ce={} else_last={:?}", crate::decompiler::lifter::current_dce_proto(), jump_next, construct_end, else_stmts.last());
+                        }
                         Some(else_stmts)
                     } else {
                         None
                     };
 
-                    restore_regs_keeping_dead_defs(regs, &regs_snapshot, pc);
+                    restore_regs_keeping_dead_defs(regs, &regs_snapshot, pc, &proto.code, construct_end);
+                    if std::env::var("LUAU_IFPUSHED").is_ok() {
+                        eprintln!(
+                            "IFPUSHED-GC\t{}\tpc={}\telse_last={:?}",
+                            crate::decompiler::lifter::current_dce_proto(),
+                            pc,
+                            else_body.as_ref().and_then(|e| e.last())
+                        );
+                    }
                     stmts.push(Stat::If {
                         condition: guard_cond,
                         then_body: then_stmts,
@@ -4712,23 +9593,131 @@ pub(super) fn lift_instruction_range(
                 } else {
                     if std::env::var("LUAU_OOR_TRACE").is_ok() {
                         eprintln!(
-                            "OOR-XEQK pc={} op={:?} target={} end={} in_loop={} loop_end={:?}",
-                            pc, op, target, end, in_loop, ctx.current_loop_end
+                            "OOR-XEQK proto={} pc={} op={:?} target={} end={} in_loop={} loop_end={:?}",
+                            crate::decompiler::lifter::current_dce_proto(), pc, op, target, end, in_loop, ctx.current_loop_end
                         );
                     }
+                    // S2 TERMINAL-RETURN GUARD (non-loop): see the JumpIf arm.
+                    if !in_loop {
+                        if let Some(plan) = oor_guard::oor_terminal_return(ctx, proto, regs, pc, target, end, &[a], false) {
+                            if let Some(ret) = oor_guard::build_return(plan, None) {
+                                stmts.push(Stat::If {
+                                    condition: condition.clone(),
+                                    then_body: vec![ret],
+                                    elseif_clauses: vec![],
+                                    else_body: None,
+                                });
+                            }
+                        }
+                    }
                     if in_loop {
-                        stmts.push(Stat::If {
-                            condition,
-                            then_body: vec![if ctx.current_loop_end.map_or(false, |le| target < le) {
-                                Stat::Continue
-                            } else {
-                                Stat::Break
-                            }],
-                            elseif_clauses: vec![],
-                            else_body: None,
-                        });
+                        if let Some(is_continue) = lone_exit_jump_after(
+                            code, pc + if op.has_aux() { 2 } else { 1 }, target, ctx.current_loop_end,
+                            ctx.emitted_latches.last().copied(),
+                        ) {
+                            // `if <fall-through> then continue|break end`: the
+                            // conditional skips a lone `JUMP` to the loop latch
+                            // or exit, so the guard is the negated condition.
+                            stmts.push(Stat::If {
+                                condition: super::negate_condition(&condition),
+                                then_body: vec![if is_continue { Stat::Continue } else { Stat::Break }],
+                                elseif_clauses: vec![],
+                                else_body: None,
+                            });
+                            oor_guard::note_consumed_jump(proto, target - 1);
+                            if is_continue && fallthrough_leaves_loop(ctx.current_loop_body.as_deref(), code, target) {
+                                stmts.push(Stat::Break);
+                            }
+                            pc = target;
+                            continue;
+                        }
+                        push_oor_loop_guard(
+                            stmts, condition, code, pc + if op.has_aux() { 2 } else { 1 }, end, target,
+                            ctx.current_loop_end, ctx.current_loop_body.as_deref(),
+                            ctx.emitted_latches.last().copied(),
+                        );
                     }
                 }
+            }
+
+            // A structured for-region handed in for this flat span is lifted
+            // as a loop and its whole extent skipped.
+            LuauOpcode::ForNPrep | LuauOpcode::ForGPrep
+            | LuauOpcode::ForGPrepINext | LuauOpcode::ForGPrepNext
+                if flat_for_region_at(ctx, pc, end).is_some() =>
+            {
+                let Some(region) = flat_for_region_at(ctx, pc, end) else { break };
+                let loop_pc = match &region {
+                    super::Region::NumericFor { loop_pc, .. }
+                    | super::Region::GenericFor { loop_pc, .. } => *loop_pc,
+                    _ => break,
+                };
+                let loop_op = LuauOpcode::from_u8(insn_op(code[loop_pc]));
+                let next_pc = loop_pc + if loop_op.has_aux() { 2 } else { 1 };
+                let cfg = crate::analysis::cfg::ControlFlowGraph::build(proto);
+                // The region lift owns the loop context; the flat span's
+                // regions must not leak into the loop body's own flat lifts.
+                let saved = std::mem::take(&mut ctx.flat_for_regions);
+                super::lift_region(
+                    ctx, proto, proto_index, &cfg, &region, regs, locals, depth + 1, stmts,
+                );
+                ctx.flat_for_regions = saved;
+                pc = next_pc;
+                continue;
+            }
+
+            // A generic-for the structurer never turned into a region (it sits
+            // inside an if-arm the structurer keeps as block ids) reached the
+            // no-op arm below: its iterator CALL stayed a bare multi-assign and
+            // the body read unbound loop variables. Structure the pair on the
+            // spot and lift it as a loop, the same way a handed-in region is.
+            LuauOpcode::ForGPrep | LuauOpcode::ForGPrepINext | LuauOpcode::ForGPrepNext
+                if unclaimed_generic_for_region(proto, pc, end).is_some() =>
+            {
+                let Some(region) = unclaimed_generic_for_region(proto, pc, end) else { break };
+                let super::Region::GenericFor { loop_pc, .. } = &region else { break };
+                let loop_op = LuauOpcode::from_u8(insn_op(code[*loop_pc]));
+                let next_pc = *loop_pc + if loop_op.has_aux() { 2 } else { 1 };
+                let cfg = crate::analysis::cfg::ControlFlowGraph::build(proto);
+                let saved = std::mem::take(&mut ctx.flat_for_regions);
+                super::lift_region(
+                    ctx, proto, proto_index, &cfg, &region, regs, locals, depth + 1, stmts,
+                );
+                ctx.flat_for_regions = saved;
+                // The loop variables go out of scope with the loop. A later
+                // write into one of their registers (a closure built there)
+                // must declare afresh, not assign to the dead loop name.
+                let loop_a = insn_a(code[pc]) as usize;
+                let aux = if *loop_pc + 1 < code.len() { code[*loop_pc + 1] & 0x7FFF_FFFF } else { 2 };
+                let nvars = if loop_op == LuauOpcode::Deprecated61 { 2 } else { (aux as usize).clamp(2, 5) };
+                for reg in loop_a + 3..loop_a + 3 + nvars {
+                    locals.forget_binding(reg);
+                }
+                pc = next_pc;
+                continue;
+            }
+
+            // A numeric for the structurer never turned into a region (it sits
+            // inside an if-arm kept as block ids) fell to the no-op arm below:
+            // its body was lifted flat, once, with the loop variable unbound.
+            // Structure it on the spot, like the generic-for case above.
+            LuauOpcode::ForNPrep
+                if std::env::var_os("LUAU_NO_UNCLAIMED_NUMFOR").is_none()
+                    && unclaimed_numeric_for_region(proto, pc, end).is_some() =>
+            {
+                let Some(region) = unclaimed_numeric_for_region(proto, pc, end) else { break };
+                let super::Region::NumericFor { loop_pc, .. } = &region else { break };
+                let next_pc = *loop_pc + 1;
+                let cfg = crate::analysis::cfg::ControlFlowGraph::build(proto);
+                let saved = std::mem::take(&mut ctx.flat_for_regions);
+                super::lift_region(
+                    ctx, proto, proto_index, &cfg, &region, regs, locals, depth + 1, stmts,
+                );
+                ctx.flat_for_regions = saved;
+                let loop_a = insn_a(code[pc]) as usize;
+                locals.forget_binding(loop_a + 2);
+                pc = next_pc;
+                continue;
             }
 
             // For-loop ops are handled at the region level
@@ -4778,7 +9767,7 @@ pub(super) fn lift_instruction_range(
                 //     SyntaxError: Cannot use '...' outside of a vararg function
                 //
                 // Measured on a 628-chunk corpus: 53 chunks emitted illegal `...`,
-                // one corpus module alone 570 times, and that single class was 40 of
+                // SpiritBearInit alone 570 times, and that single class was 40 of
                 // the 66 files that failed to compile.
                 //
                 // Marking the register Unknown keeps the mis-decode visible to the
@@ -4786,6 +9775,7 @@ pub(super) fn lift_instruction_range(
                 // syntax. That is deliberate: a defect the tooling can see beats
                 // one it cannot.
                 if !proto.is_vararg {
+                    record_last_value(a, &regs[a]);
                     regs[a] = RegVal::Unknown;
                     crate::decompiler::mint_trace::note_unknown("UNK_VARARG_ILLEGAL", a);
                     pc += 1;
@@ -4793,11 +9783,17 @@ pub(super) fn lift_instruction_range(
                 }
                 let count = if b == 0 { 1 } else { b.saturating_sub(1).max(1) };
                 if count == 1 {
-                    regs[a] = RegVal::Expr(Expr::Varargs);
+                    regs[a] = RegVal::Expr(one_or_all_varargs(b));
+                    if b == 0 {
+                        pending_vararg_top = Some(a);
+                    }
                 } else {
                     // Multi-value varargs: emit `local v0, v1, v2 = ...`
+                    // Name EVERY register the instruction writes, bounded by
+                    // the frame, not by a flat `.min(10)` guess. See
+                    // `vararg_unpack_width` for the evidence.
                     let mut names = Vec::new();
-                    for i in 0..count.min(10) {
+                    for i in 0..vararg_unpack_width(a, count, proto.max_stack_size) {
                         if a + i >= regs.len() { break; }
                         names.push(ctx.reg_name(proto, (a + i) as u8, pc));
                     }
@@ -4829,8 +9825,8 @@ pub(super) fn lift_instruction_range(
 
             // ── Roblox native bitwise operators (canonical 84-91) ──
             // B0.73: self-same passthrough guards for bitwise ops.
-            // SHL: 11 corpus hits (all in corpus modules) — all nonsensical.
-            // SHR: 18 corpus hits (CFrame/SetVolume operands) — all nonsensical.
+            // SHL: 11 corpus hits (Cart_Escape Rotation, PathDisplay, HatchEgg) — all nonsensical.
+            // SHR: 18 corpus hits (HatchEgg CFrame/SetVolume, DreamerBlessing) — all nonsensical.
             // BAND/BOR/BXOR: 3/1/0 hits but apply same Roblox passthrough pattern.
             // B0.73: BAND/BOR passthrough when B==C (x & x = x, x | x = x).
             LuauOpcode::Band => {
@@ -4891,7 +9887,7 @@ pub(super) fn lift_instruction_range(
                 //  93 — output register frequently immediately overwritten; module
                 //       exit `return __rbx93(v0)` is semantically `return v0`.
                 //  94 — corpus-wide pattern: always A=B=0, sandwiched between
-                //       unrelated BANDK+LOADK pairs in a corpus module (56 hits).
+                //       unrelated BANDK+LOADK pairs in Runes.lua (56 hits).
                 //  98 — same A=B=0 pattern between BAND+DUPTABLE (25 hits).
                 // Treatment: propagate B's register value to A, emit no code.
                 let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
@@ -4920,7 +9916,7 @@ pub(super) fn lift_instruction_range(
             }
 
             // B0.69: RBX_EXT_97 decoded as duplicate GETVARARGS.
-            // Evidence: a corpus module's Fire(self, ...) disassembly shows
+            // Evidence: Signal.lua Fire(self, ...) disassembly shows
             //   PREPVARARGS nfixed=1 → RBX_EXT_97 A=3 B=0 C=0 → NAMECALL → CALL vararg
             // A=target register, B=count+1 (0=all), exactly matching standard GETVARARGS.
             // Proto is vararg=true and there is no standard GETVARARGS in the instruction stream.
@@ -4931,6 +9927,7 @@ pub(super) fn lift_instruction_range(
                 // nothing ever checked it. When the assumption does not hold, the
                 // decode is wrong and `...` here cannot compile.
                 if !proto.is_vararg {
+                    record_last_value(a, &regs[a]);
                     regs[a] = RegVal::Unknown;
                     crate::decompiler::mint_trace::note_unknown("UNK_RBXEXT97_ILLEGAL", a);
                     pc += 1;
@@ -4939,10 +9936,13 @@ pub(super) fn lift_instruction_range(
                 // Reuse exact logic from LuauOpcode::GetVarargs handler.
                 let count = if b == 0 { 1 } else { b.saturating_sub(1).max(1) };
                 if count == 1 {
-                    regs[a] = RegVal::Expr(Expr::Varargs);
+                    regs[a] = RegVal::Expr(one_or_all_varargs(b));
+                    if b == 0 {
+                        pending_vararg_top = Some(a);
+                    }
                 } else {
                     let mut names = Vec::new();
-                    for i in 0..count.min(10) {
+                    for i in 0..vararg_unpack_width(a, count, proto.max_stack_size) {
                         if a + i >= regs.len() { break; }
                         names.push(ctx.reg_name(proto, (a + i) as u8, pc));
                     }
@@ -4966,10 +9966,10 @@ pub(super) fn lift_instruction_range(
             LuauOpcode::RbxExt92 => {
                 // B0.73: RBX_EXT_92 decoded as passthrough (type annotation).
                 // Evidence (7 corpus hits):
-                //   a corpus module:     self = __rbx_unary92(self) → passthrough
-                //   a corpus module:     __rbx_unary92(#self.rects) → wraps length
-                //   a corpus module (×2): __rbx_unary92("game") → wraps string
-                //   two corpus modules:  __rbx_unary92(v0) → wraps register
+                //   VehicleCamera.lua:   self = __rbx_unary92(self) → passthrough
+                //   arrow.lua:           __rbx_unary92(#self.rects) → wraps length
+                //   EventBoard.lua (×2): __rbx_unary92("game") → wraps string
+                //   Egg_Darts/Hyper_Darts: __rbx_unary92(v0) → wraps register
                 // All occurrences wrap a single value and return it unchanged.
                 let val = regs.get(b as usize).cloned().unwrap_or(RegVal::Unknown);
                 if a < regs.len() {
@@ -5004,22 +10004,22 @@ pub(super) fn lift_instruction_range(
             }
 
             // B0.69: RBX_EXT_102 decoded as duplicate ORK (R(A) = R(B) or K(C)).
-            // Evidence: a corpus module (stack=4, C=8 > stack → constant index,
-            // K8=0) produces `padding.top or 0`. Another corpus module (stack=9,
+            // Evidence: getPaddingObject.lua (stack=4, C=8 > stack → constant index,
+            // K8=0) produces `padding.top or 0`. RoundFloatingPoint.lua (stack=9,
             // C=14 > stack, K14=0) produces `tonumber(...) or 0`. Both confirmed
-            // via a live client's own bytecode disassembly.
+            // via in-game bytecode disassembly.
             LuauOpcode::RbxExt102 => {
                 let e = mk_binop_k(proto, &ctx.chunk.strings, regs, b, c as u32, BinOp::Or);
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
             }
 
             // B0.69b: RBX_EXT_103 decoded as duplicate IDIV (R(A) = R(B) // R(C)).
-            // Evidence: a corpus module's time formatting —
+            // Evidence: PresentRain.lua time formatting —
             //   string.format("%02i:%02i:%02i", __rbx_binary103(result, v8), ...)
             //   where result=seconds, v8=3600 → hours = seconds // 3600.
-            // Another corpus module's weekday calculation —
+            // DailyPerkUtil.lua weekday calculation —
             //   __rbx_binary103(timestamp, secondsPerDay) → day number.
-            // Another corpus module —
+            // SpecialEventUtil.lua —
             //   __rbx_binary103(adjusted_time, period) → period index.
             LuauOpcode::RbxExt103 => {
                 if a == b && b == c {
@@ -5031,13 +10031,13 @@ pub(super) fn lift_instruction_range(
             }
 
             // B0.69b: RBX_EXT_104 decoded as duplicate MOD (R(A) = R(B) % R(C)).
-            // Evidence: a corpus module —
+            // Evidence: GlobalIncentive.lua —
             //   timestamp % secondsInHour → seconds within current hour.
-            // Another corpus module —
+            // VirtualGrid.lua —
             //   v0 % v1; if v0 == 0 then — divisibility check for grid layout.
-            // Another corpus module —
+            // QuestHUDTask.lua —
             //   result % totalTasks / totalTasks → normalized progress fraction.
-            // Another corpus module —
+            // Spinner.lua —
             //   self.Offset % period → animation offset wrapping.
             LuauOpcode::RbxExt104 => {
                 if a == b && b == c {
@@ -5050,13 +10050,13 @@ pub(super) fn lift_instruction_range(
 
             // B0.73: RBX_EXT_100 decoded as duplicate POW (R(A) = R(B) ^ R(C)).
             // Evidence:
-            //   a corpus module: __rbx_binary100(Seed2, v0.Difficulty.Exponent)
+            //   GetRepeatableTasks.lua: __rbx_binary100(Seed2, v0.Difficulty.Exponent)
             //     — field named "Exponent" → Seed ^ Exponent.
-            //   a corpus module: __rbx_binary100(v3, arg3.Power)
+            //   ExperienceUtil.lua: __rbx_binary100(v3, arg3.Power)
             //     — field named "Power" → base ^ power.
-            //   a corpus module: __rbx_binary100(arg1, arg4)
+            //   GetValueOnCurve.lua: __rbx_binary100(arg1, arg4)
             //     — curve evaluation commonly uses exponentiation.
-            //   a corpus module: __rbx_binary100(v3, arg2) — camera math.
+            //   CameraUtils.lua: __rbx_binary100(v3, arg2) — camera math.
             LuauOpcode::RbxExt100 => {
                 let e = mk_binop(regs, b, c, BinOp::Pow);
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
@@ -5064,12 +10064,12 @@ pub(super) fn lift_instruction_range(
 
             // B0.73: RBX_EXT_101 decoded as duplicate AND (R(A) = R(B) and R(C)).
             // Evidence:
-            //   a corpus module: __rbx_binary101(Head, new2):IsA("BasePart")
+            //   BaseCamera.lua: __rbx_binary101(Head, new2):IsA("BasePart")
             //     — Head and new2, chained with method → returns Instance if both truthy.
-            //   a corpus module: __rbx_binary101(true, true) → true and true = true.
-            //   a corpus module: __rbx_binary101(v4, true) → v4 and true.
-            //   a corpus module: __rbx_binary101(match1, match2) → first and second match.
-            //   a corpus module: __rbx_binary101(self:GetAttribute(v6), arg3) → attr and arg3.
+            //   ItemShop.lua: __rbx_binary101(true, true) → true and true = true.
+            //   TradingTerminal.lua: __rbx_binary101(v4, true) → v4 and true.
+            //   RichText.lua: __rbx_binary101(match1, match2) → first and second match.
+            //   Specials.lua: __rbx_binary101(self:GetAttribute(v6), arg3) → attr and arg3.
             LuauOpcode::RbxExt101 => {
                 if b == c {
                     let val = regs.get(b).cloned().unwrap_or(RegVal::Unknown);
@@ -5086,16 +10086,85 @@ pub(super) fn lift_instruction_range(
 
             // B0.73: RBX_EXT_105 decoded as duplicate MOD (R(A) = R(B) % R(C)).
             // Evidence:
-            //   a corpus module: return __rbx_binary105(now2, SPAWN_EVERY)
+            //   PresentRainUtil.lua: return __rbx_binary105(now2, SPAWN_EVERY)
             //     — time remaining until next spawn = now % interval.
-            //   a corpus module: return __rbx_binary105(now3, interval2)
+            //   NewYearsUtil.lua: return __rbx_binary105(now3, BallDropInterval2)
             //     — time within current interval = now % interval.
-            //   a corpus module: __rbx_binary105(UnixTimestamp - offset, Interval)
+            //   Leaderboards_CLIENT.lua: __rbx_binary105(UnixTimestamp - offset, Interval)
             //     — time modulo period.
-            //   a corpus module: math.min(v13, __rbx_binary105(result, result2)) — mod result clamped.
+            //   RuneUtil.lua: math.min(v13, __rbx_binary105(result, result2)) — mod result clamped.
             LuauOpcode::RbxExt105 => {
                 let e = mk_binop(regs, b, c, BinOp::Mod);
                 store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+            }
+
+            // ── Luau class opcodes (bytecode v10 / experimental v100) ──
+            // Upstream marks these "subject to change" and there is no settled
+            // source form to lift them to, so each one is surfaced as an explicit
+            // `__luau_*` placeholder call that keeps every operand visible. That
+            // is honest output: nothing is dropped and nothing is invented.
+            LuauOpcode::NewClass => {
+                // A: target; B: superclass register (0xFF = none); C bit 0: open;
+                // AUX: constant index of the class shape.
+                let mut args = vec![Expr::Number(aux.unwrap_or(0) as f64)];
+                if b != 0xFF {
+                    args.push(reg_expr(regs, b));
+                }
+                let e = Expr::Call {
+                    func: Box::new(Expr::Name("__luau_newclass".to_string())),
+                    args,
+                };
+                store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+            }
+            LuauOpcode::NewClassMember => {
+                // A: class register; B bit 0: 0 public / 1 private; C: value
+                // register; AUX: member-name constant (public) or private
+                // method index in the low 8 bits.
+                let ax = aux.unwrap_or(0);
+                let member = if b & 1 == 0 {
+                    Expr::String(get_table_string_from_aux(proto, &ctx.chunk.strings, ax))
+                } else {
+                    Expr::Number((ax & 0xFF) as f64)
+                };
+                let func = if b & 1 == 0 {
+                    "__luau_newclassmember"
+                } else {
+                    "__luau_newprivatemember"
+                };
+                stmts.push(Stat::ExprStat(Expr::Call {
+                    func: Box::new(Expr::Name(func.to_string())),
+                    args: vec![reg_expr(regs, a), member, reg_expr(regs, c)],
+                }));
+            }
+            LuauOpcode::Construct => {
+                // A: target; B: register likely holding a class; AUX: feedback slot.
+                let e = Expr::Call {
+                    func: Box::new(Expr::Name("__luau_construct".to_string())),
+                    args: vec![reg_expr(regs, b)],
+                };
+                store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+            }
+            LuauOpcode::GetPrivateField => {
+                // A: target; B: instance / class register; AUX low 8 bits: offset.
+                let e = Expr::Call {
+                    func: Box::new(Expr::Name("__luau_getprivatefield".to_string())),
+                    args: vec![
+                        reg_expr(regs, b),
+                        Expr::Number((aux.unwrap_or(0) & 0xFF) as f64),
+                    ],
+                };
+                store_complex(ctx, proto, regs, locals, stmts, a, pc, e);
+            }
+            LuauOpcode::SetPrivateField => {
+                // A: source; B: instance register; AUX low 8 bits: offset.
+                stmts.push(Stat::ExprStat(Expr::Call {
+                    func: Box::new(Expr::Name("__luau_setprivatefield".to_string())),
+                    args: vec![
+                        reg_expr(regs, b),
+                        Expr::Number((aux.unwrap_or(0) & 0xFF) as f64),
+                        reg_expr(regs, a),
+                    ],
+                }));
             }
 
             LuauOpcode::Unknown => {
@@ -5103,6 +10172,7 @@ pub(super) fn lift_instruction_range(
                 // output with noisy variable names. Use RegVal::Unknown so downstream
                 // consumers get "nil" rather than "_unk_XX_PC" garbage.
                 if a < regs.len() {
+                    record_last_value(a, &regs[a]);
                     regs[a] = RegVal::Unknown;
                     crate::decompiler::mint_trace::note_unknown("UNK_OPCODE_UNKNOWN", a);
                 }
@@ -5169,7 +10239,9 @@ pub(super) fn lift_instruction_range(
         }
 
         pc += 1;
-        if op.has_aux() { pc += 1; }
+        if op.has_aux() {
+            pc += 1;
+        }
     }
     // Final-tick accounting: catch any statements pushed during the last
     // instruction that we otherwise would not charge against the budget.
@@ -5177,4 +10249,1553 @@ pub(super) fn lift_instruction_range(
     if delta > 0 {
         note_stmts_pushed(stmts, delta);
     }
+}
+
+/// Does `op` write its destination register A? (Stores, jumps, returns and
+/// SETUPVAL do not; they only read A.)
+fn op_writes_a(op: LuauOpcode) -> bool {
+    matches!(
+        op,
+        LuauOpcode::LoadNil
+            | LuauOpcode::LoadB
+            | LuauOpcode::LoadN
+            | LuauOpcode::LoadK
+            | LuauOpcode::Move
+            | LuauOpcode::GetGlobal
+            | LuauOpcode::GetImport
+            | LuauOpcode::GetTable
+            | LuauOpcode::GetTableKS
+            | LuauOpcode::GetTableN
+            | LuauOpcode::NewClosure
+            | LuauOpcode::NameCall
+            | LuauOpcode::Call
+            | LuauOpcode::Add
+            | LuauOpcode::Sub
+            | LuauOpcode::Mul
+            | LuauOpcode::Div
+            | LuauOpcode::Mod
+            | LuauOpcode::Pow
+            | LuauOpcode::AddK
+            | LuauOpcode::SubK
+            | LuauOpcode::MulK
+            | LuauOpcode::DivK
+            | LuauOpcode::ModK
+            | LuauOpcode::PowK
+            | LuauOpcode::And
+            | LuauOpcode::Or
+            | LuauOpcode::AndK
+            | LuauOpcode::OrK
+            | LuauOpcode::Concat
+            | LuauOpcode::Not
+            | LuauOpcode::Minus
+            | LuauOpcode::Length
+            | LuauOpcode::NewTable
+            | LuauOpcode::DupTable
+    )
+}
+
+/// Does `op` (which writes A) also read A as an input operand? CALL reads its
+/// own function register; the loads and constructors never read A.
+fn write_reads_self(op: LuauOpcode, reg: usize, b: usize, c: usize) -> bool {
+    let c_is_reg = matches!(
+        op,
+        LuauOpcode::Add
+            | LuauOpcode::Sub
+            | LuauOpcode::Mul
+            | LuauOpcode::Div
+            | LuauOpcode::Mod
+            | LuauOpcode::Pow
+            | LuauOpcode::And
+            | LuauOpcode::Or
+            | LuauOpcode::GetTable
+            | LuauOpcode::Concat
+    );
+    match op {
+        LuauOpcode::Call => true,
+        LuauOpcode::LoadNil
+        | LuauOpcode::LoadB
+        | LuauOpcode::LoadN
+        | LuauOpcode::LoadK
+        | LuauOpcode::GetGlobal
+        | LuauOpcode::GetImport
+        | LuauOpcode::NewClosure
+        | LuauOpcode::NewTable
+        | LuauOpcode::DupTable => false,
+        _ => b == reg || (c_is_reg && c == reg),
+    }
+}
+
+/// Arithmetic ops that compute `A = B op x` (compound-assignable on A == B).
+fn is_arith_op(op: LuauOpcode) -> bool {
+    matches!(
+        op,
+        LuauOpcode::Add
+            | LuauOpcode::Sub
+            | LuauOpcode::Mul
+            | LuauOpcode::Div
+            | LuauOpcode::Mod
+            | LuauOpcode::Pow
+            | LuauOpcode::AddK
+            | LuauOpcode::SubK
+            | LuauOpcode::MulK
+            | LuauOpcode::DivK
+            | LuauOpcode::ModK
+            | LuauOpcode::PowK
+    )
+}
+
+/// `GETUPVAL R U` at `pc`: is R a private ACCUMULATOR copy of the upvalue?
+///
+/// True when every later write to R in the proto is an in-place arithmetic
+/// step (`R = R op x`), the first of them sits inside a conditional arm or a
+/// loop that does not re-run the load, its result is read afterwards, and no
+/// SETUPVAL ever stores the copy back. Treating R as an alias would emit the
+/// step against the upvalue's name (`Cooldown /= speed`), a write the bytecode
+/// never performs. The straight-line case is already handled by the per-write
+/// retire; this covers the arm/loop-carried case it cannot, because a fresh
+/// local declared inside the arm would be scoped to it. Any other kind of write
+/// to R (a MOVE, a call result, a ternary arm) disqualifies it, so merges that
+/// the lifter already models keep their shape.
+fn copy_modified_in_arm_or_loop(code: &[u32], pc: usize, reg: usize, upval: usize) -> bool {
+    if in_else_region_of_reg_write(code, pc, reg) {
+        return false;
+    }
+    let first = LuauOpcode::from_u8(insn_op(code[pc]));
+    let mut i = pc + if first.has_aux() { 2 } else { 1 };
+    // Furthest target of any conditional forward jump seen so far.
+    let mut skip_until: i64 = -1;
+    let mut first_step: Option<(usize, usize)> = None;
+    let mut conditional = false;
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let (a, b, c) = (
+            insn_a(insn) as usize,
+            insn_b(insn) as usize,
+            insn_c(insn) as usize,
+        );
+        let step = if op.has_aux() { 2 } else { 1 };
+        if op == LuauOpcode::SetUpval && b == upval {
+            return false;
+        }
+        if a == reg && (op == LuauOpcode::GetUpval || op_writes_a(op)) {
+            if !is_arith_op(op) || !write_reads_self(op, reg, b, c) {
+                return false;
+            }
+            if first_step.is_none() {
+                first_step = Some((i, step));
+                conditional = skip_until > i as i64 || loop_carries(code, pc, i);
+            }
+        }
+        if is_control_flow_op(op)
+            && !matches!(
+                op,
+                LuauOpcode::Jump | LuauOpcode::JumpBack | LuauOpcode::JumpX
+            )
+        {
+            skip_until = skip_until.max(i as i64 + insn_d(insn) as i64 + 1);
+        }
+        i += step;
+    }
+    let Some((w, step)) = first_step else {
+        return false;
+    };
+    conditional
+        && alias_reaches(code, pc, w)
+        && !upval_stored_back(code, w, reg, upval)
+        && reg_live_after(code, w + step, reg, 0, 0)
+}
+
+/// After `GETUPVAL R(reg) U(upval)` at `pc`, does a `SETUPVAL` of the same
+/// slot from ANOTHER register run while `reg` still holds the loaded value,
+/// with `reg` read after that store? Then `reg` is a SNAPSHOT of the old
+/// value, not an alias: printed under the upvalue's name, every read after the
+/// store would see the NEW value (StealAnEgg MutationConsumableFeedback
+/// openScene pc 0-5: `GETUPVAL R4 U0; LOADNIL R5; SETUPVAL R5 U0; GETTABLEKS
+/// R5 R4."Trove"` lifted as `v29 = nil; v29.Trove`, which indexes nil).
+///
+/// The scan is linear and stops at a loop edge, a RETURN, or a rewrite of
+/// `reg`; its only effect is declaring `local copy = up`, which is exactly
+/// what the register holds, so a conservative miss keeps the old output.
+fn copy_read_after_setupval(code: &[u32], pc: usize, reg: usize, upval: usize) -> bool {
+    if in_else_region_of_reg_write(code, pc, reg) {
+        return false;
+    }
+    let mut i = pc + 1;
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let (a, b) = (insn_a(insn) as usize, insn_b(insn) as usize);
+        if matches!(
+            op,
+            LuauOpcode::Return | LuauOpcode::JumpBack | LuauOpcode::ForNLoop | LuauOpcode::ForGLoop
+        ) {
+            return false;
+        }
+        if op == LuauOpcode::SetUpval && b == upval {
+            return a != reg && reg_live_after(code, i + 1, reg, 0, 0);
+        }
+        if a == reg && (op == LuauOpcode::GetUpval || op_writes_a(op)) {
+            return false;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Is `pc` inside the skipped region of a forward unconditional JUMP that
+/// follows an earlier write of `reg`? That is the else arm of an if/else whose
+/// then arm also defines `reg`: the load is one side of a merge and its local
+/// would be scoped to the arm, so it must keep the merge machinery's handling.
+fn in_else_region_of_reg_write(code: &[u32], pc: usize, reg: usize) -> bool {
+    let mut first_write: Option<usize> = None;
+    let mut i = 0;
+    while i < pc && i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        if insn_a(insn) as usize == reg && (op == LuauOpcode::GetUpval || op_writes_a(op)) {
+            first_write.get_or_insert(i);
+        }
+        let target = match op {
+            LuauOpcode::Jump => i as i64 + insn_d(insn) as i64 + 1,
+            LuauOpcode::JumpX => i as i64 + insn_e(insn) as i64 + 1,
+            _ => 0,
+        };
+        if target > pc as i64 && first_write.is_some_and(|w| w < i) {
+            return true;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Is there a backward jump after `w` that returns to a point after `load`
+/// (a loop that re-runs `w` without re-running the load)?
+fn loop_carries(code: &[u32], load: usize, w: usize) -> bool {
+    let mut i = w + 1;
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let target = match op {
+            LuauOpcode::JumpBack | LuauOpcode::ForNLoop | LuauOpcode::ForGLoop => {
+                i as i64 + insn_d(insn) as i64 + 1
+            }
+            LuauOpcode::JumpX => i as i64 + insn_e(insn) as i64 + 1,
+            _ => i64::MAX,
+        };
+        if target > load as i64 && target <= w as i64 {
+            return true;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Is the value that the instruction at `pc` leaves in `reg` (an alias of
+/// upvalue `upval`) later stored to that upvalue by a SETUPVAL, with only
+/// read-modify-write steps of `reg` in between?
+///
+/// `GETUPVAL R U; ADDK R R 1; SETUPVAL R U` is a counter update and keeps its
+/// `hits = hits + 1` shape. Any other write of `reg` first (or a RETURN) means
+/// the value is a scratch result: there is no store to the upvalue.
+/// Was this chain admitted only by the CALLFB-NOP rule or the prelude fold?
+/// (Those are the shapes the old code rejected; everything else keeps its
+/// pre-existing handling untouched.)
+fn chain_is_newly_visible(code: &[u32], chain: &OrAndChain, seg_folded: &[bool]) -> bool {
+    !seg_folded.is_empty()
+        || chain
+            .segments
+            .iter()
+            .any(|&(start, end)| ends_in_nop(code, start, end))
+}
+
+/// Registers other than the chain's `dest` that hold a parked read or call which
+/// code after the chain still uses, when a chain operand makes a call.
+fn pending_reads_crossing_call(code: &[u32], before: &[RegVal], chain: &OrAndChain) -> Vec<usize> {
+    let calls = chain.segments.iter().any(|&(s, e)| {
+        let mut w = s;
+        while w < e.min(code.len()) {
+            let op = LuauOpcode::from_u8(insn_op(code[w]));
+            if matches!(op, LuauOpcode::Call) {
+                return true;
+            }
+            w += if op.has_aux() { 2 } else { 1 };
+        }
+        false
+    });
+    if !calls {
+        return Vec::new();
+    }
+    let written: Vec<usize> = chain
+        .segments
+        .iter()
+        .flat_map(|&(s, e)| super::collect_body_writes(code, s, e))
+        .collect();
+    before
+        .iter()
+        .enumerate()
+        .filter(|&(r, v)| {
+            r != chain.dest
+                && !written.contains(&r)
+                && matches!(v, RegVal::Expr(e) if super::prelude_fold::reads_or_calls(e))
+                && reg_maybe_named_after(code, chain.end_pc, r)
+                && !redefined_before_any_read(code, chain.end_pc, r)
+        })
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// `reg_used_in_range` from `from` to the end of the proto, minus the operand
+/// fields that are never registers: the B/C bytes of a D/E operand (jump
+/// offsets, constant and import indices) and the index byte of GETUPVAL /
+/// GETGLOBAL / LOADB. `JUMPIF R16 -> +4` stores 4 in its B byte and made a dead
+/// `R4` count as read (BloxFruits AuraVisuals `enable`). Still an
+/// over-approximation everywhere else: the safe direction for the crossing rule.
+fn reg_maybe_named_after(code: &[u32], from: usize, reg: usize) -> bool {
+    if std::env::var("LUAU_NO_CROSSING_REDEF").is_ok() {
+        return super::reg_used_in_range(code, from, code.len(), reg);
+    }
+    let mut i = from;
+    while i < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[i]));
+        let a_only = matches!(
+            op,
+            LuauOpcode::LoadNil
+                | LuauOpcode::LoadB
+                | LuauOpcode::LoadN
+                | LuauOpcode::LoadK
+                | LuauOpcode::LoadKX
+                | LuauOpcode::GetImport
+                | LuauOpcode::GetGlobal
+                | LuauOpcode::GetUpval
+                | LuauOpcode::DupTable
+                | LuauOpcode::NewClosure
+                | LuauOpcode::DupClosure
+                | LuauOpcode::Jump
+                | LuauOpcode::JumpBack
+                | LuauOpcode::JumpIf
+                | LuauOpcode::JumpIfNot
+        );
+        let hit = if a_only {
+            insn_a(code[i]) as usize == reg
+        } else {
+            super::reg_used_in_range(code, i, i + 1, reg)
+        };
+        if hit {
+            return true;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Is `reg` overwritten by a pure definition on the straight-line path that
+/// starts at `from`, before anything reads it and before any branch? Then the
+/// value it held at `from` can never be observed, so a parked read in it cannot
+/// be reordered past a call. `reg_used_in_range` counts the call-setup
+/// `GETUPVAL R11` right after `x and x:GetAttribute("FadeTo")` as a USE, which
+/// rejected the chain and lost its value (BloxFruits AuraVisuals `enable`).
+fn redefined_before_any_read(code: &[u32], from: usize, reg: usize) -> bool {
+    if std::env::var("LUAU_NO_CROSSING_REDEF").is_ok() {
+        return false;
+    }
+    let mut i = from;
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let (a, b, c) = (
+            insn_a(insn) as usize,
+            insn_b(insn) as usize,
+            insn_c(insn) as usize,
+        );
+        match op {
+            LuauOpcode::LoadNil
+            | LuauOpcode::LoadN
+            | LuauOpcode::LoadK
+            | LuauOpcode::LoadKX
+            | LuauOpcode::GetImport
+            | LuauOpcode::GetGlobal
+            | LuauOpcode::GetUpval
+            | LuauOpcode::NewTable
+            | LuauOpcode::DupTable
+            | LuauOpcode::NewClosure
+            | LuauOpcode::DupClosure => {
+                if a == reg {
+                    return true;
+                }
+            }
+            LuauOpcode::Move => {
+                if b == reg {
+                    return false;
+                }
+                if a == reg {
+                    return true;
+                }
+            }
+            _ => {
+                let _ = (a, b, c);
+                return false;
+            }
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Does `[start, end)` hold a conditional jump that leaves it (AUX-aligned scan)?
+fn segment_has_branch(code: &[u32], start: usize, end: usize) -> bool {
+    let mut w = start;
+    while w < end.min(code.len()) {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        if crate::analysis::bool_idiom::is_conditional_jump(op)
+            && w as i64 + insn_d(code[w]) as i64 + 1 > end as i64
+        {
+            return true;
+        }
+        w += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Is the last instruction (AUX-aligned) of `[start, end)` a NOP?
+fn ends_in_nop(code: &[u32], start: usize, end: usize) -> bool {
+    let mut last = None;
+    let mut w = start;
+    while w < end.min(code.len()) {
+        last = Some(w);
+        w += if LuauOpcode::from_u8(insn_op(code[w])).has_aux() {
+            2
+        } else {
+            1
+        };
+    }
+    last.is_some_and(|w| LuauOpcode::from_u8(insn_op(code[w])) == LuauOpcode::Nop)
+}
+
+/// Does `dest` still carry a read-only alias of an upvalue that no SETUPVAL in
+/// this proto ever writes? Storing the chain into it would assign to that
+/// upvalue by name.
+fn alias_would_be_written(code: &[u32], locals: &LocalTracker, dest: usize) -> bool {
+    let Some((upval, _alias, _loaded_at)) = locals.alias_upval_of(dest) else {
+        return false;
+    };
+    let mut i = 0;
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        if op == LuauOpcode::SetUpval && insn_b(insn) as usize == upval {
+            return false;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    true
+}
+
+pub(super) fn upval_stored_back(code: &[u32], pc: usize, reg: usize, upval: usize) -> bool {
+    let first = LuauOpcode::from_u8(insn_op(code[pc]));
+    let mut i = pc + if first.has_aux() { 2 } else { 1 };
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let (a, b, c) = (
+            insn_a(insn) as usize,
+            insn_b(insn) as usize,
+            insn_c(insn) as usize,
+        );
+        let step = if op.has_aux() { 2 } else { 1 };
+        if op == LuauOpcode::SetUpval && a == reg && b == upval {
+            return true;
+        }
+        if op == LuauOpcode::Return {
+            return false;
+        }
+        if a == reg && op_writes_a(op) {
+            let c_is_reg = matches!(
+                op,
+                LuauOpcode::Add
+                    | LuauOpcode::Sub
+                    | LuauOpcode::Mul
+                    | LuauOpcode::Div
+                    | LuauOpcode::Mod
+                    | LuauOpcode::Pow
+                    | LuauOpcode::And
+                    | LuauOpcode::Or
+                    | LuauOpcode::GetTable
+                    | LuauOpcode::Concat
+            );
+            let reads_self = match op {
+                LuauOpcode::Call => true,
+                LuauOpcode::LoadNil
+                | LuauOpcode::LoadB
+                | LuauOpcode::LoadN
+                | LuauOpcode::LoadK
+                | LuauOpcode::GetGlobal
+                | LuauOpcode::GetImport
+                | LuauOpcode::NewClosure
+                | LuauOpcode::NewTable
+                | LuauOpcode::DupTable => false,
+                _ => b == reg || (c_is_reg && c == reg),
+            };
+            if !reads_self {
+                return false;
+            }
+        }
+        i += step;
+    }
+    false
+}
+
+/// Is `reg` dead once the conditional branch at `branch_pc` has consumed it, on
+/// BOTH of the branch's edges?
+///
+/// This is what lets a link's preamble (`local n = x:IsA("T")`) fold into the
+/// link's own condition: nothing reads the parked value afterwards, so dropping
+/// the `local` cannot leave a dangling name.
+pub(super) fn reg_dead_after_branch(code: &[u32], branch_pc: usize, reg: usize) -> bool {
+    if branch_pc >= code.len() {
+        return false;
+    }
+    let bop = LuauOpcode::from_u8(insn_op(code[branch_pc]));
+    let after = branch_pc + if bop.has_aux() { 2 } else { 1 };
+    let target = branch_pc as i64 + insn_d(code[branch_pc]) as i64 + 1;
+    !reg_live_after_ex(code, after, reg, 0, 0, true)
+        && (target < 0
+            || target as usize >= code.len()
+            || !reg_live_after_ex(code, target as usize, reg, 0, 0, true))
+}
+
+/// Is `reg` never read at or after `from` (before something overwrites it)?
+/// Does `e` read a field or index of a table that code can change: one rooted
+/// at a local, a parameter, an upvalue or `...`? Global and import chains
+/// (`game.Players`) are left parked, as before.
+fn reads_mutable_memory(e: &Expr, is_local: &dyn Fn(&str) -> bool) -> bool {
+    fn root_is_local(e: &Expr, is_local: &dyn Fn(&str) -> bool) -> bool {
+        match e {
+            Expr::Name(n) => is_local(n),
+            Expr::Varargs => true,
+            Expr::Paren(inner) => root_is_local(inner, is_local),
+            Expr::Field { object, .. } | Expr::Index { object, .. } => {
+                root_is_local(object, is_local)
+            }
+            _ => false,
+        }
+    }
+    match e {
+        Expr::Field { object, .. } => {
+            root_is_local(object, is_local) || reads_mutable_memory(object, is_local)
+        }
+        Expr::Index { object, key } => {
+            root_is_local(object, is_local)
+                || reads_mutable_memory(object, is_local)
+                || reads_mutable_memory(key, is_local)
+        }
+        Expr::BinOp { left, right, .. } => {
+            reads_mutable_memory(left, is_local) || reads_mutable_memory(right, is_local)
+        }
+        Expr::UnOp { operand, .. } => reads_mutable_memory(operand, is_local),
+        Expr::Paren(inner) => reads_mutable_memory(inner, is_local),
+        _ => false,
+    }
+}
+
+/// Before an instruction that can change a table (CALL, a table store, a
+/// global or upvalue store), bind every parked field/index read that is still
+/// read afterwards. Left parked it was emitted at its later use, AFTER the
+/// effect: `local c = t.x; t.x = 5; print(c)` printed 5 (`print(v0.x)`), and
+/// `local c = base.Color; local g = x:Find()` read `Color` after the call.
+#[allow(clippy::too_many_arguments)]
+static BRANCH_FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static FLUSH_STMT_CALLS_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static COND_CALL_SKIP_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static NO_FLUSH_READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static NO_STALE_NAME_FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static NO_MULTIRESULT_BIND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static NO_UPVAL_ORARM_COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `std::env::var_os(name).is_some()`, read once per process. Only for
+/// diagnostic flags that nothing sets at run time: `flush_parked_reads_before_effect`
+/// runs per instruction and the uncached lookups were ~20% of a 30 s decompile
+/// (0f2030dd2d83e61e, p3c3).
+fn env_flag_cached(cell: &std::sync::OnceLock<bool>, name: &str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
+
+static NO_SETGLOBAL_FN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+const LUAU_KEYWORDS: &[&str] = &[
+    "and", "break", "continue", "do", "else", "elseif", "end", "false", "for", "function", "if",
+    "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+];
+
+/// Global name -> protos (by chunk index) that read it with `GETGLOBAL`.
+/// Cached on the context: one linear scan of the chunk per decompile.
+fn global_readers(
+    ctx: &mut DecompileContext,
+) -> std::sync::Arc<std::collections::HashMap<String, Vec<usize>>> {
+    if let Some(m) = &ctx.global_readers {
+        return m.clone();
+    }
+    let mut map: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (idx, p) in ctx.chunk.protos.iter().enumerate() {
+        let mut w = 0;
+        while w < p.code.len() {
+            let insn = p.code[w];
+            let op = LuauOpcode::from_u8(insn_op(insn));
+            if op == LuauOpcode::GetGlobal {
+                let aux = p.code.get(w + 1).copied();
+                if let Some(name) =
+                    resolve_global_name(p, &ctx.chunk.strings, insn_d(insn), aux)
+                {
+                    let v = map.entry(name).or_default();
+                    if v.last() != Some(&idx) {
+                        v.push(idx);
+                    }
+                }
+            }
+            w += 1 + op.has_aux() as usize;
+        }
+    }
+    let m = std::sync::Arc::new(map);
+    ctx.global_readers = Some(m.clone());
+    m
+}
+
+/// p7_w17: if the closure just built in R(`a`) is stored by the instruction at
+/// `at` (`SETGLOBAL R(a), "name"`) AND some other proto reads `name` with
+/// `GETGLOBAL`, return `(name, pc after the SETGLOBAL)`: the closure must be
+/// emitted as a global assignment so earlier-emitted callers resolve it.
+/// `LUAU_NO_SETGLOBAL_FN=1` restores the old `local function` output.
+fn setglobal_function_target(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    code: &[u32],
+    at: usize,
+    a: usize,
+    locals: &LocalTracker,
+) -> Option<(String, usize)> {
+    if env_flag_cached(&NO_SETGLOBAL_FN, "LUAU_NO_SETGLOBAL_FN") {
+        return None;
+    }
+    let insn = *code.get(at)?;
+    if LuauOpcode::from_u8(insn_op(insn)) != LuauOpcode::SetGlobal || insn_a(insn) as usize != a {
+        return None;
+    }
+    let name = resolve_global_name(proto, &ctx.chunk.strings, insn_d(insn), code.get(at + 1).copied())?;
+    if !is_valid_luau_identifier(&name)
+        || LUAU_KEYWORDS.contains(&name.as_str())
+        || is_stdlib_shadow_name(&name)
+        || locals.is_bound_name(&name)
+    {
+        return None;
+    }
+    let readers = global_readers(ctx);
+    // Any reader counts, including this proto: a same-proto GETGLOBAL before
+    // the definition reads the global, and a `local` here would shadow it.
+    // (The old `p != proto_index` gate localised shop's UpdatePriceFrame,
+    // whose only readers sit in the defining proto's own loop.)
+    if readers.get(&name)?.is_empty() {
+        return None;
+    }
+    Some((name, at + 2))
+}
+
+fn flush_parked_reads_before_effect(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    op: LuauOpcode,
+    a: usize,
+    b: usize,
+    c: usize,
+    pc: usize,
+    range_start: usize,
+    regs: &mut [RegVal],
+    locals: &mut LocalTracker,
+    stmts: &mut Vec<Stat>,
+    wcache: &mut RegsWrittenCache,
+) {
+    // Registers the instruction itself consumes are read at the effect, which
+    // is where they belong. A CALL clobbers its whole frame from `a` up.
+    let code = &proto.code;
+    let is_branch = crate::analysis::bool_idiom::is_conditional_jump(op);
+    if is_branch
+        && !(branch_arm_has_effect(code, pc) && env_flag_cached(&BRANCH_FLUSH, "LUAU_BRANCH_FLUSH"))
+    {
+        return;
+    }
+    // A call whose result is tested by the very next jump is part of a
+    // condition (`if not p or not p:IsA("Model") then`): binding there splits
+    // the compound guard into two `if`s.
+    // Only a statement call (no results kept) is flushed by default: a call
+    // whose value is used sits inside an expression or a condition, and
+    // binding there split `typeof(t[k]) ~= "table" or ...` guards and
+    // duplicated reads (1 Nov 2026, 13 unit regressions).
+    if op == LuauOpcode::Call
+        && c != 1
+        && env_flag_cached(&FLUSH_STMT_CALLS_ONLY, "LUAU_FLUSH_STMT_CALLS_ONLY")
+    {
+        return;
+    }
+    // `cond_call`: the call's result is tested by the next jump. Only the
+    // registers the condition chain already read stay parked then; a value
+    // nothing has read yet is waiting for a later use and is still bound
+    // (t2: `local c = base.Color; if x:Find() then` kept the read after Find).
+    let mut cond_call = false;
+    if op == LuauOpcode::Call {
+        let mut nx = pc + 1;
+        while code
+            .get(nx)
+            .is_some_and(|&w| LuauOpcode::from_u8(insn_op(w)) == LuauOpcode::Nop)
+        {
+            nx += 1;
+        }
+        // Also through one copy: `CALL R4; MOVE R2 R4; JUMPIF R2` is the head
+        // of an `x or (..) or nil` value chain (DQR CharacterSwap setTextColor).
+        let mut tested = a;
+        if let Some(&w) = code.get(nx) {
+            if LuauOpcode::from_u8(insn_op(w)) == LuauOpcode::Move && insn_b(w) as usize == a {
+                tested = insn_a(w) as usize;
+                nx += 1;
+            }
+        }
+        if let Some(&w) = code.get(nx) {
+            let nop = LuauOpcode::from_u8(insn_op(w));
+            if crate::analysis::bool_idiom::is_conditional_jump(nop) && insn_a(w) as usize == tested
+            {
+                if env_flag_cached(&COND_CALL_SKIP_ALL, "LUAU_COND_CALL_SKIP_ALL") {
+                    return;
+                }
+                cond_call = true;
+            }
+        }
+    }
+    let limit = match op {
+        LuauOpcode::Call => a.min(regs.len()),
+        LuauOpcode::SetTableKS
+        | LuauOpcode::SetTable
+        | LuauOpcode::SetTableN
+        | LuauOpcode::SetGlobal
+        | LuauOpcode::SetUpval => regs.len(),
+        _ if is_branch => regs.len(),
+        _ => return,
+    };
+    let consumed = |r: usize| match op {
+        LuauOpcode::Call => r >= a,
+        LuauOpcode::SetTable => r == a || r == b || r == c,
+        LuauOpcode::SetTableKS | LuauOpcode::SetTableN => r == a || r == b,
+        // The jump reads its operands but the arm's effect still runs before
+        // any later read, so a branch exempts nothing.
+        _ if is_branch => false,
+        _ => r == a,
+    };
+    let next = pc + if op.has_aux() { 2 } else { 1 };
+    let mut upvals: Option<std::collections::HashSet<String>> = None;
+    // p12_w30: `SETUPVAL U(b)` changes the upvalue itself, so a parked value
+    // that READS it by name (`dt = t - last`, `GETUPVAL R2 U0; SUB R1 R0 R2;
+    // SETUPVAL R0 U0`) is a snapshot that must be bound now. Left parked it was
+    // printed after `last = t` and every use read `t - t` (StealAnEgg
+    // MutationConsumableFeedback runScene). Only the stored upvalue's own name
+    // counts. Switch: LUAU_NO_P12_SETUPVAL_SNAPSHOT.
+    let stored_upval = (op == LuauOpcode::SetUpval
+        && b < proto.num_upvalues as usize
+        && std::env::var_os("LUAU_NO_P12_SETUPVAL_SNAPSHOT").is_none())
+    .then(|| ctx.upval_name(proto, proto_index, b as u8));
+    // Two registers holding the same parked read at the same point (a MOVE
+    // copy) are one snapshot: the second aliases the first's name instead of
+    // reading the table again under a second local.
+    let mut bound: Vec<(String, String)> = Vec::new();
+    // Only values parked inside this range can be bound here: a local
+    // declared in a nested arm is out of scope for the reads after the arm,
+    // so binding an outer value there just prints a dead `local` (1 Nov 2026,
+    // SafeHumanoid `local Parent = self.Parent` inside the error guard).
+    debug_assert_eq!(wcache.from, range_start);
+    let written_here = wcache.written(code, pc, regs.len());
+    for r in 0..limit {
+        if !written_here[r] && std::env::var_os("LUAU_FLUSH_OUTER").is_none() {
+            continue;
+        }
+        if consumed(r) {
+            continue;
+        }
+        if cond_call && reg_read_in(code, range_start, pc, r) {
+            continue;
+        }
+        // Decide on a borrow and clone only a value that is really bound. A
+        // pending table constructor sits in its register across every
+        // SETTABLE that fills it, and cloning it here on each of those (then
+        // dropping it as not `mutable`) was quadratic in the table's size:
+        // a 1,618-entry `tbl.Errors = {...}` took 800 s (2753915549 svc_121).
+        let er = match regs.get(r) {
+            Some(RegVal::Expr(e)) if !matches!(e, Expr::Name(_)) => e,
+            _ => continue,
+        };
+        let is_local =
+            |n: &str| -> bool { (0..regs.len()).any(|x| locals.current_name(x) == Some(n)) };
+        let mutable = reads_mutable_memory(er, &is_local) || {
+            let ups = upvals.get_or_insert_with(|| super::upvalue_names(ctx, proto, proto_index));
+            reads_mutable_memory(er, &|n: &str| ups.contains(n))
+        } || stored_upval
+            .as_deref()
+            .is_some_and(|u| super::expr_references_name(er, u));
+        if std::env::var_os("LUAU_FLUSH_TRACE").is_some() {
+            eprintln!(
+                "FLUSH pc={pc} op={op:?} r={r} mutable={mutable} dead={} e={er:?}",
+                reg_dead_from(code, next, r)
+            );
+        }
+        if !mutable || reg_dead_from(code, next, r) || is_loop_control_reg_at(code, r, pc) {
+            continue;
+        }
+        let e = er.clone();
+        if let Some((_, n)) = bound.iter().find(|(be, _)| *be == format!("{e:?}")) {
+            regs[r] = RegVal::Expr(Expr::Name(n.clone()));
+            continue;
+        }
+        let e_key = format!("{e:?}");
+        let new_name = ctx.reg_name(proto, r as u8, pc);
+        // A parked value written into an upvalue-alias register (the
+        // GETUPVAL copy was overwritten before any SETUPVAL stored it
+        // back) is the copy's own value, not the upvalue's: binding it
+        // under the upvalue's name reassigns the captured variable.
+        // reg_name returns the debug local name, which for these
+        // registers is the same string as the upvalue, so arm the alias
+        // retire here and let classify_write shadow to a fresh name.
+        if std::env::var_os("LUAU_V55_TRACE").is_some() {
+            eprintln!(
+                "FLUSHPICK pc={pc} r={r} e={e:?} alias={:?} stored_back={}",
+                locals.alias_upval_of(r),
+                locals
+                    .alias_upval_of(r)
+                    .map(|(u, _, _)| upval_stored_back(code, pc, r, u))
+                    .unwrap_or(false)
+            );
+        }
+        if let Some((u, alias, _)) = locals.alias_upval_of(r) {
+            if !matches!(&e, Expr::Name(n) if n == &alias) && !upval_stored_back(code, pc, r, u) {
+                let fresh = ctx.name_distinct_from(proto, r as u8, pc, &alias);
+                locals.begin_alias_retire(proto as *const _ as usize, r, alias, fresh);
+            }
+        }
+        let (kind, name) = locals.classify_write(r, &new_name);
+        match kind {
+            WriteKind::FirstDecl | WriteKind::Shadow => {
+                stmts.push(Stat::Local {
+                    names: vec![name.clone()],
+                    values: vec![e],
+                });
+            }
+            WriteKind::Reassign => {
+                stmts.push(Stat::Assign {
+                    targets: vec![Expr::Name(name.clone())],
+                    values: vec![e],
+                });
+            }
+        }
+        bound.push((e_key, name.clone()));
+        regs[r] = RegVal::Expr(Expr::Name(name));
+    }
+}
+
+/// Does some instruction in `[from, to)` read register `r`?
+fn reg_read_in(code: &[u32], from: usize, to: usize, r: usize) -> bool {
+    let mut w = from;
+    while w < to && w < code.len() {
+        if insn_reads_reg(code, w, r) {
+            return true;
+        }
+        w += if LuauOpcode::from_u8(insn_op(code[w])).has_aux() {
+            2
+        } else {
+            1
+        };
+    }
+    false
+}
+
+/// Incremental form of [`regs_written_in`] for one `lift_instruction_range`
+/// call, whose `from` (the range start) never changes while `pc` mostly moves
+/// forward.
+///
+/// Both parked-read flushes asked `regs_written_in(code, start, pc, n)` before
+/// EVERY effect instruction (CALL, table/global/upvalue store), rescanning the
+/// whole `[start, pc)` prefix each time. On a long straight-line region that is
+/// quadratic: a 1 MB chunk (2753915549 00316) spent >20 minutes there.
+///
+/// The cache keeps the same aux-aware walk from `from` and only extends it, so
+/// the answer is the one `regs_written_in` gives: `mask[r]` is true iff some
+/// walk position `< to` writes `r`. A query below the furthest position already
+/// folded in cannot be answered by extension and restarts the walk.
+pub(super) struct RegsWrittenCache {
+    from: usize,
+    /// Next walk position to fold in.
+    next: usize,
+    /// Highest walk position already folded in (None before the first).
+    last: Option<usize>,
+    mask: Vec<bool>,
+}
+
+impl RegsWrittenCache {
+    pub(super) fn new(from: usize) -> Self {
+        Self {
+            from,
+            next: from,
+            last: None,
+            mask: Vec::new(),
+        }
+    }
+
+    /// `regs_written_in(code, self.from, to, n)[r]` for every `r < n`.
+    fn written(&mut self, code: &[u32], to: usize, n: usize) -> &[bool] {
+        if self.last.is_some_and(|l| l >= to) {
+            self.next = self.from;
+            self.last = None;
+            self.mask.iter_mut().for_each(|m| *m = false);
+        }
+        if self.mask.len() < n {
+            self.mask.resize(n, false);
+        }
+        let mut w = self.next;
+        while w < to && w < code.len() {
+            for r in insn_writes_regs(code, w) {
+                if r >= self.mask.len() {
+                    self.mask.resize(r + 1, false);
+                }
+                self.mask[r] = true;
+            }
+            self.last = Some(w);
+            w += if LuauOpcode::from_u8(insn_op(code[w])).has_aux() {
+                2
+            } else {
+                1
+            };
+        }
+        self.next = w;
+        &self.mask[..n]
+    }
+}
+
+/// Which registers some instruction in `[from, to)` writes. A value parked
+/// before `from` belongs to an enclosing scope: binding it inside this range
+/// declares a local the code after the range cannot see.
+#[cfg_attr(not(test), allow(dead_code))]
+fn regs_written_in(code: &[u32], from: usize, to: usize, n: usize) -> Vec<bool> {
+    let mut out = vec![false; n];
+    let mut w = from;
+    while w < to && w < code.len() {
+        for r in insn_writes_regs(code, w) {
+            if r < n {
+                out[r] = true;
+            }
+        }
+        w += if LuauOpcode::from_u8(insn_op(code[w])).has_aux() {
+            2
+        } else {
+            1
+        };
+    }
+    out
+}
+
+/// Is `r` a loop-control register of some numeric or generic `for` in this
+/// proto (`A..A+2` of a FORNPREP/FORNLOOP/FORGPREP*/FORGLOOP)? Those hold the
+/// iterator state, which the loop instruction reads every round: binding one
+/// to a named local inside the body printed `local s = self.panes` and broke
+/// the loop header (1 Nov 2026, condition_prefix test).
+fn is_loop_control_reg(code: &[u32], r: usize) -> bool {
+    let mut w = 0;
+    while w < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        if matches!(
+            op,
+            LuauOpcode::ForNPrep
+                | LuauOpcode::ForNLoop
+                | LuauOpcode::ForGPrep
+                | LuauOpcode::ForGPrepINext
+                | LuauOpcode::ForGPrepNext
+                | LuauOpcode::ForGLoop
+        ) {
+            let a = insn_a(code[w]) as usize;
+            if (a..a + 3).contains(&r) {
+                return true;
+            }
+        }
+        w += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// p9_w24: position-aware [`is_loop_control_reg`] for the flush before an
+/// effect at `pc`. `r` is loop state only for a `for` whose prep-to-end span
+/// holds `pc`, or that is still ahead with nothing writing `r` before its
+/// prep. The whole-proto scan vetoed R19 at pc 1184 of PS99 1166
+/// `updateBreakable` because a later, unrelated `FORGPREP_INEXT R17` owns
+/// R17..R19: the parked `lastHealth - health` stayed lazy past its store.
+/// `LUAU_NO_P9_W24_LOOPCTL_POS=1` restores the whole-proto scan.
+fn is_loop_control_reg_at(code: &[u32], r: usize, pc: usize) -> bool {
+    if std::env::var_os("LUAU_NO_P9_W24_LOOPCTL_POS").is_some() {
+        return is_loop_control_reg(code, r);
+    }
+    let mut w = 0;
+    while w < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[w]));
+        if matches!(
+            op,
+            LuauOpcode::ForNPrep
+                | LuauOpcode::ForGPrep
+                | LuauOpcode::ForGPrepINext
+                | LuauOpcode::ForGPrepNext
+        ) && (insn_a(code[w]) as usize..insn_a(code[w]) as usize + 3).contains(&r)
+        {
+            let end = (w as i64 + insn_d(code[w]) as i64 + 1).max(w as i64) as usize + 2;
+            if pc >= w {
+                if pc <= end {
+                    return true;
+                }
+            } else if !reg_written_in(code, pc + 1, w, r) {
+                return true;
+            }
+        }
+        w += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Does some instruction in `[from, to)` write register `r`?
+fn reg_written_in(code: &[u32], from: usize, to: usize, r: usize) -> bool {
+    let mut w = from;
+    while w < to && w < code.len() {
+        if insn_writes_regs(code, w).contains(&r) {
+            return true;
+        }
+        w += if LuauOpcode::from_u8(insn_op(code[w])).has_aux() {
+            2
+        } else {
+            1
+        };
+    }
+    false
+}
+
+/// Does the forward arm a conditional jump at `pc` skips (plus an else arm
+/// reached by a JUMP at its end) hold a call or a store? A value parked
+/// before such an arm and read after it must be bound BEFORE the branch:
+/// bound inside the arm it became an arm-local the read after the `if` never
+/// saw (`local max5 = now < self.LandAt` in the arm, re-read after it; SAE
+/// PowerUpSystem buildItem, 1 Nov 2026).
+fn branch_arm_has_effect(code: &[u32], pc: usize) -> bool {
+    let op = LuauOpcode::from_u8(insn_op(code[pc]));
+    let next = pc + if op.has_aux() { 2 } else { 1 };
+    let target = pc as i64 + insn_d(code[pc]) as i64 + 1;
+    if target <= next as i64 || target as usize > code.len() {
+        return false;
+    }
+    let mut end = target as usize;
+    if end > next {
+        let last = end - 1;
+        let lop = LuauOpcode::from_u8(insn_op(code[last]));
+        if lop == LuauOpcode::Jump {
+            let t2 = last as i64 + insn_d(code[last]) as i64 + 1;
+            if t2 > end as i64 && (t2 as usize) <= code.len() {
+                end = t2 as usize;
+            }
+        }
+    }
+    let mut w = next;
+    while w < end {
+        let o = LuauOpcode::from_u8(insn_op(code[w]));
+        if matches!(
+            o,
+            LuauOpcode::Call
+                | LuauOpcode::SetTable
+                | LuauOpcode::SetTableKS
+                | LuauOpcode::SetTableN
+                | LuauOpcode::SetGlobal
+                | LuauOpcode::SetUpval
+        ) {
+            return true;
+        }
+        w += if o.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// Before an instruction overwrites a register that holds a named local `n`,
+/// bind every OTHER live parked value that reads `n`. Left parked it was
+/// emitted at its later use, after the write, and so read the NEW value:
+/// `IDIVK R2 R3 60; MOVE R3 R2; JUMPXEQKN R2 1` printed
+/// `max = max // 60; .. max // 60 == 1` (divides twice; StealAnEgg
+/// TreadmillUtil formatDurationProductLabel, 1 Nov 2026).
+#[allow(clippy::too_many_arguments)]
+fn flush_parked_reads_of_overwritten_local(
+    ctx: &mut DecompileContext,
+    proto: &Proto,
+    proto_index: usize,
+    op: LuauOpcode,
+    a: usize,
+    pc: usize,
+    range_start: usize,
+    regs: &mut [RegVal],
+    locals: &mut LocalTracker,
+    stmts: &mut Vec<Stat>,
+    wcache: &mut RegsWrittenCache,
+) {
+    if !(crate::analysis::bool_idiom::writes_reg_a(op) || op == LuauOpcode::Call) {
+        return;
+    }
+    let Some(n) = locals.current_name(a).map(str::to_string) else {
+        return;
+    };
+    if !matches!(regs.get(a), Some(RegVal::Expr(Expr::Name(m))) if *m == n) {
+        return;
+    }
+    // A temp holding an upvalue (GETUPVAL R2 U0 -> `tbl`) is not the
+    // upvalue: overwriting the temp leaves `tbl` untouched, so reads of it
+    // are not stale (1 Nov 2026, channelFor `local v1 = tbl[arg1]` twice).
+    if super::upvalue_names(ctx, proto, proto_index).contains(&n) {
+        return;
+    }
+    // The register must be the local's own home: a temp that holds a copy of
+    // `Offset2` (another register still bound to the same name) or was never
+    // declared is not the local, and overwriting it leaves the local intact
+    // (1 Nov 2026, dispatch_tail `Transparency = Color.Transparency` in the
+    // wrong arm).
+    if !(locals.declared.contains(&a) || locals.is_param(a))
+        || (0..regs.len()).any(|x| x != a && locals.current_name(x) == Some(n.as_str()))
+    {
+        return;
+    }
+    // Only an update that reads the old value (`max = max // 60`) is printed
+    // as a reassignment of the same name. A fresh value in a reused register
+    // (`table.clone` into Preferred's slot) gets a name of its own, so the
+    // old name keeps its value and nothing is stale (1 Nov 2026, BloxFruits
+    // Modification: 18 pending tables split into field stores).
+    let new_value_reads_old = (0..regs.len()).any(|r| {
+        insn_reads_reg(&proto.code, pc, r)
+            && (r == a || matches!(regs.get(r), Some(RegVal::Expr(e)) if super::expr_references_name(e, &n)))
+    });
+    // classify_write always reassigns a parameter and a generic `vN` name
+    // (Spr luvToRgb: `v54 = v67 / ...` while R4 still held `v54` as Y).
+    let will_reassign =
+        locals.is_param(a) || !super::naming::is_semantic_local_name(&n) || new_value_reads_old;
+    if !will_reassign && std::env::var_os("LUAU_STALE_ANY_WRITE").is_none() {
+        return;
+    }
+    let code = &proto.code;
+    let next = pc + if op.has_aux() { 2 } else { 1 };
+    debug_assert_eq!(wcache.from, range_start);
+    let written_here = wcache.written(code, pc, regs.len());
+    for r in 0..regs.len() {
+        if r == a || (op == LuauOpcode::Call && r > a) || !written_here[r] {
+            continue;
+        }
+        let er = match regs.get(r) {
+            // A bare copy of the overwritten local (`MOVE R4 R5` -> `v54`) is
+            // the most direct stale read of all (Spr luvToRgb: Y and X both
+            // printed as `v54`).
+            Some(RegVal::Expr(e)) if !matches!(e, Expr::Name(m) if *m != n) => e,
+            _ => continue,
+        };
+        // Borrowed until it is known to be bound (see the same note in
+        // `flush_parked_reads_before_effect`).
+        if !super::expr_references_name(er, &n)
+            || reg_dead_from(code, next, r)
+            || is_loop_control_reg(code, r)
+        {
+            continue;
+        }
+        let e = er.clone();
+        if std::env::var_os("LUAU_FLUSH_TRACE").is_some() {
+            eprintln!("STALEFLUSH pc={pc} op={op:?} a={a} n={n} r={r} e={e:?}");
+        }
+        let new_name = ctx.reg_name(proto, r as u8, pc);
+        let (kind, name) = locals.classify_write(r, &new_name);
+        match kind {
+            WriteKind::FirstDecl | WriteKind::Shadow => {
+                stmts.push(Stat::Local {
+                    names: vec![name.clone()],
+                    values: vec![e],
+                });
+            }
+            WriteKind::Reassign => {
+                stmts.push(Stat::Assign {
+                    targets: vec![Expr::Name(name.clone())],
+                    values: vec![e],
+                });
+            }
+        }
+        regs[r] = RegVal::Expr(Expr::Name(name));
+    }
+}
+
+pub(super) fn reg_dead_from(code: &[u32], from: usize, reg: usize) -> bool {
+    !reg_live_after_ex(code, from, reg, 0, 0, true)
+}
+
+/// Is `reg` unread from `from` to the END of the function, by position as well
+/// as by flow? A flow walk alone misses reads that only another edge into the
+/// code below reaches (an arm jumping past a merge block that just returns).
+pub(super) fn reg_unread_from_to_end(code: &[u32], from: usize, reg: usize) -> bool {
+    let mut pc = from;
+    while pc < code.len() {
+        if !reg_dead_from(code, pc, reg) {
+            return false;
+        }
+        let op = LuauOpcode::from_u8(insn_op(code[pc]));
+        pc += if op.has_aux() { 2 } else { 1 };
+    }
+    true
+}
+
+/// Is `reg` possibly read at or after `from` before something overwrites it?
+///
+/// Walks the control-flow graph from `from` (both successors of every
+/// conditional branch), deliberately conservative: any mention of `reg` that is
+/// not a plain whole-register definition counts as a read (a CALL/RETURN window
+/// counts), so the answer errs towards "live". Used to keep a fresh local that
+/// would be scoped to an arm or loop body from replacing a value that is
+/// consumed after it.
+fn reg_live_after(code: &[u32], from: usize, reg: usize, start: usize, end: usize) -> bool {
+    reg_live_after_ex(code, from, reg, start, end, false)
+}
+
+/// `reg_live_after` with an optional operand-exact mode: when `exact` is set the
+/// FASTCALL builtin id (A) and the GETTABLEKS/NAMECALL slot hint (C) are not
+/// counted as register reads, and FASTCALL1/2/3 read only their real operands.
+fn reg_live_after_ex(
+    code: &[u32],
+    from: usize,
+    reg: usize,
+    start: usize,
+    end: usize,
+    exact: bool,
+) -> bool {
+    let mut visited = vec![false; code.len()];
+    let mut work = vec![from];
+    while let Some(start) = work.pop() {
+        let mut i = start;
+        while i < code.len() && !visited[i] {
+            visited[i] = true;
+            let insn = code[i];
+            let op = LuauOpcode::from_u8(insn_op(insn));
+            let step = if op.has_aux() { 2 } else { 1 };
+            let (a, b, c) = (
+                insn_a(insn) as usize,
+                insn_b(insn) as usize,
+                insn_c(insn) as usize,
+            );
+            let pure_def_by_a = matches!(
+                op,
+                LuauOpcode::LoadNil
+                    | LuauOpcode::LoadB
+                    | LuauOpcode::LoadN
+                    | LuauOpcode::LoadK
+                    | LuauOpcode::GetUpval
+                    | LuauOpcode::GetGlobal
+                    | LuauOpcode::GetImport
+                    | LuauOpcode::NewClosure
+                    | LuauOpcode::NewTable
+                    | LuauOpcode::DupTable
+            );
+            if a == reg && pure_def_by_a {
+                break;
+            }
+            if op_writes_a(op) && a == reg && b != reg && c != reg && op != LuauOpcode::Call {
+                break;
+            }
+            // NAMECALL also defines A+1 (the self copy) from B.
+            if exact && op == LuauOpcode::NameCall && a + 1 == reg && b != reg {
+                break;
+            }
+            let in_range = i >= start && i < end;
+            match op {
+                LuauOpcode::FastCall
+                | LuauOpcode::FastCall1
+                | LuauOpcode::FastCall2
+                | LuauOpcode::FastCall2K
+                | LuauOpcode::FastCall3
+                    if exact =>
+                {
+                    let aux = code.get(i + 1).copied().unwrap_or(0) as usize;
+                    let reads = match op {
+                        LuauOpcode::FastCall => false,
+                        LuauOpcode::FastCall1 | LuauOpcode::FastCall2K => b == reg,
+                        LuauOpcode::FastCall2 => b == reg || (aux & 0xff) == reg,
+                        _ => b == reg || (aux & 0xff) == reg || ((aux >> 8) & 0xff) == reg,
+                    };
+                    if !in_range && reads {
+                        return true;
+                    }
+                }
+                LuauOpcode::SetTableKS if exact => {
+                    // C is the slot hint, not a register.
+                    if !in_range && (a == reg || b == reg) {
+                        return true;
+                    }
+                }
+                LuauOpcode::GetTableKS | LuauOpcode::NameCall if exact => {
+                    if !in_range && b == reg {
+                        return true;
+                    }
+                }
+                // B/C of these are an upvalue index or an immediate, never a
+                // register: counting them as reads made a dead scratch register
+                // look live whenever it shared a number with an upvalue slot.
+                LuauOpcode::GetUpval
+                | LuauOpcode::LoadN
+                | LuauOpcode::LoadK
+                | LuauOpcode::LoadB
+                | LuauOpcode::LoadNil
+                | LuauOpcode::GetImport
+                    if exact => {}
+                // p11_w27: NEWCLOSURE's B is a child-proto index and DUPCLOSURE's
+                // D a constant index; neither names a register. `NEWCLOSURE R12
+                // P6` made R6 look live after an arm, which vetoed the dead-park
+                // clear and left a dead `local inputs5` aliasing every arm write
+                // (PS99 svc_17_00180 openQuickPanel: `inputs5("TextLabel")`, the
+                // Instance.new result dropped).
+                LuauOpcode::NewClosure | LuauOpcode::DupClosure
+                    if exact && p11_w27_closure_liveness_enabled() => {}
+                // SETLIST reads the table (A) and the value window B..B+C-2
+                // (C == 0: up to the stack top); CONCAT reads B..=C.
+                LuauOpcode::SetList if exact => {
+                    if !in_range && (a == reg || (reg >= b && (c == 0 || reg + 1 < b + c))) {
+                        return true;
+                    }
+                }
+                // Loop prep/step ops read the three consecutive control registers.
+                LuauOpcode::ForNPrep
+                | LuauOpcode::ForNLoop
+                | LuauOpcode::ForGPrep
+                | LuauOpcode::ForGPrepINext
+                | LuauOpcode::ForGPrepNext
+                | LuauOpcode::ForGLoop
+                    if exact =>
+                {
+                    // A..A+2 (limit/step/index, or generator/state/control).
+                    // A+3 is not read: for FORGLOOP it is the first loop
+                    // variable it WRITES. Counting it kept a dead body temp
+                    // live (`local status = arg1[i].status`, 1 Nov 2026).
+                    let top = if std::env::var_os("LUAU_OLD_LOOP_LIVENESS").is_some() {
+                        a + 3
+                    } else {
+                        a + 2
+                    };
+                    if !in_range && reg >= a && reg <= top {
+                        return true;
+                    }
+                }
+                LuauOpcode::Concat if exact => {
+                    if !in_range && (reg >= b && reg <= c) {
+                        return true;
+                    }
+                }
+                LuauOpcode::SetUpval if exact => {
+                    if !in_range && a == reg {
+                        return true;
+                    }
+                }
+                LuauOpcode::Call => {
+                    // Reads the function (A) and its arguments A+1..A+B-1; B == 0
+                    // means every register above A up to the stack top.
+                    if !in_range && reg >= a && (b == 0 || reg < a + b) {
+                        return true;
+                    }
+                }
+                LuauOpcode::Return => {
+                    // Returns A..A+B-2; B == 0 means up to the stack top.
+                    if !in_range && reg >= a && (b == 0 || (b >= 2 && reg < a + b - 1)) {
+                        return true;
+                    }
+                }
+                _ => {
+                    if !in_range && (a == reg || b == reg || c == reg) {
+                        return true;
+                    }
+                    // The compare-and-jump family keeps its second operand
+                    // register in the AUX word.
+                    if exact
+                        && !in_range
+                        && matches!(
+                            op,
+                            LuauOpcode::JumpIfEq
+                                | LuauOpcode::JumpIfLE
+                                | LuauOpcode::JumpIfLT
+                                | LuauOpcode::JumpIfNotEq
+                                | LuauOpcode::JumpIfNotLE
+                                | LuauOpcode::JumpIfNotLT
+                        )
+                        && (code.get(i + 1).copied().unwrap_or(0) as usize & 0xff) == reg
+                    {
+                        return true;
+                    }
+                }
+            }
+            if op == LuauOpcode::Return {
+                break;
+            }
+            if is_control_flow_op(op) {
+                let target = match op {
+                    LuauOpcode::JumpX => i as i64 + insn_e(insn) as i64 + 1,
+                    _ => i as i64 + insn_d(insn) as i64 + 1,
+                };
+                if target >= 0 && (target as usize) < code.len() {
+                    work.push(target as usize);
+                }
+                if matches!(
+                    op,
+                    LuauOpcode::Jump | LuauOpcode::JumpBack | LuauOpcode::JumpX
+                ) {
+                    break;
+                }
+            }
+            i += step;
+        }
+    }
+    false
+}
+
+/// True when the GETUPVAL at `loaded_at` is on the straight-line path to `pc`:
+/// no forward unconditional JUMP between them skips over `pc`. A JUMP that
+/// does means `pc` sits in a sibling arm that the load never ran in.
+fn alias_reaches(code: &[u32], loaded_at: usize, pc: usize) -> bool {
+    let mut i = loaded_at;
+    while i < pc && i < code.len() {
+        let op = LuauOpcode::from_u8(insn_op(code[i]));
+        let target = match op {
+            LuauOpcode::Jump => i as i64 + insn_d(code[i]) as i64 + 1,
+            LuauOpcode::JumpX => i as i64 + insn_e(code[i]) as i64 + 1,
+            _ => 0,
+        };
+        if target > pc as i64 {
+            return false;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    true
+}
+
+/// True when the first instruction after `pc` that reads `reg` writes a
+/// PARAMETER register (other than `reg`). Branch-arm writes to parameters are
+/// a known-fragile lifter path (the consumer's write can be lost at the join),
+/// so a retired temporary feeding one would surface as a discarded arm local.
+fn consumer_writes_param(code: &[u32], pc: usize, reg: usize, num_params: usize) -> bool {
+    let first = LuauOpcode::from_u8(insn_op(code[pc]));
+    let mut i = pc + if first.has_aux() { 2 } else { 1 };
+    while i < code.len() {
+        let insn = code[i];
+        let op = LuauOpcode::from_u8(insn_op(insn));
+        let (a, b, c) = (
+            insn_a(insn) as usize,
+            insn_b(insn) as usize,
+            insn_c(insn) as usize,
+        );
+        let c_is_reg = matches!(
+            op,
+            LuauOpcode::Add
+                | LuauOpcode::Sub
+                | LuauOpcode::Mul
+                | LuauOpcode::Div
+                | LuauOpcode::Mod
+                | LuauOpcode::Pow
+                | LuauOpcode::And
+                | LuauOpcode::Or
+                | LuauOpcode::GetTable
+                | LuauOpcode::Concat
+        );
+        let reads = op_writes_a(op) && (b == reg || (c_is_reg && c == reg));
+        if reads {
+            return a != reg && a < num_params;
+        }
+        if op_writes_a(op) && a == reg {
+            return false;
+        }
+        i += if op.has_aux() { 2 } else { 1 };
+    }
+    false
+}
+
+/// A generic-for whose FORGPREP sits at `pc` and whose whole extent (back edge
+/// and its AUX word) lies inside the flat span ending at `end`, structured on
+/// the spot. Only reached when no handed-in region claimed the pair.
+fn unclaimed_generic_for_region(
+    proto: &crate::parser::types::Proto,
+    pc: usize,
+    end: usize,
+) -> Option<crate::analysis::structuring::Region> {
+    use crate::analysis::structuring::{structure_numeric_for_body, Region};
+    let code = &proto.code;
+    let target = pc as i64 + insn_d(*code.get(pc)?) as i64 + 1;
+    if target <= pc as i64 {
+        return None;
+    }
+    let loop_pc = target as usize;
+    let loop_op = LuauOpcode::from_u8(insn_op(*code.get(loop_pc)?));
+    let is_inext_loop = loop_op == LuauOpcode::Deprecated61;
+    if loop_op != LuauOpcode::ForGLoop && !is_inext_loop {
+        return None;
+    }
+    if loop_pc + if is_inext_loop { 1 } else { 2 } > end {
+        return None;
+    }
+    let cfg = crate::analysis::cfg::ControlFlowGraph::build(proto);
+    let headers: std::collections::BTreeSet<usize> =
+        cfg.find_loops().iter().map(|l| l.header).collect();
+    let body = structure_numeric_for_body(code, pc + 1, loop_pc, &cfg, &headers);
+    Some(Region::GenericFor {
+        prep_pc: pc,
+        loop_pc,
+        body_start: pc + 1,
+        body_end: loop_pc,
+        body,
+    })
+}
+
+/// A numeric for whose FORNPREP sits at `pc` and whose FORNLOOP lies inside
+/// the flat span ending at `end`, structured on the spot. Only reached when no
+/// handed-in region claimed the pair.
+fn unclaimed_numeric_for_region(
+    proto: &crate::parser::types::Proto,
+    pc: usize,
+    end: usize,
+) -> Option<crate::analysis::structuring::Region> {
+    use crate::analysis::structuring::{structure_numeric_for_body, Region};
+    let code = &proto.code;
+    let loop_pc = crate::analysis::structuring::fornprep_loop_pc(code, pc)?;
+    if loop_pc + 1 > end {
+        return None;
+    }
+    let cfg = crate::analysis::cfg::ControlFlowGraph::build(proto);
+    let headers: std::collections::BTreeSet<usize> =
+        cfg.find_loops().iter().map(|l| l.header).collect();
+    let body = structure_numeric_for_body(code, pc + 1, loop_pc, &cfg, &headers);
+    Some(Region::NumericFor {
+        prep_pc: pc,
+        loop_pc,
+        body_start: pc + 1,
+        body_end: loop_pc,
+        body,
+    })
+}
+
+/// The structured for-region whose prep sits at `pc` and whose back edge lies
+/// inside the flat span ending at `end`, if the caller registered one.
+fn flat_for_region_at(
+    ctx: &DecompileContext,
+    pc: usize,
+    end: usize,
+) -> Option<crate::analysis::structuring::Region> {
+    use crate::analysis::structuring::Region;
+    ctx.flat_for_regions
+        .iter()
+        .find(|r| match r {
+            Region::NumericFor {
+                prep_pc, loop_pc, ..
+            }
+            | Region::GenericFor {
+                prep_pc, loop_pc, ..
+            } => *prep_pc == pc && *loop_pc < end,
+            _ => false,
+        })
+        .cloned()
 }

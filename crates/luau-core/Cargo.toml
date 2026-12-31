@@ -4,6 +4,9 @@ description = "Core Luau bytecode parser, disassembler, and decompiler library"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [lib]
 # Doc comments in this crate carry illustrative disassembly and pseudo-code, not

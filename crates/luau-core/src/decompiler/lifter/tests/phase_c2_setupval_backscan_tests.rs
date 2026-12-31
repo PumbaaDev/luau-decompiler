@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C2 pass #1 — SETUPVAL upval backscan tests.
 //!
 //! These tests drive the full lifter end-to-end so that the SETUPVAL
@@ -23,15 +26,15 @@ use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, Proto};
 
 // Canonical Luau v6 opcode bytes (identity opmap, matching Chunk.version = 6).
-const OP_LOADN: u8     = 4;
-const OP_LOADK: u8     = 5;
-const OP_MOVE: u8      = 6;
-const OP_GETUPVAL: u8  = 9;
-const OP_SETUPVAL: u8  = 10;
+const OP_LOADN: u8 = 4;
+const OP_LOADK: u8 = 5;
+const OP_MOVE: u8 = 6;
+const OP_GETUPVAL: u8 = 9;
+const OP_SETUPVAL: u8 = 10;
 const OP_GETIMPORT: u8 = 12;
 const OP_NEWCLOSURE: u8 = 19;
-const OP_RETURN: u8    = 22;
-const OP_CAPTURE: u8   = 70;
+const OP_RETURN: u8 = 22;
+const OP_CAPTURE: u8 = 70;
 
 fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
     let du = d as u16 as u32;
@@ -45,9 +48,15 @@ fn insn_abc(op: u8, a: u8, b: u8, c: u8) -> u32 {
 fn pack_import(ids: &[u32]) -> u32 {
     let count = (ids.len() as u32) & 0x3;
     let mut v = count << 30;
-    if !ids.is_empty()   { v |= (ids[0] & 0x3FF) << 20; }
-    if ids.len() >= 2    { v |= (ids[1] & 0x3FF) << 10; }
-    if ids.len() >= 3    { v |=  ids[2] & 0x3FF;        }
+    if !ids.is_empty() {
+        v |= (ids[0] & 0x3FF) << 20;
+    }
+    if ids.len() >= 2 {
+        v |= (ids[1] & 0x3FF) << 10;
+    }
+    if ids.len() >= 3 {
+        v |= ids[2] & 0x3FF;
+    }
     v
 }
 
@@ -133,7 +142,10 @@ fn c2_single_setupval_names_the_upvalue() {
         .get(&0)
         .cloned()
         .unwrap_or_default();
-    assert!(!names.is_empty(), "expected inferred_upvalue_names entry for proto 0");
+    assert!(
+        !names.is_empty(),
+        "expected inferred_upvalue_names entry for proto 0"
+    );
     assert_eq!(
         names[0], "MyConfig",
         "SETUPVAL R0,U0 with R0 holding Name(\"MyConfig\") must install MyConfig on upval slot 0 (got {:?})",
@@ -279,7 +291,10 @@ fn c2_setupval_first_name_wins_on_collision() {
         .get(&0)
         .cloned()
         .unwrap_or_default();
-    assert!(!names.is_empty(), "expected inferred_upvalue_names entry for proto 0");
+    assert!(
+        !names.is_empty(),
+        "expected inferred_upvalue_names entry for proto 0"
+    );
     assert_eq!(
         names[0], "FirstName",
         "first SETUPVAL must win on collision (got {:?})",
@@ -291,6 +306,4 @@ fn c2_setupval_first_name_wins_on_collision() {
 // above is consumed by every test, but they're grouped together for
 // documentation.
 #[allow(dead_code)]
-const _UNUSED_WARN_SILENCER: [u8; 4] = [
-    OP_LOADN, OP_LOADK, OP_MOVE, OP_GETUPVAL,
-];
+const _UNUSED_WARN_SILENCER: [u8; 4] = [OP_LOADN, OP_LOADK, OP_MOVE, OP_GETUPVAL];

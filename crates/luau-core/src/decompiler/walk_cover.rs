@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Which instructions did the walk actually EXECUTE, per proto?
 //!
 //! Rotations 87 and 88 were both the same fault - a span whose walk stops at a
@@ -49,7 +52,7 @@ pub fn report(proto: &str, line_defined: u32, code: &[u32]) {
     // not code.len(): an instruction carrying an AUX word occupies two slots but
     // is one step, so raw slot count makes every AUX-heavy proto look
     // half-walked. The first cut of this instrument did exactly that and
-    // flagged ten healthy protos in a corpus module as shortfalls.
+    // flagged ten healthy protos in 277_DragManager as shortfalls.
     let mut steps = 0usize;
     let mut pc = 0usize;
     while pc < code.len() {

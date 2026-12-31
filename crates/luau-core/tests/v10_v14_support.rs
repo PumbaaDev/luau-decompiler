@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Regression lock for v10-v14 bytecode container support (added 2026-09-21).
 //!
 //! The parser implements the Luau v10-v14 proto container (self-framing v12
@@ -45,11 +48,15 @@ fn v12_default_rejects_optin_parses_to_eof() {
     //    parse-to-EOF lock. Assert structural sanity too.
     std::env::set_var("LUAU_ALLOW_V10PLUS", "1");
 
-    let chunk = luau_core::parser::parse(&callheavy)
-        .expect("feedback-off v12 must parse when opted in");
+    let chunk =
+        luau_core::parser::parse(&callheavy).expect("feedback-off v12 must parse when opted in");
     assert_eq!(chunk.version, 12);
     // callheavy.luau => main + `work` function => at least 2 protos.
-    assert!(chunk.protos.len() >= 2, "expected >=2 protos, got {}", chunk.protos.len());
+    assert!(
+        chunk.protos.len() >= 2,
+        "expected >=2 protos, got {}",
+        chunk.protos.len()
+    );
     assert!(
         (chunk.main_proto as usize) < chunk.protos.len(),
         "main proto index {} out of range (protos={})",
@@ -57,7 +64,8 @@ fn v12_default_rejects_optin_parses_to_eof() {
         chunk.protos.len()
     );
 
-    let loop_chunk = luau_core::parser::parse(&loopf).expect("v12 loop chunk must parse when opted in");
+    let loop_chunk =
+        luau_core::parser::parse(&loopf).expect("v12 loop chunk must parse when opted in");
     assert_eq!(loop_chunk.version, 12);
     assert!(!loop_chunk.protos.is_empty());
     assert!((loop_chunk.main_proto as usize) < loop_chunk.protos.len());
@@ -69,7 +77,8 @@ fn v12_default_rejects_optin_parses_to_eof() {
     //    proto's code (the feedback aux becomes a NOP, opcode 0).
     let fbon = fixture("callheavy_v12_fbon.luac");
     assert_eq!(fbon[0], 0x0c, "fixture must be bytecode version 12");
-    let fbon_chunk = luau_core::parser::parse(&fbon).expect("feedback-on v12 must parse when opted in");
+    let fbon_chunk =
+        luau_core::parser::parse(&fbon).expect("feedback-on v12 must parse when opted in");
     assert_eq!(fbon_chunk.version, 12);
     let leftover_callfb: usize = fbon_chunk
         .protos
@@ -88,7 +97,10 @@ fn v12_default_rejects_optin_parses_to_eof() {
         .flat_map(|p| p.code.iter())
         .filter(|w| (*w & 0xFF) as u8 == 21)
         .count();
-    assert!(call_count > 0, "expected normalised CALL instructions, found none");
+    assert!(
+        call_count > 0,
+        "expected normalised CALL instructions, found none"
+    );
 
     std::env::remove_var("LUAU_ALLOW_V10PLUS");
 }

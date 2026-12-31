@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! SETTABLEKS must be DETECTED in every chunk that actually contains it.
 //!
 //! ── WHAT THIS PROTECTS ──────────────────────────────────────────────────
@@ -115,8 +118,12 @@ fn read_corpus(dir: &std::path::Path) -> Vec<Reading> {
     paths.sort();
 
     for path in paths {
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let Ok(chunk) = luau_core::parser::parse(&bytes) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(chunk) = luau_core::parser::parse(&bytes) else {
+            continue;
+        };
         // Canonical (unshuffled) bytecode has no shuffle to detect; it is not
         // evidence about this defect either way.
         if !OpcodeMap::needs_remapping(&chunk) {
@@ -232,7 +239,9 @@ fn settableks_is_detected_wherever_its_byte_occurs() {
     // …and was the byte that really holds NAMECALL left unmapped there?
     let mut namecall_present_but_unmapped = 0usize;
     for r in &failures {
-        *thief.entry(opname(r.pre[subject_byte as usize])).or_insert(0) += 1;
+        *thief
+            .entry(opname(r.pre[subject_byte as usize]))
+            .or_insert(0) += 1;
         let namecall_byte = r
             .pre
             .iter()
@@ -278,7 +287,12 @@ fn settableks_is_detected_wherever_its_byte_occurs() {
         eprintln!();
         eprintln!("  FIRST 10 FAILING CHUNKS:");
         for r in failures.iter().take(10) {
-            eprintln!("    {}  (0x{:02X} -> {})", r.name, subject_byte, opname(r.pre[subject_byte as usize]));
+            eprintln!(
+                "    {}  (0x{:02X} -> {})",
+                r.name,
+                subject_byte,
+                opname(r.pre[subject_byte as usize])
+            );
         }
     }
     eprintln!("================================================================");

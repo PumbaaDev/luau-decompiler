@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Structural probe settling `docs/MERGE_REGS_SCOPE_RISK.md`.
 //!
 //! The claim under test: `c77dcd1` made `merge_regs` keep a register's
@@ -46,10 +49,7 @@ fn make_child_proto(debug_name: &str, returns: i16) -> Proto {
         is_vararg: false,
         flags: 0,
         typeinfo: None,
-        code: vec![
-            insn_ad(OP_LOADN, 0, returns),
-            insn_abc(OP_RETURN, 0, 2, 0),
-        ],
+        code: vec![insn_ad(OP_LOADN, 0, returns), insn_abc(OP_RETURN, 0, 2, 0)],
         constants: Vec::new(),
         child_protos: Vec::new(),
         line_defined: 1,
@@ -86,10 +86,30 @@ fn build_diamond_chunk() -> Chunk {
     ];
     let debug_info = DebugInfo {
         locals: vec![
-            LocalVar { name: "alpha".to_string(), start_pc: 0, end_pc: 2, reg: 1 },
-            LocalVar { name: "beta".to_string(), start_pc: 2, end_pc: 4, reg: 1 },
-            LocalVar { name: "gamma".to_string(), start_pc: 4, end_pc: 5, reg: 1 },
-            LocalVar { name: "cond".to_string(), start_pc: 0, end_pc: 6, reg: 0 },
+            LocalVar {
+                name: "alpha".to_string(),
+                start_pc: 0,
+                end_pc: 2,
+                reg: 1,
+            },
+            LocalVar {
+                name: "beta".to_string(),
+                start_pc: 2,
+                end_pc: 4,
+                reg: 1,
+            },
+            LocalVar {
+                name: "gamma".to_string(),
+                start_pc: 4,
+                end_pc: 5,
+                reg: 1,
+            },
+            LocalVar {
+                name: "cond".to_string(),
+                start_pc: 0,
+                end_pc: 6,
+                reg: 0,
+            },
         ],
         upvalue_names: Vec::new(),
     };
@@ -207,10 +227,30 @@ fn probe_shadow_diff_names_call_after_merge_structure() {
     ];
     let debug_info = DebugInfo {
         locals: vec![
-            LocalVar { name: "alpha".to_string(), start_pc: 0, end_pc: 2, reg: 1 },
-            LocalVar { name: "beta".to_string(), start_pc: 2, end_pc: 4, reg: 1 },
-            LocalVar { name: "gamma".to_string(), start_pc: 4, end_pc: 8, reg: 1 },
-            LocalVar { name: "cond".to_string(), start_pc: 0, end_pc: 8, reg: 0 },
+            LocalVar {
+                name: "alpha".to_string(),
+                start_pc: 0,
+                end_pc: 2,
+                reg: 1,
+            },
+            LocalVar {
+                name: "beta".to_string(),
+                start_pc: 2,
+                end_pc: 4,
+                reg: 1,
+            },
+            LocalVar {
+                name: "gamma".to_string(),
+                start_pc: 4,
+                end_pc: 8,
+                reg: 1,
+            },
+            LocalVar {
+                name: "cond".to_string(),
+                start_pc: 0,
+                end_pc: 8,
+                reg: 0,
+            },
         ],
         upvalue_names: Vec::new(),
     };
@@ -243,12 +283,15 @@ fn probe_shadow_diff_names_call_after_merge_structure() {
 
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
-    eprintln!("=== emitted source (call variant) ===\n{}\n=====================================", out);
+    eprintln!(
+        "=== emitted source (call variant) ===\n{}\n=====================================",
+        out
+    );
 
     for name in ["gamma", "beta"] {
-        let used_at_top = out
-            .lines()
-            .any(|l| !l.starts_with(char::is_whitespace) && !l.contains("local") && l.contains(name));
+        let used_at_top = out.lines().any(|l| {
+            !l.starts_with(char::is_whitespace) && !l.contains("local") && l.contains(name)
+        });
         if used_at_top {
             assert!(
                 has_top_level_decl(&out, name),
@@ -282,9 +325,24 @@ fn probe_single_arm_shadow_keeps_prebranch_name() {
     ];
     let debug_info = DebugInfo {
         locals: vec![
-            LocalVar { name: "alpha".to_string(), start_pc: 0, end_pc: 2, reg: 1 },
-            LocalVar { name: "beta".to_string(), start_pc: 2, end_pc: 4, reg: 1 },
-            LocalVar { name: "cond".to_string(), start_pc: 0, end_pc: 4, reg: 0 },
+            LocalVar {
+                name: "alpha".to_string(),
+                start_pc: 0,
+                end_pc: 2,
+                reg: 1,
+            },
+            LocalVar {
+                name: "beta".to_string(),
+                start_pc: 2,
+                end_pc: 4,
+                reg: 1,
+            },
+            LocalVar {
+                name: "cond".to_string(),
+                start_pc: 0,
+                end_pc: 4,
+                reg: 0,
+            },
         ],
         upvalue_names: Vec::new(),
     };
@@ -316,7 +374,10 @@ fn probe_single_arm_shadow_keeps_prebranch_name() {
 
     let mut ctx = DecompileContext::new(&chunk);
     let out = decompile_proto(&mut ctx, &chunk.protos[0], 0, 0);
-    eprintln!("=== emitted source (single-arm) ===\n{}\n===================================", out);
+    eprintln!(
+        "=== emitted source (single-arm) ===\n{}\n===================================",
+        out
+    );
 
     // Whatever name the post-merge read uses, its declaration must be at
     // top level. (With the pre-branch-match rule the survivor is "alpha",

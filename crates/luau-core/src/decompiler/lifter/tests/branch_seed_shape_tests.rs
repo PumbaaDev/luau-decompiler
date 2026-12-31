@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Pre-branch seed SHAPE must not decide register identity at a branch.
 //!
 //! `premateralize_branch_escapes_spans` threads ONE identity through a branch
@@ -8,8 +11,8 @@
 //! binding at the join exactly the way the literal shape used to (26f939b):
 //! the post-merge read minted `v2`, free_var_decls hoisted `local v2`, and the
 //! checker flagged declared_never_assigned. Census exhibits, both traced to
-//! bytecode: a corpus module `Description` (R2 = self.Amount) and
-//! another corpus module `Description` (R2 = self.Amount .. " Pair").
+//! bytecode: 110_Collect_Tokens `Description` (R2 = self.Amount) and
+//! 148_Match_Pairs `Description` (R2 = self.Amount .. " Pair").
 //!
 //! The fix widens the gate from literal-only to ANY parked pure expression,
 //! materialized from the pre-branch value exactly like a literal and then
@@ -20,8 +23,8 @@
 //! already a declared local (`local X = f()`) rebound inside an arm. Pinning
 //! that already-declared name across the arm ranges bought +4 clean per corpus
 //! but threaded the name over reused compare/scratch operands and orphaned a
-//! later reader in TWO previously-clean files (one corpus module — clean bytecode —
-//! and another corpus module). It is a genuine residual, but pin-only threading is
+//! later reader in TWO previously-clean files (476_BadgeMenu — clean bytecode —
+//! and 111_Mechsquitos). It is a genuine residual, but pin-only threading is
 //! the wrong cure; excluded until a pass can tell a carried identity from a
 //! repurposed register.
 
@@ -93,7 +96,9 @@ fn vn_idents(out: &str) -> Vec<String> {
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if j > i + 1 && (j == bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'_')) {
+            if j > i + 1
+                && (j == bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'_'))
+            {
                 found.insert(out[i..j].to_string());
             }
             i = j;
@@ -258,7 +263,9 @@ fn final_call_arg(out: &str) -> String {
 /// `X ..= ...` — without a `local` prefix?
 fn has_reassignment_line(out: &str, id: &str) -> bool {
     out.lines().map(|l| l.trim()).any(|l| {
-        let Some(rest) = l.strip_prefix(id) else { return false };
+        let Some(rest) = l.strip_prefix(id) else {
+            return false;
+        };
         let rest = rest.trim_start();
         (rest.starts_with('=') && !rest.starts_with("=="))
             || ["+=", "-=", "*=", "/=", "..=", "%=", "^="]
@@ -267,7 +274,7 @@ fn has_reassignment_line(out: &str, id: &str) -> bool {
     })
 }
 
-/// A corpus module `Description`, minimized: a parked pure BinOp seed with a
+/// 148_Match_Pairs `Description`, minimized: a parked pure BinOp seed with a
 /// SELF-REFERENCING arm write under a lone guard.
 ///
 /// ```text
@@ -282,7 +289,7 @@ fn has_reassignment_line(out: &str, id: &str) -> bool {
 ///
 /// Pre-fix the arm write materialized as a FRESH local inside the arm and the
 /// join re-read the stale parked `a + b`: the consumer inlined the pre-branch
-/// value and the arm effect vanished (the corpus module's `v2` was the region-path twin).
+/// value and the arm effect vanished (148's `v2` was the region-path twin).
 #[test]
 fn complex_parked_selfref_arm_reaches_the_join() {
     let code = vec![
@@ -311,4 +318,3 @@ fn complex_parked_selfref_arm_reaches_the_join() {
     );
     assert_all_reads_bound(&out);
 }
-

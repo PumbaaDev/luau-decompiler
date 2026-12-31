@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Ground-truth opcode mappings supplied by the an executor probe script.
 //!
 //! The an executor executor can call `lift_closure(loadstring(known_source))` to
@@ -42,8 +45,12 @@ pub fn parse_ground_truth_json(json: &str) -> Option<[u8; 256]> {
 
     let mut map = [255u8; 256];
     for (k, v) in map_entries {
-        let Some(byte) = parse_hex_byte(&k) else { continue };
-        let Some(canon) = opcode_name_to_byte(&v) else { continue };
+        let Some(byte) = parse_hex_byte(&k) else {
+            continue;
+        };
+        let Some(canon) = opcode_name_to_byte(&v) else {
+            continue;
+        };
         map[byte as usize] = canon;
     }
     Some(map)

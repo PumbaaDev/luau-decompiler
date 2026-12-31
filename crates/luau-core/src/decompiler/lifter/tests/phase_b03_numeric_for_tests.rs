@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -24,13 +27,13 @@ use crate::decompiler::{decompile_proto, DecompileContext};
 use crate::parser::types::{Chunk, Constant, DebugInfo, LocalVar, Proto};
 
 // Standard (non-shuffled) Luau opcode bytes.
-const OP_LOADN: u8     = 4;
-const OP_MOVE: u8      = 6;
-const OP_ADD: u8       = 33;
-const OP_MUL: u8       = 35;
-const OP_RETURN: u8    = 22;
-const OP_FORNPREP: u8  = 56;
-const OP_FORNLOOP: u8  = 57;
+const OP_LOADN: u8 = 4;
+const OP_MOVE: u8 = 6;
+const OP_ADD: u8 = 33;
+const OP_MUL: u8 = 35;
+const OP_RETURN: u8 = 22;
+const OP_FORNPREP: u8 = 56;
+const OP_FORNLOOP: u8 = 57;
 
 fn insn_ad(op: u8, a: u8, d: i16) -> u32 {
     let du = d as u16 as u32;
@@ -51,12 +54,7 @@ fn make_chunk(proto: Proto) -> Chunk {
     }
 }
 
-fn make_proto(
-    code: Vec<u32>,
-    num_params: u8,
-    max_stack: u8,
-    name: &str,
-) -> Proto {
+fn make_proto(code: Vec<u32>, num_params: u8, max_stack: u8, name: &str) -> Proto {
     Proto {
         max_stack_size: max_stack,
         num_params,
@@ -105,7 +103,12 @@ fn count_numeric_fors(stmts: &[Stat]) -> usize {
             | Stat::While { body, .. }
             | Stat::Repeat { body, .. }
             | Stat::DoBlock { body } => n += count_numeric_fors(body),
-            Stat::If { then_body, elseif_clauses, else_body, .. } => {
+            Stat::If {
+                then_body,
+                elseif_clauses,
+                else_body,
+                ..
+            } => {
                 n += count_numeric_fors(then_body);
                 for (_, body) in elseif_clauses {
                     n += count_numeric_fors(body);
@@ -136,14 +139,14 @@ fn count_numeric_fors(stmts: &[Stat]) -> usize {
 ///   R1 = sum, R2 = limit (from n), R3 = step (1), R4 = i (start 1)
 fn build_numeric_for_simple() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN, 1, 0),          // 0: LOADN R1, 0       (sum = 0)
-        insn_ad(OP_LOADN, 4, 1),          // 1: LOADN R4, 1       (i = 1, at A+2)
-        insn_abc(OP_MOVE, 2, 0, 0),       // 2: MOVE  R2, R0      (limit = n, at A)
-        insn_ad(OP_LOADN, 3, 1),          // 3: LOADN R3, 1       (step = 1, at A+1)
-        insn_ad(OP_FORNPREP, 2, 2),       // 4: FORNPREP A=2 D=+2 (loop_pc = 4+2 = 6)
-        insn_abc(OP_ADD, 1, 1, 4),        // 5: ADD   R1, R1, R4  (sum += i)
-        insn_ad(OP_FORNLOOP, 2, -2),      // 6: FORNLOOP A=2 D=-2 (back to body at 5)
-        insn_abc(OP_RETURN, 1, 2, 0),     // 7: RETURN R1..R1
+        insn_ad(OP_LOADN, 1, 0),      // 0: LOADN R1, 0       (sum = 0)
+        insn_ad(OP_LOADN, 4, 1),      // 1: LOADN R4, 1       (i = 1, at A+2)
+        insn_abc(OP_MOVE, 2, 0, 0),   // 2: MOVE  R2, R0      (limit = n, at A)
+        insn_ad(OP_LOADN, 3, 1),      // 3: LOADN R3, 1       (step = 1, at A+1)
+        insn_ad(OP_FORNPREP, 2, 2),   // 4: FORNPREP A=2 D=+2 (loop_pc = 4+2 = 6)
+        insn_abc(OP_ADD, 1, 1, 4),    // 5: ADD   R1, R1, R4  (sum += i)
+        insn_ad(OP_FORNLOOP, 2, -2),  // 6: FORNLOOP A=2 D=-2 (back to body at 5)
+        insn_abc(OP_RETURN, 1, 2, 0), // 7: RETURN R1..R1
     ];
     make_chunk(make_proto(code, 1, 5, "numeric_for_simple"))
 }
@@ -219,7 +222,10 @@ fn numeric_for_simple_loop_variable_named_i_from_a_plus_2() {
     // Accept "for i" or "for i2" etc. (scoped-name suffixes are ok).
     let matches_i = source.split("for ").skip(1).any(|rest| {
         rest.starts_with('i')
-            && rest.chars().nth(1).map_or(true, |c| !c.is_ascii_alphabetic() || c == '=' || c == ' ')
+            && rest
+                .chars()
+                .nth(1)
+                .map_or(true, |c| !c.is_ascii_alphabetic() || c == '=' || c == ' ')
     });
     assert!(
         matches_i,
@@ -271,22 +277,22 @@ fn numeric_for_simple_emits_exactly_one_for_loop() {
 fn build_nested_for() -> Chunk {
     let code = vec![
         // Outer for-loop setup (matches Proto 11 exactly)
-        insn_ad(OP_LOADN, 1, 0),          // 0:  LOADN R1, 0   (sum = 0)
-        insn_ad(OP_LOADN, 4, 1),          // 1:  LOADN R4, 1   (outer i)
-        insn_abc(OP_MOVE, 2, 0, 0),       // 2:  MOVE  R2, R0  (outer limit = n)
-        insn_ad(OP_LOADN, 3, 1),          // 3:  LOADN R3, 1   (outer step)
-        insn_ad(OP_FORNPREP, 2, 8),       // 4:  FORNPREP A=2 D=+8 (loop_pc = 12)
+        insn_ad(OP_LOADN, 1, 0),    // 0:  LOADN R1, 0   (sum = 0)
+        insn_ad(OP_LOADN, 4, 1),    // 1:  LOADN R4, 1   (outer i)
+        insn_abc(OP_MOVE, 2, 0, 0), // 2:  MOVE  R2, R0  (outer limit = n)
+        insn_ad(OP_LOADN, 3, 1),    // 3:  LOADN R3, 1   (outer step)
+        insn_ad(OP_FORNPREP, 2, 8), // 4:  FORNPREP A=2 D=+8 (loop_pc = 12)
         // Inner for-loop setup
-        insn_ad(OP_LOADN, 7, 1),          // 5:  LOADN R7, 1   (inner j)
-        insn_abc(OP_MOVE, 5, 0, 0),       // 6:  MOVE  R5, R0  (inner limit = n)
-        insn_ad(OP_LOADN, 6, 1),          // 7:  LOADN R6, 1   (inner step)
-        insn_ad(OP_FORNPREP, 5, 3),       // 8:  FORNPREP A=5 D=+3 (loop_pc = 11)
+        insn_ad(OP_LOADN, 7, 1),    // 5:  LOADN R7, 1   (inner j)
+        insn_abc(OP_MOVE, 5, 0, 0), // 6:  MOVE  R5, R0  (inner limit = n)
+        insn_ad(OP_LOADN, 6, 1),    // 7:  LOADN R6, 1   (inner step)
+        insn_ad(OP_FORNPREP, 5, 3), // 8:  FORNPREP A=5 D=+3 (loop_pc = 11)
         // Inner body: sum = sum + (i * j)
-        insn_abc(OP_MUL, 8, 4, 7),        // 9:  MUL  R8, R4, R7
-        insn_abc(OP_ADD, 1, 1, 8),        // 10: ADD  R1, R1, R8
-        insn_ad(OP_FORNLOOP, 5, -3),      // 11: FORNLOOP A=5 D=-3 (back to 9)
-        insn_ad(OP_FORNLOOP, 2, -8),      // 12: FORNLOOP A=2 D=-8 (back to 5)
-        insn_abc(OP_RETURN, 1, 2, 0),     // 13: RETURN R1..R1
+        insn_abc(OP_MUL, 8, 4, 7),    // 9:  MUL  R8, R4, R7
+        insn_abc(OP_ADD, 1, 1, 8),    // 10: ADD  R1, R1, R8
+        insn_ad(OP_FORNLOOP, 5, -3),  // 11: FORNLOOP A=5 D=-3 (back to 9)
+        insn_ad(OP_FORNLOOP, 2, -8),  // 12: FORNLOOP A=2 D=-8 (back to 5)
+        insn_abc(OP_RETURN, 1, 2, 0), // 13: RETURN R1..R1
     ];
     make_chunk(make_proto(code, 1, 9, "nested_for"))
 }
@@ -337,7 +343,11 @@ fn nested_for_inner_body_references_both_loop_variables() {
 
     // The body text between the outer `for` and the matching `end` must
     // contain the inner `for` plus a multiplication.
-    assert!(source.contains("for "), "expected for-loops, got:\n{}", source);
+    assert!(
+        source.contains("for "),
+        "expected for-loops, got:\n{}",
+        source
+    );
     assert!(
         source.matches("for ").count() >= 2,
         "Phase B0.3: nested_for must emit two 'for ' tokens, got:\n{}",
@@ -365,14 +375,14 @@ fn nested_for_inner_body_references_both_loop_variables() {
 /// ```
 fn build_descending_for() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN, 1, 0),          // 0: LOADN R1, 0    (sum = 0)
-        insn_ad(OP_LOADN, 4, 10),         // 1: LOADN R4, 10   (start at A+2)
-        insn_ad(OP_LOADN, 2, 1),          // 2: LOADN R2, 1    (limit at A)
-        insn_ad(OP_LOADN, 3, -1),         // 3: LOADN R3, -1   (step at A+1)
-        insn_ad(OP_FORNPREP, 2, 2),       // 4: FORNPREP A=2 D=+2
-        insn_abc(OP_ADD, 1, 1, 4),        // 5: ADD R1, R1, R4
-        insn_ad(OP_FORNLOOP, 2, -2),      // 6: FORNLOOP A=2 D=-2
-        insn_abc(OP_RETURN, 1, 2, 0),     // 7: RETURN R1..R1
+        insn_ad(OP_LOADN, 1, 0),      // 0: LOADN R1, 0    (sum = 0)
+        insn_ad(OP_LOADN, 4, 10),     // 1: LOADN R4, 10   (start at A+2)
+        insn_ad(OP_LOADN, 2, 1),      // 2: LOADN R2, 1    (limit at A)
+        insn_ad(OP_LOADN, 3, -1),     // 3: LOADN R3, -1   (step at A+1)
+        insn_ad(OP_FORNPREP, 2, 2),   // 4: FORNPREP A=2 D=+2
+        insn_abc(OP_ADD, 1, 1, 4),    // 5: ADD R1, R1, R4
+        insn_ad(OP_FORNLOOP, 2, -2),  // 6: FORNLOOP A=2 D=-2
+        insn_abc(OP_RETURN, 1, 2, 0), // 7: RETURN R1..R1
     ];
     make_chunk(make_proto(code, 0, 5, "descending_for"))
 }
@@ -433,12 +443,12 @@ fn descending_for_preserves_negative_step() {
 //   - Phase B0.4 nested NumericFor recognition (`build_nested_for`)
 //   - break-preservation inside for-loop bodies
 
-const OP_LOADNIL: u8    = 2;
-const OP_CALL: u8       = 21;
-const OP_FORGPREP: u8   = 58;
-const OP_FORGLOOP: u8   = 59;
-const OP_JUMPIFLE: u8   = 28;
-const OP_GETIMPORT: u8  = 12;
+const OP_LOADNIL: u8 = 2;
+const OP_CALL: u8 = 21;
+const OP_FORGPREP: u8 = 58;
+const OP_FORGLOOP: u8 = 59;
+const OP_JUMPIFLE: u8 = 28;
+const OP_GETIMPORT: u8 = 12;
 
 /// Builds FORGLOOP AUX: low 24 bits = nresults (loop var count).
 /// Bit 31 = inext flag (we leave it off — plain FORGPREP form).
@@ -478,20 +488,20 @@ fn jumpifle_aux(rhs_reg: u8) -> u32 {
 ///   R9 = inner v   (at A_inner+4)
 fn build_genfor_in_numfor() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    1, 0),                   // 0: LOADN  R1, 0            (sum = 0)
-        insn_ad(OP_LOADN,    4, 1),                   // 1: LOADN  R4, 1            (outer i, A+2)
-        insn_ad(OP_LOADN,    2, 5),                   // 2: LOADN  R2, 5            (outer limit, A)
-        insn_ad(OP_LOADN,    3, 1),                   // 3: LOADN  R3, 1            (outer step, A+1)
-        insn_ad(OP_FORNPREP, 2, 8),                   // 4: FORNPREP A=2 D=+8       (outer loop_pc = 4+8 = 12)
-        insn_abc(OP_MOVE,    5, 0, 0),                // 5: MOVE   R5, R0           (inner generator = t)
-        insn_abc(OP_LOADNIL, 6, 0, 0),                // 6: LOADNIL R6              (inner state)
-        insn_abc(OP_LOADNIL, 7, 0, 0),                // 7: LOADNIL R7              (inner control)
-        insn_ad(OP_FORGPREP, 5, 1),                   // 8: FORGPREP A=5 D=+1       (inner loop_pc = 8+1+1 = 10)
-        insn_abc(OP_ADD,     1, 1, 9),                // 9: ADD    R1, R1, R9       (sum = sum + v)
-        insn_ad(OP_FORGLOOP, 5, -2),                  // 10: FORGLOOP A=5 D=-2      (back to pc 9)
-        forgloop_aux(2),                              // 11: AUX   nresults = 2
-        insn_ad(OP_FORNLOOP, 2, -8),                  // 12: FORNLOOP A=2 D=-8      (back to pc 5)
-        insn_abc(OP_RETURN,  1, 2, 0),                // 13: RETURN R1..R1
+        insn_ad(OP_LOADN, 1, 0),       // 0: LOADN  R1, 0            (sum = 0)
+        insn_ad(OP_LOADN, 4, 1),       // 1: LOADN  R4, 1            (outer i, A+2)
+        insn_ad(OP_LOADN, 2, 5),       // 2: LOADN  R2, 5            (outer limit, A)
+        insn_ad(OP_LOADN, 3, 1),       // 3: LOADN  R3, 1            (outer step, A+1)
+        insn_ad(OP_FORNPREP, 2, 8),    // 4: FORNPREP A=2 D=+8       (outer loop_pc = 4+8 = 12)
+        insn_abc(OP_MOVE, 5, 0, 0),    // 5: MOVE   R5, R0           (inner generator = t)
+        insn_abc(OP_LOADNIL, 6, 0, 0), // 6: LOADNIL R6              (inner state)
+        insn_abc(OP_LOADNIL, 7, 0, 0), // 7: LOADNIL R7              (inner control)
+        insn_ad(OP_FORGPREP, 5, 1),    // 8: FORGPREP A=5 D=+1       (inner loop_pc = 8+1+1 = 10)
+        insn_abc(OP_ADD, 1, 1, 9),     // 9: ADD    R1, R1, R9       (sum = sum + v)
+        insn_ad(OP_FORGLOOP, 5, -2),   // 10: FORGLOOP A=5 D=-2      (back to pc 9)
+        forgloop_aux(2),               // 11: AUX   nresults = 2
+        insn_ad(OP_FORNLOOP, 2, -8),   // 12: FORNLOOP A=2 D=-8      (back to pc 5)
+        insn_abc(OP_RETURN, 1, 2, 0),  // 13: RETURN R1..R1
     ];
     make_chunk(make_proto(code, 1, 10, "genfor_in_numfor"))
 }
@@ -508,7 +518,12 @@ fn count_generic_fors(stmts: &[Stat]) -> usize {
             | Stat::While { body, .. }
             | Stat::Repeat { body, .. }
             | Stat::DoBlock { body } => n += count_generic_fors(body),
-            Stat::If { then_body, elseif_clauses, else_body, .. } => {
+            Stat::If {
+                then_body,
+                elseif_clauses,
+                else_body,
+                ..
+            } => {
                 n += count_generic_fors(then_body);
                 for (_, body) in elseif_clauses {
                     n += count_generic_fors(body);
@@ -528,7 +543,12 @@ fn count_ifs(stmts: &[Stat]) -> usize {
     let mut n = 0;
     for s in stmts {
         match s {
-            Stat::If { then_body, elseif_clauses, else_body, .. } => {
+            Stat::If {
+                then_body,
+                elseif_clauses,
+                else_body,
+                ..
+            } => {
                 n += 1;
                 n += count_ifs(then_body);
                 for (_, body) in elseif_clauses {
@@ -560,7 +580,12 @@ fn count_breaks(stmts: &[Stat]) -> usize {
             | Stat::While { body, .. }
             | Stat::Repeat { body, .. }
             | Stat::DoBlock { body } => n += count_breaks(body),
-            Stat::If { then_body, elseif_clauses, else_body, .. } => {
+            Stat::If {
+                then_body,
+                elseif_clauses,
+                else_body,
+                ..
+            } => {
                 n += count_breaks(then_body);
                 for (_, body) in elseif_clauses {
                     n += count_breaks(body);
@@ -659,22 +684,22 @@ fn b05_genfor_in_numfor_end_to_end_source() {
 ///   R8 = inner j
 fn build_numfor_in_if_in_numfor() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    1, 0),                   // 0: LOADN  R1, 0            (sum = 0)
-        insn_ad(OP_LOADN,    4, 1),                   // 1: LOADN  R4, 1            (outer i, A+2)
-        insn_abc(OP_MOVE,    2, 0, 0),                // 2: MOVE   R2, R0           (outer limit = n, A)
-        insn_ad(OP_LOADN,    3, 1),                   // 3: LOADN  R3, 1            (outer step, A+1)
-        insn_ad(OP_FORNPREP, 2, 10),                  // 4: FORNPREP A=2 D=+10      (outer loop_pc = 4+10 = 14)
-        insn_ad(OP_LOADN,    5, 2),                   // 5: LOADN  R5, 2            (const 2 for `i > 2` check)
-        insn_ad(OP_JUMPIFLE, 4, 7),                   // 6: JUMPIFLE A=4 AUX=R5 D=+7 (skip if R4<=R5, target = 6+7+1 = 14)
-        jumpifle_aux(5),                              // 7: AUX    = R5
-        insn_ad(OP_LOADN,    8, 1),                   // 8: LOADN  R8, 1            (inner j, A+2 of inner)
-        insn_ad(OP_LOADN,    6, 3),                   // 9: LOADN  R6, 3            (inner limit, A)
-        insn_ad(OP_LOADN,    7, 1),                   // 10: LOADN R7, 1            (inner step, A+1)
-        insn_ad(OP_FORNPREP, 6, 2),                   // 11: FORNPREP A=6 D=+2      (inner loop_pc = 11+2 = 13)
-        insn_abc(OP_ADD,     1, 1, 8),                // 12: ADD   R1, R1, R8       (sum = sum + j)
-        insn_ad(OP_FORNLOOP, 6, -2),                  // 13: FORNLOOP A=6 D=-2      (back to pc 12)
-        insn_ad(OP_FORNLOOP, 2, -10),                 // 14: FORNLOOP A=2 D=-10     (back to pc 5)
-        insn_abc(OP_RETURN,  1, 2, 0),                // 15: RETURN R1..R1
+        insn_ad(OP_LOADN, 1, 0),      // 0: LOADN  R1, 0            (sum = 0)
+        insn_ad(OP_LOADN, 4, 1),      // 1: LOADN  R4, 1            (outer i, A+2)
+        insn_abc(OP_MOVE, 2, 0, 0),   // 2: MOVE   R2, R0           (outer limit = n, A)
+        insn_ad(OP_LOADN, 3, 1),      // 3: LOADN  R3, 1            (outer step, A+1)
+        insn_ad(OP_FORNPREP, 2, 10),  // 4: FORNPREP A=2 D=+10      (outer loop_pc = 4+10 = 14)
+        insn_ad(OP_LOADN, 5, 2),      // 5: LOADN  R5, 2            (const 2 for `i > 2` check)
+        insn_ad(OP_JUMPIFLE, 4, 7), // 6: JUMPIFLE A=4 AUX=R5 D=+7 (skip if R4<=R5, target = 6+7+1 = 14)
+        jumpifle_aux(5),            // 7: AUX    = R5
+        insn_ad(OP_LOADN, 8, 1),    // 8: LOADN  R8, 1            (inner j, A+2 of inner)
+        insn_ad(OP_LOADN, 6, 3),    // 9: LOADN  R6, 3            (inner limit, A)
+        insn_ad(OP_LOADN, 7, 1),    // 10: LOADN R7, 1            (inner step, A+1)
+        insn_ad(OP_FORNPREP, 6, 2), // 11: FORNPREP A=6 D=+2      (inner loop_pc = 11+2 = 13)
+        insn_abc(OP_ADD, 1, 1, 8),  // 12: ADD   R1, R1, R8       (sum = sum + j)
+        insn_ad(OP_FORNLOOP, 6, -2), // 13: FORNLOOP A=6 D=-2      (back to pc 12)
+        insn_ad(OP_FORNLOOP, 2, -10), // 14: FORNLOOP A=2 D=-10     (back to pc 5)
+        insn_abc(OP_RETURN, 1, 2, 0), // 15: RETURN R1..R1
     ];
     make_chunk(make_proto(code, 1, 9, "numfor_in_if_in_numfor"))
 }
@@ -829,20 +854,20 @@ fn b05_nested_numeric_for_still_works() {
 ///   13: RETURN R1..R1
 fn build_numfor_in_genfor() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    1, 0),                   // 0
-        insn_abc(OP_MOVE,    2, 0, 0),                // 1
-        insn_abc(OP_LOADNIL, 3, 0, 0),                // 2
-        insn_abc(OP_LOADNIL, 4, 0, 0),                // 3
-        insn_ad(OP_FORGPREP, 2, 6),                   // 4
-        insn_ad(OP_LOADN,    9, 1),                   // 5
-        insn_ad(OP_LOADN,    7, 3),                   // 6
-        insn_ad(OP_LOADN,    8, 1),                   // 7
-        insn_ad(OP_FORNPREP, 7, 2),                   // 8
-        insn_abc(OP_ADD,     1, 1, 9),                // 9
-        insn_ad(OP_FORNLOOP, 7, -2),                  // 10
-        insn_ad(OP_FORGLOOP, 2, -7),                  // 11
-        forgloop_aux(2),                              // 12 (AUX)
-        insn_abc(OP_RETURN,  1, 2, 0),                // 13
+        insn_ad(OP_LOADN, 1, 0),       // 0
+        insn_abc(OP_MOVE, 2, 0, 0),    // 1
+        insn_abc(OP_LOADNIL, 3, 0, 0), // 2
+        insn_abc(OP_LOADNIL, 4, 0, 0), // 3
+        insn_ad(OP_FORGPREP, 2, 6),    // 4
+        insn_ad(OP_LOADN, 9, 1),       // 5
+        insn_ad(OP_LOADN, 7, 3),       // 6
+        insn_ad(OP_LOADN, 8, 1),       // 7
+        insn_ad(OP_FORNPREP, 7, 2),    // 8
+        insn_abc(OP_ADD, 1, 1, 9),     // 9
+        insn_ad(OP_FORNLOOP, 7, -2),   // 10
+        insn_ad(OP_FORGLOOP, 2, -7),   // 11
+        forgloop_aux(2),               // 12 (AUX)
+        insn_abc(OP_RETURN, 1, 2, 0),  // 13
     ];
     make_chunk(make_proto(code, 1, 10, "numfor_in_genfor"))
 }
@@ -958,7 +983,12 @@ fn find_genfor_iterators_len(stmts: &[Stat]) -> Option<usize> {
                     return Some(n);
                 }
             }
-            Stat::If { then_body, elseif_clauses, else_body, .. } => {
+            Stat::If {
+                then_body,
+                elseif_clauses,
+                else_body,
+                ..
+            } => {
                 if let Some(n) = find_genfor_iterators_len(then_body) {
                     return Some(n);
                 }
@@ -1016,15 +1046,15 @@ fn find_genfor_iterators_len(stmts: &[Stat]) -> Option<usize> {
 ///   8: RETURN   R2..R2
 fn build_forgprep_without_preceding_call() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    2, 0),                   // 0 (sum at R2)
-        insn_abc(OP_MOVE,    3, 0, 0),                // 1 (R3 = arg0 = generator)
-        insn_abc(OP_MOVE,    4, 1, 0),                // 2 (R4 = arg1 = state, DIFFERENT)
-        insn_abc(OP_LOADNIL, 5, 0, 0),                // 3 (R5 = nil = control)
-        insn_ad(OP_FORGPREP, 3, 1),                   // 4 (A=3, loop_pc=6)
-        insn_abc(OP_ADD,     2, 2, 7),                // 5 (sum += v at R7=A+4)
-        insn_ad(OP_FORGLOOP, 3, -2),                  // 6
-        forgloop_aux(2),                              // 7 (AUX)
-        insn_abc(OP_RETURN,  2, 2, 0),                // 8
+        insn_ad(OP_LOADN, 2, 0),       // 0 (sum at R2)
+        insn_abc(OP_MOVE, 3, 0, 0),    // 1 (R3 = arg0 = generator)
+        insn_abc(OP_MOVE, 4, 1, 0),    // 2 (R4 = arg1 = state, DIFFERENT)
+        insn_abc(OP_LOADNIL, 5, 0, 0), // 3 (R5 = nil = control)
+        insn_ad(OP_FORGPREP, 3, 1),    // 4 (A=3, loop_pc=6)
+        insn_abc(OP_ADD, 2, 2, 7),     // 5 (sum += v at R7=A+4)
+        insn_ad(OP_FORGLOOP, 3, -2),   // 6
+        forgloop_aux(2),               // 7 (AUX)
+        insn_abc(OP_RETURN, 2, 2, 0),  // 8
     ];
     make_chunk(make_proto(code, 2, 8, "forgprep_no_call"))
 }
@@ -1064,9 +1094,8 @@ fn b07_forgprep_without_preceding_call_emits_multi_iterator() {
         gen, stmts,
     );
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "Phase B0.7: expected a Stat::GenericFor to exist in lifted body",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("Phase B0.7: expected a Stat::GenericFor to exist in lifted body");
     assert_eq!(
         iterators_len, 2,
         "Phase B0.7: expected exactly 2 iterator expressions in \
@@ -1117,7 +1146,8 @@ fn b07_forgprep_without_preceding_call_end_to_end_source() {
         iter_slice.matches("arg").count() >= 2,
         "Phase B0.7: expected both iterators to reference a param \
          (arg appears at least twice), got iter slice `{}`:\n{}",
-        iter_slice, source
+        iter_slice,
+        source
     );
 }
 
@@ -1159,15 +1189,15 @@ fn build_forgprep_with_unresolved_closure_control() -> Chunk {
     // OP_NEWCLOSURE is 19 in the standard Luau opcode table.
     const OP_NEWCLOSURE: u8 = 19;
     let code = vec![
-        insn_ad(OP_LOADN,      2, 0),                 // 0 (sum at R2)
-        insn_abc(OP_MOVE,      3, 0, 0),              // 1 (R3 = arg0 = generator)
-        insn_abc(OP_MOVE,      4, 1, 0),              // 2 (R4 = arg1 = state, DIFFERENT)
-        insn_ad(OP_NEWCLOSURE, 5, 16),                // 3 (R5: D=16 → no such proto)
-        insn_ad(OP_FORGPREP,   3, 1),                 // 4 (A=3, loop_pc=6)
-        insn_abc(OP_ADD,       2, 2, 7),              // 5
-        insn_ad(OP_FORGLOOP,   3, -2),                // 6
-        forgloop_aux(2),                              // 7
-        insn_abc(OP_RETURN,    2, 2, 0),              // 8
+        insn_ad(OP_LOADN, 2, 0),       // 0 (sum at R2)
+        insn_abc(OP_MOVE, 3, 0, 0),    // 1 (R3 = arg0 = generator)
+        insn_abc(OP_MOVE, 4, 1, 0),    // 2 (R4 = arg1 = state, DIFFERENT)
+        insn_ad(OP_NEWCLOSURE, 5, 16), // 3 (R5: D=16 → no such proto)
+        insn_ad(OP_FORGPREP, 3, 1),    // 4 (A=3, loop_pc=6)
+        insn_abc(OP_ADD, 2, 2, 7),     // 5
+        insn_ad(OP_FORGLOOP, 3, -2),   // 6
+        forgloop_aux(2),               // 7
+        insn_abc(OP_RETURN, 2, 2, 0),  // 8
     ];
     make_chunk(make_proto(code, 2, 8, "forgprep_with_closure_ctrl"))
 }
@@ -1191,9 +1221,8 @@ fn b07_fallback_rejects_function_placeholder_in_control_slot() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.7 filter: expected a Stat::GenericFor to exist",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.7 filter: expected a Stat::GenericFor to exist");
     assert_eq!(
         iterators_len, 2,
         "B0.7 filter: Function placeholder at control slot must be \
@@ -1215,13 +1244,15 @@ fn b07_fallback_rejects_function_placeholder_in_control_slot() {
         !iter_slice.contains("unresolved closure"),
         "B0.7 filter: `for ... in` clause must not contain an \
          unresolved closure placeholder, got iter slice `{}`:\n{}",
-        iter_slice, source
+        iter_slice,
+        source
     );
     assert!(
         !iter_slice.contains("function"),
         "B0.7 filter: `for ... in` clause must not contain a \
          function literal, got iter slice `{}`:\n{}",
-        iter_slice, source
+        iter_slice,
+        source
     );
 }
 
@@ -1237,9 +1268,8 @@ fn b07_pairs_call_absorption_still_works() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.7: Shape-A fixture must still produce a Stat::GenericFor",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.7: Shape-A fixture must still produce a Stat::GenericFor");
     // Shape-A fixture uses `MOVE R5, R0 ; LOADNIL R6 ; LOADNIL R7 ; FORGPREP`
     // — there is no preceding CALL, so absorb fails and the fallback
     // runs. regs[5] = Name("arg0"), regs[6] = Nil, regs[7] = Nil.
@@ -1307,15 +1337,15 @@ fn b07_pairs_call_absorption_still_works() {
 ///   8: RETURN  R1..R1
 fn build_forgprep_duplicate_state() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    1, 0),                   // 0
-        insn_abc(OP_MOVE,    2, 0, 0),                // 1 (R2 = arg0 = generator)
-        insn_abc(OP_MOVE,    3, 0, 0),                // 2 (R3 = arg0 = SAME as generator)
-        insn_abc(OP_MOVE,    4, 0, 0),                // 3 (R4 = arg0 = SAME as generator)
-        insn_ad(OP_FORGPREP, 2, 1),                   // 4
-        insn_abc(OP_ADD,     1, 1, 6),                // 5
-        insn_ad(OP_FORGLOOP, 2, -2),                  // 6
-        forgloop_aux(2),                              // 7
-        insn_abc(OP_RETURN,  1, 2, 0),                // 8
+        insn_ad(OP_LOADN, 1, 0),      // 0
+        insn_abc(OP_MOVE, 2, 0, 0),   // 1 (R2 = arg0 = generator)
+        insn_abc(OP_MOVE, 3, 0, 0),   // 2 (R3 = arg0 = SAME as generator)
+        insn_abc(OP_MOVE, 4, 0, 0),   // 3 (R4 = arg0 = SAME as generator)
+        insn_ad(OP_FORGPREP, 2, 1),   // 4
+        insn_abc(OP_ADD, 1, 1, 6),    // 5
+        insn_ad(OP_FORGLOOP, 2, -2),  // 6
+        forgloop_aux(2),              // 7
+        insn_abc(OP_RETURN, 1, 2, 0), // 8
     ];
     make_chunk(make_proto(code, 1, 7, "forgprep_duplicate_state"))
 }
@@ -1335,9 +1365,8 @@ fn b08_duplicate_name_in_state_slot_is_deduped() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.8: expected a Stat::GenericFor in lifted body",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.8: expected a Stat::GenericFor in lifted body");
     assert_eq!(
         iterators_len, 1,
         "B0.8: duplicate-Name state must be deduped — expected 1 \
@@ -1359,10 +1388,13 @@ fn b08_duplicate_name_source_renders_without_comma() {
     let do_idx = tail.find(" do").expect("`do` keyword must be present");
     let iter_slice = &tail[..do_idx];
     assert_eq!(
-        iter_slice.matches(',').count(), 0,
+        iter_slice.matches(',').count(),
+        0,
         "B0.8: duplicate state deduped → no comma in iter slice, \
          got `{}` with {} commas:\n{}",
-        iter_slice, iter_slice.matches(',').count(), source
+        iter_slice,
+        iter_slice.matches(',').count(),
+        source
     );
 }
 
@@ -1389,9 +1421,8 @@ fn b08_b07_next_t_fix_is_preserved() {
 
     // B0.8 dedup does NOT fire (arg0 ≠ arg1). Nil control trimmed.
     // iterators = [arg0, arg1], len == 2.
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.8 regression: Shape-E must still produce GenericFor",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.8 regression: Shape-E must still produce GenericFor");
     assert_eq!(
         iterators_len, 2,
         "B0.8 non-regression: Shape-E (arg0 ≠ arg1) must preserve both \
@@ -1418,9 +1449,8 @@ fn b08_non_equal_names_are_preserved() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.8 regression: Shape-C must still produce GenericFor",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.8 regression: Shape-C must still produce GenericFor");
     assert_eq!(
         iterators_len, 1,
         "B0.8 regression: Shape-C outer FORGPREP must yield 1 iterator \
@@ -1435,9 +1465,9 @@ fn b08_non_equal_names_are_preserved() {
 /// import whose string is at proto.constants[0].
 ///
 /// Format: count=1 (bits 31-30), id0=0 (bits 29-20).
-const IMPORT_PAIRS: u32   = 0x4000_0000u32; // count=1, id0=0
-const IMPORT_IPAIRS: u32  = 0x4000_0000u32; // same encoding, string differs
-const IMPORT_NEXT: u32    = 0x4000_0000u32; // same encoding
+const IMPORT_PAIRS: u32 = 0x4000_0000u32; // count=1, id0=0
+const IMPORT_IPAIRS: u32 = 0x4000_0000u32; // same encoding, string differs
+const IMPORT_NEXT: u32 = 0x4000_0000u32; // same encoding
 
 /// Build a proto with a string constant at K[0] and a matching Import at K[1].
 /// Used by all three B0.9 fixtures (pairs / ipairs / next).
@@ -1474,35 +1504,47 @@ fn make_proto_with_import(
 ///   R6 = k (loop var 1),     R7 = v (loop var 2)
 fn build_forgprep_pairs_fold() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,      1, 0),   // PC=0: sum = 0 in R1
-        insn_ad(OP_GETIMPORT,  3, 1),   // PC=1: R3 = Name("pairs"), K[1]=Import
-        IMPORT_PAIRS,                   // PC=2: AUX for GETIMPORT
-        insn_abc(OP_MOVE,      4, 0, 0),// PC=3: R4 = arg0 (table state)
-        insn_abc(OP_LOADNIL,   5, 0, 0),// PC=4: R5 = nil (control, trimmed)
-        insn_ad(OP_FORGPREP,   3, 1),   // PC=5: A=3, D=1 → loop_pc=7
-        insn_abc(OP_ADD,       1, 1, 7),// PC=6: body: sum += v (R7=A+4)
-        insn_ad(OP_FORGLOOP,   3, -2),  // PC=7: D=-2 → back to PC=6
-        forgloop_aux(2),                // PC=8: AUX (2 loop vars)
-        insn_abc(OP_RETURN,    1, 2, 0),// PC=9: return sum
+        insn_ad(OP_LOADN, 1, 0),       // PC=0: sum = 0 in R1
+        insn_ad(OP_GETIMPORT, 3, 1),   // PC=1: R3 = Name("pairs"), K[1]=Import
+        IMPORT_PAIRS,                  // PC=2: AUX for GETIMPORT
+        insn_abc(OP_MOVE, 4, 0, 0),    // PC=3: R4 = arg0 (table state)
+        insn_abc(OP_LOADNIL, 5, 0, 0), // PC=4: R5 = nil (control, trimmed)
+        insn_ad(OP_FORGPREP, 3, 1),    // PC=5: A=3, D=1 → loop_pc=7
+        insn_abc(OP_ADD, 1, 1, 7),     // PC=6: body: sum += v (R7=A+4)
+        insn_ad(OP_FORGLOOP, 3, -2),   // PC=7: D=-2 → back to PC=6
+        forgloop_aux(2),               // PC=8: AUX (2 loop vars)
+        insn_abc(OP_RETURN, 1, 2, 0),  // PC=9: return sum
     ];
-    make_chunk(make_proto_with_import(code, "pairs", 1, 8, "forgprep_pairs_fold"))
+    make_chunk(make_proto_with_import(
+        code,
+        "pairs",
+        1,
+        8,
+        "forgprep_pairs_fold",
+    ))
 }
 
 /// Shape I — B0.9: same as Shape H but with "ipairs" as the import name.
 fn build_forgprep_ipairs_fold() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,      1, 0),
-        insn_ad(OP_GETIMPORT,  3, 1),
+        insn_ad(OP_LOADN, 1, 0),
+        insn_ad(OP_GETIMPORT, 3, 1),
         IMPORT_IPAIRS,
-        insn_abc(OP_MOVE,      4, 0, 0),
-        insn_abc(OP_LOADNIL,   5, 0, 0),
-        insn_ad(OP_FORGPREP,   3, 1),
-        insn_abc(OP_ADD,       1, 1, 7),
-        insn_ad(OP_FORGLOOP,   3, -2),
+        insn_abc(OP_MOVE, 4, 0, 0),
+        insn_abc(OP_LOADNIL, 5, 0, 0),
+        insn_ad(OP_FORGPREP, 3, 1),
+        insn_abc(OP_ADD, 1, 1, 7),
+        insn_ad(OP_FORGLOOP, 3, -2),
         forgloop_aux(2),
-        insn_abc(OP_RETURN,    1, 2, 0),
+        insn_abc(OP_RETURN, 1, 2, 0),
     ];
-    make_chunk(make_proto_with_import(code, "ipairs", 1, 8, "forgprep_ipairs_fold"))
+    make_chunk(make_proto_with_import(
+        code,
+        "ipairs",
+        1,
+        8,
+        "forgprep_ipairs_fold",
+    ))
 }
 
 /// Shape J — B0.9: same structure but "next" as the import name.
@@ -1510,18 +1552,24 @@ fn build_forgprep_ipairs_fold() -> Chunk {
 /// and `next(t)` has different semantics, so the tuple must be preserved.
 fn build_forgprep_next_no_fold() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,      1, 0),
-        insn_ad(OP_GETIMPORT,  3, 1),
+        insn_ad(OP_LOADN, 1, 0),
+        insn_ad(OP_GETIMPORT, 3, 1),
         IMPORT_NEXT,
-        insn_abc(OP_MOVE,      4, 0, 0),
-        insn_abc(OP_LOADNIL,   5, 0, 0),
-        insn_ad(OP_FORGPREP,   3, 1),
-        insn_abc(OP_ADD,       1, 1, 7),
-        insn_ad(OP_FORGLOOP,   3, -2),
+        insn_abc(OP_MOVE, 4, 0, 0),
+        insn_abc(OP_LOADNIL, 5, 0, 0),
+        insn_ad(OP_FORGPREP, 3, 1),
+        insn_abc(OP_ADD, 1, 1, 7),
+        insn_ad(OP_FORGLOOP, 3, -2),
         forgloop_aux(2),
-        insn_abc(OP_RETURN,    1, 2, 0),
+        insn_abc(OP_RETURN, 1, 2, 0),
     ];
-    make_chunk(make_proto_with_import(code, "next", 1, 8, "forgprep_next_no_fold"))
+    make_chunk(make_proto_with_import(
+        code,
+        "next",
+        1,
+        8,
+        "forgprep_next_no_fold",
+    ))
 }
 
 // ── Phase B0.9 tests ───────────────────────────────────────────────────
@@ -1534,9 +1582,8 @@ fn b09_pairs_folds_to_call_syntax() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.9: Shape H must produce a GenericFor statement",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.9: Shape H must produce a GenericFor statement");
     assert_eq!(
         iterators_len, 1,
         "B0.9: pairs + state must fold to a single Call iterator, got len={}",
@@ -1560,10 +1607,12 @@ fn b09_pairs_source_renders_as_call() {
     assert!(
         iter_slice.contains("pairs("),
         "B0.9: iter slice must contain `pairs(`, got `{}`\n{}",
-        iter_slice, source
+        iter_slice,
+        source
     );
     assert_eq!(
-        iter_slice.matches(',').count(), 0,
+        iter_slice.matches(',').count(),
+        0,
         "B0.9: folded pairs call must have no top-level comma in iter \
          slice (no tuple form), got `{}`",
         iter_slice
@@ -1578,9 +1627,8 @@ fn b09_ipairs_folds_to_call_syntax() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.9: Shape I must produce a GenericFor statement",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.9: Shape I must produce a GenericFor statement");
     assert_eq!(
         iterators_len, 1,
         "B0.9: ipairs + state must fold to a single Call iterator, got len={}",
@@ -1597,9 +1645,8 @@ fn b09_next_is_not_folded() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.9: Shape J must produce a GenericFor statement",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.9: Shape J must produce a GenericFor statement");
     assert_eq!(
         iterators_len, 2,
         "B0.9: `next, t` must NOT fold — must remain 2-iterator tuple, got len={}",
@@ -1616,9 +1663,8 @@ fn b09_arbitrary_fn_not_folded() {
     let mut ctx = DecompileContext::new(&chunk);
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
 
-    let iterators_len = find_genfor_iterators_len(&stmts).expect(
-        "B0.9: Shape-E (arg0 generator) must still produce GenericFor",
-    );
+    let iterators_len = find_genfor_iterators_len(&stmts)
+        .expect("B0.9: Shape-E (arg0 generator) must still produce GenericFor");
     assert_eq!(
         iterators_len, 2,
         "B0.9: arbitrary function name (`arg0`) must NOT fold — \
@@ -1640,7 +1686,11 @@ fn b09_b07_b08_wins_preserved() {
     let stmts = super::super::lift_proto(&mut ctx, &chunk.protos[0], 0);
     let len = find_genfor_iterators_len(&stmts)
         .expect("B0.9 non-regress: Shape-G must still produce GenericFor");
-    assert_eq!(len, 1, "B0.9 non-regress: B0.8 dedup must still fire on Shape-G, got len={}", len);
+    assert_eq!(
+        len, 1,
+        "B0.9 non-regress: B0.8 dedup must still fire on Shape-G, got len={}",
+        len
+    );
 
     // B0.7 Shape J: "next" as generator → NOT folded (len==2 preserved).
     let chunk2 = build_forgprep_next_no_fold();
@@ -1648,7 +1698,11 @@ fn b09_b07_b08_wins_preserved() {
     let stmts2 = super::super::lift_proto(&mut ctx2, &chunk2.protos[0], 0);
     let len2 = find_genfor_iterators_len(&stmts2)
         .expect("B0.9 non-regress: Shape-J (next) must produce GenericFor");
-    assert_eq!(len2, 2, "B0.9 non-regress: `next, t` must remain 2-iterator tuple, got len={}", len2);
+    assert_eq!(
+        len2, 2,
+        "B0.9 non-regress: `next, t` must remain 2-iterator tuple, got len={}",
+        len2
+    );
 }
 
 // ─── Phase B0.10 tests ───────────────────────────────────────────────────
@@ -1692,15 +1746,15 @@ fn b09_b07_b08_wins_preserved() {
 // (`sum = sum + k`), making the body non-empty for assertion purposes.
 fn build_forgprep_body_reads_loop_vars() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    1, 0),          // 0: sum = 0
-        insn_abc(OP_MOVE,    2, 0, 0),        // 1: generator = arg0
-        insn_abc(OP_LOADNIL, 3, 0, 0),        // 2: state = nil
-        insn_abc(OP_LOADNIL, 4, 0, 0),        // 3: control = nil
-        insn_ad(OP_FORGPREP, 2, 1),           // 4: FORGPREP A=2, D=+1 → loop_pc=6
-        insn_abc(OP_ADD,     1, 1, 5),        // 5: sum += k (reads R5 = loop key)
-        insn_ad(OP_FORGLOOP, 2, -2),          // 6: FORGLOOP back to PC=5
-        forgloop_aux(2),                      // 7: AUX (2 loop vars)
-        insn_abc(OP_RETURN,  1, 2, 0),        // 8: return sum
+        insn_ad(OP_LOADN, 1, 0),       // 0: sum = 0
+        insn_abc(OP_MOVE, 2, 0, 0),    // 1: generator = arg0
+        insn_abc(OP_LOADNIL, 3, 0, 0), // 2: state = nil
+        insn_abc(OP_LOADNIL, 4, 0, 0), // 3: control = nil
+        insn_ad(OP_FORGPREP, 2, 1),    // 4: FORGPREP A=2, D=+1 → loop_pc=6
+        insn_abc(OP_ADD, 1, 1, 5),     // 5: sum += k (reads R5 = loop key)
+        insn_ad(OP_FORGLOOP, 2, -2),   // 6: FORGLOOP back to PC=5
+        forgloop_aux(2),               // 7: AUX (2 loop vars)
+        insn_abc(OP_RETURN, 1, 2, 0),  // 8: return sum
     ];
     make_chunk(make_proto(code, 1, 8, "loop_body_reads_loop_vars"))
 }
@@ -1710,22 +1764,38 @@ fn build_forgprep_body_reads_loop_vars() -> Chunk {
 // for the loop variable registers R5/R6.
 fn build_forgprep_body_with_debug_names() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    1, 0),          // 0
-        insn_abc(OP_MOVE,    2, 0, 0),        // 1
-        insn_abc(OP_LOADNIL, 3, 0, 0),        // 2
-        insn_abc(OP_LOADNIL, 4, 0, 0),        // 3
-        insn_ad(OP_FORGPREP, 2, 1),           // 4: loop_pc = 6
-        insn_abc(OP_ADD,     1, 1, 5),        // 5: sum += item (reads R5 = loop key)
-        insn_ad(OP_FORGLOOP, 2, -2),          // 6
-        forgloop_aux(2),                      // 7
-        insn_abc(OP_RETURN,  1, 2, 0),        // 8
+        insn_ad(OP_LOADN, 1, 0),       // 0
+        insn_abc(OP_MOVE, 2, 0, 0),    // 1
+        insn_abc(OP_LOADNIL, 3, 0, 0), // 2
+        insn_abc(OP_LOADNIL, 4, 0, 0), // 3
+        insn_ad(OP_FORGPREP, 2, 1),    // 4: loop_pc = 6
+        insn_abc(OP_ADD, 1, 1, 5),     // 5: sum += item (reads R5 = loop key)
+        insn_ad(OP_FORGLOOP, 2, -2),   // 6
+        forgloop_aux(2),               // 7
+        insn_abc(OP_RETURN, 1, 2, 0),  // 8
     ];
     // body_start = 5, body_end = 6.  LocalVars cover [5, 9).
     let locals = vec![
-        LocalVar { name: "item".to_string(), start_pc: 5, end_pc: 9, reg: 5 },
-        LocalVar { name: "qty".to_string(),  start_pc: 5, end_pc: 9, reg: 6 },
+        LocalVar {
+            name: "item".to_string(),
+            start_pc: 5,
+            end_pc: 9,
+            reg: 5,
+        },
+        LocalVar {
+            name: "qty".to_string(),
+            start_pc: 5,
+            end_pc: 9,
+            reg: 6,
+        },
     ];
-    make_chunk(make_proto_with_debug(code, 1, 8, "loop_body_debug_names", locals))
+    make_chunk(make_proto_with_debug(
+        code,
+        1,
+        8,
+        "loop_body_debug_names",
+        locals,
+    ))
 }
 
 #[test]
@@ -1744,13 +1814,15 @@ fn b10_genfor_loop_vars_seeded_in_body() {
 
     assert!(
         source.contains("for "),
-        "B0.10 Shape-K: expected a generic-for loop, got:\n{}", source
+        "B0.10 Shape-K: expected a generic-for loop, got:\n{}",
+        source
     );
     // The body expression must reference loop vars by name, not raw "v5"/"v6"
     assert!(
         !source.contains("v5") && !source.contains("v6"),
         "B0.10 Shape-K: body must not reference raw register names v5/v6 — \
-         loop var seeding failed. Got:\n{}", source
+         loop var seeding failed. Got:\n{}",
+        source
     );
     // The body expression should contain the synthesized loop var names
     // from ctx.reg_name: GenericForKey → "k", GenericForVal → "v"
@@ -1760,7 +1832,8 @@ fn b10_genfor_loop_vars_seeded_in_body() {
     let body_start = source.find(" do\n").or_else(|| source.find(" do "));
     assert!(
         body_start.is_some(),
-        "B0.10: expected 'do' in source, got:\n{}", source
+        "B0.10: expected 'do' in source, got:\n{}",
+        source
     );
 }
 
@@ -1779,22 +1852,26 @@ fn b10_genfor_loop_vars_with_debug_names_in_body() {
 
     assert!(
         source.contains("for "),
-        "B0.10 Shape-L: expected a generic-for loop, got:\n{}", source
+        "B0.10 Shape-L: expected a generic-for loop, got:\n{}",
+        source
     );
     // Debug names must appear somewhere in the source
     assert!(
         source.contains("item"),
-        "B0.10 Shape-L: debug name 'item' must appear in source, got:\n{}", source
+        "B0.10 Shape-L: debug name 'item' must appear in source, got:\n{}",
+        source
     );
     assert!(
         source.contains("qty"),
-        "B0.10 Shape-L: debug name 'qty' must appear in source, got:\n{}", source
+        "B0.10 Shape-L: debug name 'qty' must appear in source, got:\n{}",
+        source
     );
     // Raw register names must NOT appear
     assert!(
         !source.contains("v5") && !source.contains("v6"),
         "B0.10 Shape-L: raw register names v5/v6 must not appear when debug info \
-         provides 'item'/'qty'. Got:\n{}", source
+         provides 'item'/'qty'. Got:\n{}",
+        source
     );
 }
 
@@ -1820,12 +1897,12 @@ fn b10_genfor_no_debug_info_consistent_names() {
         None
     }
 
-    let vars = find_genfor(&stmts)
-        .expect("B0.10: expected a GenericFor in Shape-K stmts");
+    let vars = find_genfor(&stmts).expect("B0.10: expected a GenericFor in Shape-K stmts");
 
     assert!(
         !vars.is_empty(),
-        "B0.10: GenericFor.vars must not be empty; got:\n{:#?}", stmts
+        "B0.10: GenericFor.vars must not be empty; got:\n{:#?}",
+        stmts
     );
 
     // vars[0] should be the first loop var name (synthesized from GenericForKey
@@ -1891,12 +1968,22 @@ fn b10_b09_regression_genfor_absorption_still_works() {
 //   1: RETURN R2, 2         (return R2)
 fn build_param_debug_names() -> Chunk {
     let code = vec![
-        insn_abc(OP_ADD,    2, 0, 1),  // 0: R2 = R0 + R1
-        insn_abc(OP_RETURN, 2, 2, 0),  // 1: return R2
+        insn_abc(OP_ADD, 2, 0, 1),    // 0: R2 = R0 + R1
+        insn_abc(OP_RETURN, 2, 2, 0), // 1: return R2
     ];
     let locals = vec![
-        LocalVar { name: "player".to_string(), start_pc: 0, end_pc: 3, reg: 0 },
-        LocalVar { name: "score".to_string(),  start_pc: 0, end_pc: 3, reg: 1 },
+        LocalVar {
+            name: "player".to_string(),
+            start_pc: 0,
+            end_pc: 3,
+            reg: 0,
+        },
+        LocalVar {
+            name: "score".to_string(),
+            start_pc: 0,
+            end_pc: 3,
+            reg: 1,
+        },
     ];
     make_chunk(make_proto_with_debug(code, 2, 3, "sum_debug", locals))
 }
@@ -1927,22 +2014,30 @@ fn build_param_debug_names() -> Chunk {
 // At CALL PC=2, ctx.reg_name(proto, 0, 2) finds start_pc=2 in range → "result".
 fn build_call_result_debug_name() -> Chunk {
     let code = vec![
-        insn_ad(OP_GETIMPORT, 0, 1),         // 0: R0 = someFunc
-        IMPORT_PAIRS,                         // 1: AUX
-        insn_abc(OP_CALL,     0, 1, 2),       // 2: result = someFunc()
-        insn_abc(OP_ADD,      1, 0, 0),       // 3: R1 = result + result (reads R0 twice)
-        insn_abc(OP_RETURN,   1, 2, 0),       // 4: return R1
+        insn_ad(OP_GETIMPORT, 0, 1),  // 0: R0 = someFunc
+        IMPORT_PAIRS,                 // 1: AUX
+        insn_abc(OP_CALL, 0, 1, 2),   // 2: result = someFunc()
+        insn_abc(OP_ADD, 1, 0, 0),    // 3: R1 = result + result (reads R0 twice)
+        insn_abc(OP_RETURN, 1, 2, 0), // 4: return R1
     ];
     let locals = vec![
         // Covers pc=2 (CALL) through pc=5 so ADD at pc=3 sees "result" in regs.
-        LocalVar { name: "result".to_string(), start_pc: 2, end_pc: 6, reg: 0 },
+        LocalVar {
+            name: "result".to_string(),
+            start_pc: 2,
+            end_pc: 6,
+            reg: 0,
+        },
     ];
     make_chunk(Proto {
         constants: vec![
             Constant::String("someFunc".to_string()),
             Constant::Import(IMPORT_PAIRS),
         ],
-        debug_info: Some(DebugInfo { locals, upvalue_names: vec![] }),
+        debug_info: Some(DebugInfo {
+            locals,
+            upvalue_names: vec![],
+        }),
         ..make_proto(code, 0, 5, "call_debug")
     })
 }
@@ -1957,20 +2052,29 @@ fn build_call_result_debug_name() -> Chunk {
 // produce "i" (or "i2" etc.).
 fn build_numfor_debug_loop_var() -> Chunk {
     let code = vec![
-        insn_ad(OP_LOADN,    1, 0),       // 0: sum = 0
-        insn_ad(OP_LOADN,    4, 1),       // 1: start = 1 (R[A+2])
-        insn_abc(OP_MOVE,    2, 0, 0),    // 2: limit = R0 (R[A])
-        insn_ad(OP_LOADN,    3, 1),       // 3: step = 1 (R[A+1])
-        insn_ad(OP_FORNPREP, 2, 2),       // 4: FORNPREP A=2 D=+2 → loop_pc=6
-        insn_abc(OP_ADD,     1, 1, 4),    // 5: sum += idx (reads R4)
-        insn_ad(OP_FORNLOOP, 2, -2),      // 6: FORNLOOP
-        insn_abc(OP_RETURN,  1, 2, 0),    // 7: return sum
+        insn_ad(OP_LOADN, 1, 0),      // 0: sum = 0
+        insn_ad(OP_LOADN, 4, 1),      // 1: start = 1 (R[A+2])
+        insn_abc(OP_MOVE, 2, 0, 0),   // 2: limit = R0 (R[A])
+        insn_ad(OP_LOADN, 3, 1),      // 3: step = 1 (R[A+1])
+        insn_ad(OP_FORNPREP, 2, 2),   // 4: FORNPREP A=2 D=+2 → loop_pc=6
+        insn_abc(OP_ADD, 1, 1, 4),    // 5: sum += idx (reads R4)
+        insn_ad(OP_FORNLOOP, 2, -2),  // 6: FORNLOOP
+        insn_abc(OP_RETURN, 1, 2, 0), // 7: return sum
     ];
     // Loop var = R[A+2] = R4; seeded at prep_pc=4.
-    let locals = vec![
-        LocalVar { name: "idx".to_string(), start_pc: 4, end_pc: 8, reg: 4 },
-    ];
-    make_chunk(make_proto_with_debug(code, 1, 5, "numfor_debug_var", locals))
+    let locals = vec![LocalVar {
+        name: "idx".to_string(),
+        start_pc: 4,
+        end_pc: 8,
+        reg: 4,
+    }];
+    make_chunk(make_proto_with_debug(
+        code,
+        1,
+        5,
+        "numfor_debug_var",
+        locals,
+    ))
 }
 
 #[test]
@@ -1990,11 +2094,13 @@ fn b11_param_names_from_debug_info() {
 
     assert!(
         source.contains("player"),
-        "B0.11: debug param name 'player' must appear in source. Got:\n{}", source
+        "B0.11: debug param name 'player' must appear in source. Got:\n{}",
+        source
     );
     assert!(
         source.contains("score"),
-        "B0.11: debug param name 'score' must appear in source. Got:\n{}", source
+        "B0.11: debug param name 'score' must appear in source. Got:\n{}",
+        source
     );
 }
 
@@ -2004,8 +2110,8 @@ fn b11_no_debug_info_uses_fallback_param_names() {
     // back to synthesis (arg1, arg2 from RegisterHint::Param).
     // Must NOT contain debug names "player" or "score".
     let code = vec![
-        insn_abc(OP_ADD,    2, 0, 1),  // R2 = R0 + R1
-        insn_abc(OP_RETURN, 2, 2, 0),  // return R2
+        insn_abc(OP_ADD, 2, 0, 1),    // R2 = R0 + R1
+        insn_abc(OP_RETURN, 2, 2, 0), // return R2
     ];
     let chunk = make_chunk(make_proto(code, 2, 3, "sum_no_debug"));
     let mut ctx = DecompileContext::new(&chunk);
@@ -2013,11 +2119,13 @@ fn b11_no_debug_info_uses_fallback_param_names() {
 
     assert!(
         !source.contains("player"),
-        "B0.11: 'player' must not appear without debug info. Got:\n{}", source
+        "B0.11: 'player' must not appear without debug info. Got:\n{}",
+        source
     );
     assert!(
         !source.contains("score"),
-        "B0.11: 'score' must not appear without debug info. Got:\n{}", source
+        "B0.11: 'score' must not appear without debug info. Got:\n{}",
+        source
     );
 }
 
@@ -2038,14 +2146,16 @@ fn b11_call_result_local_from_debug_info() {
 
     assert!(
         source.contains("result"),
-        "B0.11 Shape-N: debug local name 'result' must appear in source. Got:\n{}", source
+        "B0.11 Shape-N: debug local name 'result' must appear in source. Got:\n{}",
+        source
     );
     // Without debug info the name would be a synthesized CallResult name (e.g.
     // "someFunc" or "v0"). Must not be raw "v0".
     assert!(
         !source.contains("v0"),
         "B0.11 Shape-N: raw register name 'v0' must not appear when debug info \
-         provides 'result'. Got:\n{}", source
+         provides 'result'. Got:\n{}",
+        source
     );
 }
 
@@ -2067,12 +2177,14 @@ fn b11_numfor_loop_var_from_debug_info() {
     assert!(
         source.contains("for idx"),
         "B0.11 Shape-O: debug loop var name 'idx' must appear as 'for idx', \
-         got:\n{}", source
+         got:\n{}",
+        source
     );
     assert!(
         !source.contains("v4"),
         "B0.11 Shape-O: raw register name 'v4' must not appear when debug info \
-         provides 'idx'. Got:\n{}", source
+         provides 'idx'. Got:\n{}",
+        source
     );
 }
 
@@ -2101,24 +2213,30 @@ fn b11_debug_scope_enforcement_write_site() {
     //   5: CALL R0, 1, 2        (second call — PC=5 NOT in [2,4) → fallback)
     //   6: RETURN R0, 2
     let code = vec![
-        insn_ad(OP_GETIMPORT, 0, 1),    // 0
-        IMPORT_PAIRS,                   // 1 AUX
-        insn_abc(OP_CALL, 0, 1, 2),     // 2: result = someFunc()
-        insn_ad(OP_GETIMPORT, 0, 1),    // 3
-        IMPORT_PAIRS,                   // 4 AUX
-        insn_abc(OP_CALL, 0, 1, 2),     // 5: second call, outside scope
-        insn_abc(OP_RETURN, 0, 2, 0),   // 6
+        insn_ad(OP_GETIMPORT, 0, 1),  // 0
+        IMPORT_PAIRS,                 // 1 AUX
+        insn_abc(OP_CALL, 0, 1, 2),   // 2: result = someFunc()
+        insn_ad(OP_GETIMPORT, 0, 1),  // 3
+        IMPORT_PAIRS,                 // 4 AUX
+        insn_abc(OP_CALL, 0, 1, 2),   // 5: second call, outside scope
+        insn_abc(OP_RETURN, 0, 2, 0), // 6
     ];
     // LocalVar covers reg=0 only from PC=2 to PC=4 (exclusive of PC=4).
-    let locals = vec![
-        LocalVar { name: "result".to_string(), start_pc: 2, end_pc: 4, reg: 0 },
-    ];
+    let locals = vec![LocalVar {
+        name: "result".to_string(),
+        start_pc: 2,
+        end_pc: 4,
+        reg: 0,
+    }];
     let chunk = make_chunk(Proto {
         constants: vec![
             Constant::String("someFunc".to_string()),
             Constant::Import(IMPORT_PAIRS),
         ],
-        debug_info: Some(DebugInfo { locals, upvalue_names: vec![] }),
+        debug_info: Some(DebugInfo {
+            locals,
+            upvalue_names: vec![],
+        }),
         ..make_proto(code, 0, 4, "scope_enforcement")
     });
 
@@ -2128,7 +2246,8 @@ fn b11_debug_scope_enforcement_write_site() {
     // "result" must appear (from the in-scope CALL at PC=2)
     assert!(
         source.contains("result"),
-        "B0.11 scope: debug name 'result' must appear from in-scope CALL. Got:\n{}", source
+        "B0.11 scope: debug name 'result' must appear from in-scope CALL. Got:\n{}",
+        source
     );
     // The second CALL (PC=5, outside scope) must NOT re-use "result" as the
     // local name — it should get a different synthesized name.
@@ -2141,7 +2260,8 @@ fn b11_debug_scope_enforcement_write_site() {
     assert_eq!(
         local_result_count, 1,
         "B0.11 scope: 'local result' must appear exactly once (in-scope CALL only), \
-         got {} occurrences in:\n{}", local_result_count, source
+         got {} occurrences in:\n{}",
+        local_result_count, source
     );
     let _ = assign_count; // suppress unused warning
 }
@@ -2158,15 +2278,18 @@ fn b11_b10_loop_var_body_names_non_regress() {
 
     assert!(
         source.contains("item"),
-        "B0.11 non-regress: B0.10 Shape-L 'item' must still appear. Got:\n{}", source
+        "B0.11 non-regress: B0.10 Shape-L 'item' must still appear. Got:\n{}",
+        source
     );
     assert!(
         source.contains("qty"),
-        "B0.11 non-regress: B0.10 Shape-L 'qty' must still appear. Got:\n{}", source
+        "B0.11 non-regress: B0.10 Shape-L 'qty' must still appear. Got:\n{}",
+        source
     );
     assert!(
         !source.contains("v5") && !source.contains("v6"),
-        "B0.11 non-regress: raw reg names v5/v6 must not appear. Got:\n{}", source
+        "B0.11 non-regress: raw reg names v5/v6 must not appear. Got:\n{}",
+        source
     );
 }
 
@@ -2197,16 +2320,31 @@ fn b050_audit_parser_emits_debug_info_when_present_in_bytecode() {
     // This is the contract that `reg_name` relies on — if this test fails,
     // the decode path at parser/mod.rs:324-355 is broken.
     let locals = vec![
-        LocalVar { name: "foo".to_string(), start_pc: 0, end_pc: 2, reg: 0 },
-        LocalVar { name: "bar".to_string(), start_pc: 0, end_pc: 2, reg: 1 },
+        LocalVar {
+            name: "foo".to_string(),
+            start_pc: 0,
+            end_pc: 2,
+            reg: 0,
+        },
+        LocalVar {
+            name: "bar".to_string(),
+            start_pc: 0,
+            end_pc: 2,
+            reg: 1,
+        },
     ];
     let code = vec![insn_abc(OP_RETURN, 0, 1, 0)];
     let proto = make_proto_with_debug(code, 0, 2, "audit", locals);
 
-    let debug = proto.debug_info.as_ref().expect(
-        "B0.50: make_proto_with_debug must produce Some(DebugInfo)"
+    let debug = proto
+        .debug_info
+        .as_ref()
+        .expect("B0.50: make_proto_with_debug must produce Some(DebugInfo)");
+    assert_eq!(
+        debug.locals.len(),
+        2,
+        "B0.50: both LocalVar entries must round-trip"
     );
-    assert_eq!(debug.locals.len(), 2, "B0.50: both LocalVar entries must round-trip");
     assert_eq!(debug.locals[0].name, "foo");
     assert_eq!(debug.locals[0].reg, 0);
     assert_eq!(debug.locals[1].name, "bar");
@@ -2234,9 +2372,12 @@ fn b050_audit_reg_name_returns_debug_name_in_live_range() {
     // Pinning test for ctx.reg_name's scoped lookup against debug_info.
     // Lookup at PC in [start_pc, end_pc) must return the LocalVar name.
     // If this fails, B0.11's end-to-end wire-up is compromised.
-    let locals = vec![
-        LocalVar { name: "my_local".to_string(), start_pc: 2, end_pc: 6, reg: 3 },
-    ];
+    let locals = vec![LocalVar {
+        name: "my_local".to_string(),
+        start_pc: 2,
+        end_pc: 6,
+        reg: 3,
+    }];
     let code = vec![insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto_with_debug(code, 0, 4, "audit_range", locals));
     let mut ctx = DecompileContext::new(&chunk);
@@ -2251,9 +2392,12 @@ fn b050_audit_reg_name_returns_debug_name_in_live_range() {
 fn b050_audit_reg_name_ignores_debug_outside_live_range() {
     // Pinning test for scope enforcement: at PC outside [start_pc, end_pc),
     // reg_name must NOT return the debug name (B0.11 scope correctness).
-    let locals = vec![
-        LocalVar { name: "my_local".to_string(), start_pc: 2, end_pc: 6, reg: 3 },
-    ];
+    let locals = vec![LocalVar {
+        name: "my_local".to_string(),
+        start_pc: 2,
+        end_pc: 6,
+        reg: 3,
+    }];
     let code = vec![insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto_with_debug(code, 0, 4, "audit_outside", locals));
     let mut ctx = DecompileContext::new(&chunk);
@@ -2262,7 +2406,8 @@ fn b050_audit_reg_name_ignores_debug_outside_live_range() {
     let name_at_end = ctx.reg_name(&chunk.protos[0], 3, 6);
     assert_ne!(
         name_at_end, "my_local",
-        "B0.50: reg_name must NOT return 'my_local' at PC=end_pc (exclusive). Got: {}", name_at_end
+        "B0.50: reg_name must NOT return 'my_local' at PC=end_pc (exclusive). Got: {}",
+        name_at_end
     );
 }
 
@@ -2272,9 +2417,12 @@ fn b050_audit_reg_name_rejects_invalid_identifier() {
     // valid Luau identifiers (e.g. names with spaces) and fall through to
     // synthesis.  Without this guard, debug-info with exotic names would
     // emit ill-formed Luau output.
-    let locals = vec![
-        LocalVar { name: "bad name with spaces".to_string(), start_pc: 0, end_pc: 4, reg: 0 },
-    ];
+    let locals = vec![LocalVar {
+        name: "bad name with spaces".to_string(),
+        start_pc: 0,
+        end_pc: 4,
+        reg: 0,
+    }];
     let code = vec![insn_abc(OP_RETURN, 0, 1, 0)];
     let chunk = make_chunk(make_proto_with_debug(code, 0, 2, "audit_invalid", locals));
     let mut ctx = DecompileContext::new(&chunk);
@@ -2297,7 +2445,10 @@ fn b050_audit_reg_name_falls_back_without_debug_info() {
     let mut ctx = DecompileContext::new(&chunk);
 
     let name = ctx.reg_name(&chunk.protos[0], 2, 0);
-    assert!(!name.is_empty(), "B0.50: synthesis fallback must never return empty string");
+    assert!(
+        !name.is_empty(),
+        "B0.50: synthesis fallback must never return empty string"
+    );
     // And must not accidentally match any of the debug-info test names.
     assert_ne!(name, "foo");
     assert_ne!(name, "my_local");

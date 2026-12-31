@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C10Q — extend `{K="K"}` dead-local drop to any local name.
 //!
 //! C10b originally only dropped `local v_N = { K = "K" }`. The the reference
@@ -21,7 +24,10 @@ fn local_kv(name: &str, k: &str, v: &str) -> Stat {
     Stat::Local {
         names: vec![name.to_string()],
         values: vec![Expr::Table {
-            fields: vec![TableField::Named(k.to_string(), Expr::String(v.to_string()))],
+            fields: vec![TableField::Named(
+                k.to_string(),
+                Expr::String(v.to_string()),
+            )],
         }],
     }
 }
@@ -31,7 +37,9 @@ fn ret_nothing() -> Stat {
 }
 
 fn ret_name(n: &str) -> Stat {
-    Stat::Return { values: vec![Expr::Name(n.to_string())] }
+    Stat::Return {
+        values: vec![Expr::Name(n.to_string())],
+    }
 }
 
 #[test]
@@ -58,7 +66,11 @@ fn drops_multifield_kv_table_when_unused() {
         ret_nothing(),
     ];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 1, "multi-field K=K should still drop when unused");
+    assert_eq!(
+        stmts.len(),
+        1,
+        "multi-field K=K should still drop when unused"
+    );
 }
 
 #[test]
@@ -108,16 +120,17 @@ fn keeps_non_kv_table() {
         Stat::Local {
             names: vec!["Foo".to_string()],
             values: vec![Expr::Table {
-                fields: vec![TableField::Named(
-                    "Get".to_string(),
-                    Expr::Number(42.0),
-                )],
+                fields: vec![TableField::Named("Get".to_string(), Expr::Number(42.0))],
             }],
         },
         ret_nothing(),
     ];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 2, "non-K=K table must not be dropped by this pass");
+    assert_eq!(
+        stmts.len(),
+        2,
+        "non-K=K table must not be dropped by this pass"
+    );
 }
 
 #[test]

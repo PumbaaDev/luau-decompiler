@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Semantic checks on decompiled output.
 //!
 //! ── WHY THIS EXISTS ──────────────────────────────────────────────────────
@@ -57,10 +60,20 @@ pub struct Finding {
 
 impl Finding {
     fn wrong(check: &'static str, line: Option<usize>, detail: String) -> Self {
-        Finding { severity: Severity::Wrong, check, line, detail }
+        Finding {
+            severity: Severity::Wrong,
+            check,
+            line,
+            detail,
+        }
     }
     fn suspicious(check: &'static str, line: Option<usize>, detail: String) -> Self {
-        Finding { severity: Severity::Suspicious, check, line, detail }
+        Finding {
+            severity: Severity::Suspicious,
+            check,
+            line,
+            detail,
+        }
     }
 }
 
@@ -104,7 +117,11 @@ fn blank_noncode(source: &str) -> String {
             eq += 1;
             j += 1;
         }
-        if b.get(j) == Some(&b'[') { Some((eq, j + 1)) } else { None }
+        if b.get(j) == Some(&b'[') {
+            Some((eq, j + 1))
+        } else {
+            None
+        }
     };
     let blank_to = |out: &mut String, from: usize, to: usize| {
         for k in from..to {
@@ -120,7 +137,10 @@ fn blank_noncode(source: &str) -> String {
             if let Some((eq, body)) = long_open(after) {
                 let close: String = format!("]{}]", "=".repeat(eq));
                 out.push_str(&source[after..body]);
-                let end = source[body..].find(&close).map(|p| body + p).unwrap_or(b.len());
+                let end = source[body..]
+                    .find(&close)
+                    .map(|p| body + p)
+                    .unwrap_or(b.len());
                 blank_to(&mut out, body, end);
                 if end < b.len() {
                     out.push_str(&close);
@@ -129,7 +149,10 @@ fn blank_noncode(source: &str) -> String {
                     i = end;
                 }
             } else {
-                let end = source[after..].find('\n').map(|p| after + p).unwrap_or(b.len());
+                let end = source[after..]
+                    .find('\n')
+                    .map(|p| after + p)
+                    .unwrap_or(b.len());
                 blank_to(&mut out, after, end);
                 i = end;
             }
@@ -139,7 +162,10 @@ fn blank_noncode(source: &str) -> String {
         if let Some((eq, body)) = long_open(i) {
             let close: String = format!("]{}]", "=".repeat(eq));
             out.push_str(&source[i..body]);
-            let end = source[body..].find(&close).map(|p| body + p).unwrap_or(b.len());
+            let end = source[body..]
+                .find(&close)
+                .map(|p| body + p)
+                .unwrap_or(b.len());
             blank_to(&mut out, body, end);
             if end < b.len() {
                 out.push_str(&close);
@@ -176,11 +202,35 @@ fn blank_noncode(source: &str) -> String {
     out
 }
 
+/// The proto count the body-recovery check should hold the output to, read
+/// from the decompiler's own header line
+/// `-- Protos: <total> total, main=<m>[, reachable=<r>]`.
+///
+/// `reachable=` is present only when some protos are never instantiated by any
+/// closure instruction (see `reachable_proto_count`); an unreachable proto can
+/// never run, so omitting it is not a dropped body. Otherwise the total.
+pub fn header_proto_count(source: &str) -> Option<usize> {
+    let rest = source
+        .lines()
+        .take(20)
+        .find_map(|l| l.trim().strip_prefix("-- Protos:"))?
+        .trim();
+    if let Some(r) = rest
+        .split(',')
+        .find_map(|part| part.trim().strip_prefix("reachable="))
+        .and_then(|v| v.trim().parse().ok())
+    {
+        return Some(r);
+    }
+    rest.split_whitespace().next()?.parse().ok()
+}
+
 pub fn check(source: &str, proto_count: Option<usize>) -> Vec<Finding> {
     let mut out = Vec::new();
     // Reads string contents on purpose — must see the ORIGINAL source.
     check_name_body_agreement(source, &mut out);
     check_call_recovery(source, &mut out);
+    check_dropped_functions(source, &mut out);
     let code = blank_noncode(source);
     check_undefined_locals(&code, &mut out);
     check_declared_but_never_assigned(&code, &mut out);
@@ -193,10 +243,9 @@ pub fn check(source: &str, proto_count: Option<usize>) -> Vec<Finding> {
     out
 }
 
-
 // ── Check: a value computed in a branch and thrown away ───────────────────
 //
-// The shape, from a corpus module:
+// The shape, from `213_Collectibles_Tornado`:
 //
 //     local Lvl3 = Lvl2 + GetStacksBySource2 / 3.2
 //     if 0 < GetStacksBySource then
@@ -206,7 +255,7 @@ pub fn check(source: &str, proto_count: Option<usize>) -> Vec<Finding> {
 //
 // The original reassigned `Lvl3`; the lifter gave the branch arm a FRESH local
 // instead, so the `+ 2` is silently lost. Commit 26b3b9f names this family.
-// Another corpus module is the same defect on strings and
+// `734_StatModifiers_BaseConversionRate` is the same defect on strings and
 // returns the un-appended text.
 //
 // Every other check here was blind to it - a dropped value leaves no undefined
@@ -242,7 +291,9 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
     let mut reported = 0usize;
     for (i, raw) in lines.iter().enumerate() {
         let t = raw.trim();
-        let Some(rest) = t.strip_prefix("local ") else { continue };
+        let Some(rest) = t.strip_prefix("local ") else {
+            continue;
+        };
         let Some(eq) = rest.find('=') else { continue };
         let bytes = rest.as_bytes();
         if rest[eq..].starts_with("==")
@@ -264,7 +315,7 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
         // identifier is not the thing being extended: `(arg3 + arg2) / 2` is a
         // midpoint over BOTH args, not an accumulate onto `arg3`, and the
         // bytecode writes it to a fresh dead register exactly as a fresh local
-        // faithfully reproduces (measured on a corpus module `CheckOcclusion`). Stripping
+        // faithfully reproduces (measured on lv_0919 `CheckOcclusion`). Stripping
         // the paren fabricated `arg3` as the base and mis-fired. Every genuine
         // dropped accumulate this check exists for (`Lvl4 = Lvl3 + 2`,
         // `Size = arg3 + arg2.Size.X / 2`) leads with the bare base, unparenthesised,
@@ -305,8 +356,8 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
         //     if arg2 < arg1 + 0.1 then        -- recomputed inline
         //
         // Six such findings were confirmed by hand before this rule was added
-        // (one corpus module x3 with `arg4 / 2` already in the condition above it,
-        // plus three other corpus modules). It is deliberately EXACT-text:
+        // (885_Easing x3 with `arg4 / 2` already in the condition above it,
+        // 21_ClickToMove, 381_Eggs, 919_pprint). It is deliberately EXACT-text:
         // a looser match would suppress real losses, and a dropped value that
         // happens to share its spelling with a live computation is a case worth
         // missing rather than a case worth inventing.
@@ -343,11 +394,10 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
     }
 }
 
-
 // ── Check (SUSPICIOUS): a value computed in a branch arm and dropped, while a
 // nil-declared sibling binding is read after the branch ──────────────────────
 //
-// The corpus-case shape, and the exact gap that let the reverted 21-Sep name-restore
+// The rc_0047 shape, and the exact gap that let the reverted 21-Sep name-restore
 // fix GAME `declared_never_assigned` (corpus read 99.5% while the then-arm still
 // dropped its value):
 //
@@ -367,10 +417,21 @@ fn check_branch_local_discarded(code: &str, out: &mut Vec<Finding>) {
 // SUSPICIOUS, not Wrong: a legitimate program CAN have a genuinely-dead nested
 // local, so this is a strong indicator, not a proof — proving it needs the
 // bytecode's register writes, which the source-level checker does not hold. The
-// three conditions together keep it precise: (1) a nil-declared `X` (a hoisted
-// merge binding), (2) read after its declaration, (3) with a DEAD, COMPUTED
-// `local Y` nested strictly deeper than `X` (i.e. inside a branch arm) between
-// the declaration and that read.
+// conditions together keep it precise: (1) a nil-declared `X` (a hoisted merge
+// binding), (2) really READ after its declaration (an assignment or bare
+// declaration of X does not count: measured on the 13-file 2026-12-30 census:
+// Teleport `LocalPlayer4` and AxisConstraint `X3` have real reads and stay;
+// Swim `v40`, Auto_Space_Merchant `success20`, PetReplication `v72`,
+// AboveCharStack `Position` and the two RotatableRegion bindings are only ever
+// WRITTEN, and the RotatableRegion arm locals merely shadow the hoisted
+// names whose real reads sit past the 30-line locality gate), (3) with a DEAD,
+// COMPUTED `local Y` nested strictly deeper than `X` (i.e. inside a branch arm)
+// between the declaration and that read, and (4) that value was NOT re-computed
+// at the join: another line in the same window carries the same initialiser
+// text (Popout `self.ZIndex or 100`, DynamicEggOrigins `err2[k3] or 0`,
+// characterSwapUI Text9, ReactInstanceMap `result25 or "UNNAMED Component"`,
+// EaseFuncs `tbl22.Params.Direction or "In"`: five files where the arm
+// result is recomputed inline and nothing is lost).
 fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
     let lines: Vec<&str> = code.lines().collect();
     let indent = |s: &str| s.len() - s.trim_start().len();
@@ -393,7 +454,9 @@ fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
         if t.starts_with("--") {
             continue;
         }
-        let Some(rest) = t.strip_prefix("local ") else { continue };
+        let Some(rest) = t.strip_prefix("local ") else {
+            continue;
+        };
         if rest.contains('=') || rest.starts_with("function ") {
             continue;
         }
@@ -410,12 +473,18 @@ fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
 
     let mut reported = 0usize;
     for (x, xline, xindent) in &nil_decls {
-        // X must be READ after its declaration.
-        let Some(xread) = lines.iter().enumerate().skip(*xline + 1).find_map(|(k, l)| {
-            (!l.trim_start().starts_with("--")
-                && bare_idents(l).into_iter().any(|tok| tok == x.as_str()))
-            .then_some(k)
-        }) else {
+        // X must be really READ after its declaration (see the doc comment:
+        // a write or a bare declaration of X is not the join point consuming it).
+        let Some(xread) = lines
+            .iter()
+            .enumerate()
+            .skip(*xline + 1)
+            .find_map(|(k, l)| {
+                (!l.trim_start().starts_with("--")
+                    && mentions_as_read(l, x.as_str()))
+                .then_some(k)
+            })
+        else {
             continue;
         };
 
@@ -426,8 +495,26 @@ fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
         // nested dead local in the file sits "between" its declaration and read
         // by accident. Requiring the read to be close excludes them (measured:
         // 417 findings across 128 files without this gate, almost all such
-        // chunk-top matches; the corpus Text4->Text6 case has a span of 5).
+        // chunk-top matches; the rc_0047 Text4->Text6 case has a span of 5).
         if xread - xline > 30 {
+            continue;
+        }
+
+        // Re-assignment gate. If X is WRITTEN (assigned, not merely read) between
+        // its nil-declaration and its read, the join point is fed by that later
+        // assignment, not by the branch arm. A dead fresh local sitting between
+        // decl and read is then harmless (X gets a real value before the read),
+        // so the arm's "dropped" value lost nothing. This excludes the false
+        // positive where X is reassigned at the join (e.g. `local X3` ... `X3 =
+        // Min2 < v5.Y and Min2 or v5.Y` ... read X3) while a dead arm local sits
+        // in between: nothing is lost, so it is not a dropped arm value.
+        let x_reassigned_between = lines
+            .iter()
+            .enumerate()
+            .take(xread)
+            .skip(*xline + 1)
+            .any(|(_, l)| mentions_as_write(l, x.as_str()));
+        if x_reassigned_between {
             continue;
         }
 
@@ -438,7 +525,9 @@ fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
                 continue; // must be inside a nested block (a branch arm)
             }
             let t = raw.trim();
-            let Some(rest) = t.strip_prefix("local ") else { continue };
+            let Some(rest) = t.strip_prefix("local ") else {
+                continue;
+            };
             let Some(eq) = rest.find('=') else { continue };
             let bytes = rest.as_bytes();
             if rest[eq..].starts_with("==")
@@ -471,6 +560,12 @@ fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
             if !computed {
                 continue;
             }
+            // The value was RE-COMPUTED at the join: another line in the same
+            // window carries this exact initialiser, so the dead local is a
+            // scratch copy and nothing was lost (doc comment condition 4).
+            if rhs_recomputed_inline(&lines, *xline, xread, j, &rhs) {
+                continue;
+            }
             reported += 1;
             if reported <= 6 {
                 out.push(Finding::suspicious(
@@ -494,14 +589,82 @@ fn check_dropped_arm_value(code: &str, out: &mut Vec<Finding>) {
     }
 }
 
+/// True when `name` appears on `line` as a READ: present among the bare
+/// identifiers AND not merely the left-hand side of an assignment or a bare
+/// local declaration. `local X3 = X3 * v13` is a read (X3 is in the RHS);
+/// `X = nil`, `X = true` and `local X` are writes/declarations only.
+/// The first single `=` (not `==`, `~=`, `<=`, `>=`) splits LHS from RHS.
+fn mentions_as_read(line: &str, name: &str) -> bool {
+    if !bare_idents(line).iter().any(|tok| *tok == name) {
+        return false;
+    }
+    let t = line.trim_start();
+    let t = t.strip_prefix("local ").unwrap_or(t);
+    let b = t.as_bytes();
+    for i in 0..b.len() {
+        if b[i] != b'=' || (i + 1 < b.len() && b[i + 1] == b'=') {
+            continue;
+        }
+        if i > 0 && matches!(b[i - 1], b'=' | b'<' | b'>' | b'~') {
+            continue;
+        }
+        return bare_idents(&t[i + 1..]).iter().any(|tok| *tok == name);
+    }
+    true // no assignment on the line: every occurrence is a read
+}
+
+/// True when `name` appears on `line` as a WRITE (left-hand side of an
+/// assignment or a `local` re-binding): `X = ...`, `X = nil`, `local X = ...`,
+/// `X, Y = ...`. Complements `mentions_as_read`, which is true for reads only.
+/// Used by the re-assignment gate: if a nil-declared merge binding is written
+/// again between its declaration and its read, the join is fed by that later
+/// assignment rather than by the branch arm, so a dead arm local in between is
+/// harmless.
+fn mentions_as_write(line: &str, name: &str) -> bool {
+    let t = line.trim_start();
+    let b = t.as_bytes();
+    // `local X` / `local X, Y` (bare declaration, no `=`): a declaration, not a
+    // re-assignment write, so it does not count here.
+    if let Some(rest) = t.strip_prefix("local ") {
+        if !rest.contains('=') {
+            return false;
+        }
+    }
+    for i in 0..b.len() {
+        if b[i] != b'=' || (i + 1 < b.len() && b[i + 1] == b'=') {
+            continue;
+        }
+        if i > 0 && matches!(b[i - 1], b'=' | b'<' | b'>' | b'~') {
+            continue;
+        }
+        // Left-hand side is t[..i]; check `name` is among its bare identifiers.
+        if bare_idents(&t[..i]).iter().any(|tok| *tok == name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `rhs` (a dead arm local's initialiser) also appears verbatim on
+/// another line between the merge binding's declaration and its read: the
+/// value was re-computed at the join, so the dead local lost nothing.
+fn rhs_recomputed_inline(lines: &[&str], xline: usize, xread: usize, yline: usize, rhs: &str) -> bool {
+    let needle = rhs.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    lines.iter().enumerate().any(|(k, raw)| {
+        k != yline && k > xline && k < xread && !raw.trim_start().starts_with("--") && raw.contains(needle)
+    })
+}
 
 // ── Check: a function that makes calls but emitted none ───────────────────
 //
 // A dropped function body leaves NO undefined name, NO bad call and NO
 // discarded value, so every other check here scores it clean. Measured on the
-// corpus before this check existed: 8 protos emit ZERO calls where
-// the bytecode has three or more (one corpus proto loses 20,
-// another loses 15) and 27 more emit under half.
+// 1,143-file corpus before this check existed: 8 protos emit ZERO calls where
+// the bytecode has three or more (`99_BeequipTypes::_CheckReqs` loses 20,
+// `277_DragManager::OnInputBegin` loses 15) and 27 more emit under half.
 // Twenty-nine files, reported by nothing.
 //
 // The lifter writes the comparison into the header because it is the only
@@ -539,6 +702,46 @@ fn check_call_recovery(source: &str, out: &mut Vec<Finding>) {
     ));
 }
 
+// ── Check 0b: whole functions that were never emitted (p6 family L) ──────
+//
+// `check_call_recovery` only covers protos the lifter entered. A proto whose
+// NEWCLOSURE/DUPCLOSURE sat in a block the lifter discarded is never entered,
+// emits nothing and leaves nothing for any other check: svc_120_00174 lost its
+// 186-call VM `__index` that way while the header said "65 fewer calls". The
+// lifter lists such protos in a `-- dropped functions:` header line
+// (`call_recovery::dropped_protos`, reachability over the child lists); this
+// reads it back the same way.
+fn check_dropped_functions(source: &str, out: &mut Vec<Finding>) {
+    let Some(line) = source
+        .lines()
+        .take(20)
+        .find(|l| l.trim_start().starts_with("-- dropped functions:"))
+    else {
+        return;
+    };
+    let rest = line.trim_start()["-- dropped functions:".len()..].trim_start();
+    let Some(n) = rest
+        .split_whitespace()
+        .next()
+        .and_then(|w| w.parse::<usize>().ok())
+    else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    out.push(Finding::wrong(
+        "functions_dropped",
+        None,
+        format!(
+            "{} function(s) in the bytecode were never emitted: the code that \
+             creates them was lost with them ({})",
+            n,
+            rest
+        ),
+    ));
+}
+
 // ── Check 1: a function's name must match the name it uses for itself ──────
 //
 // This is the check that catches the Events.lua defect. Hand-written Luau
@@ -565,17 +768,17 @@ fn check_name_body_agreement(source: &str, out: &mut Vec<Finding>) {
 
     for d in &decls {
         // Names referenced inside string literals in this body.
-        for (line, referenced) in string_referenced_names(source, d) {
+        for (line, referenced) in string_referenced_names(source, d, &decls) {
             if referenced == d.name {
                 continue; // agrees — nothing to report
             }
             // A NESTED HELPER MAY NAME ITS PARENT, and that is correct code.
             //
-            // A corpus module declares `local function inspectItem(self)`
-            // INSIDE `function tbl.RepairInvalidEntries(arg1)` (:333),
+            // 855_Stickers.lua:342 declares `local function inspectSF(self)`
+            // INSIDE `function tbl.RepairInvalidStickersInBook(arg1)` (:333),
             // and warns under the enclosing function's name:
             //
-            //     warn("Module.RepairInvalidEntries: there are ...")
+            //     warn("Stickers.RepairInvalidStickersInBook: there are ...")
             //
             // That is what a diagnostic in a nested helper SHOULD say - the
             // caller-visible operation is the parent's. Proven nested: the
@@ -587,9 +790,9 @@ fn check_name_body_agreement(source: &str, out: &mut Vec<Finding>) {
             // Enclosure is the discriminant, and `Decl` already carries the
             // line range needed to test it. A SIBLING sharing a name is still
             // the mis-pairing shape and is still reported.
-            let referenced_encloses = decls.iter().any(|o| {
-                o.name == referenced && o.start < d.start && o.end >= d.end
-            });
+            let referenced_encloses = decls
+                .iter()
+                .any(|o| o.name == referenced && o.start < d.start && o.end >= d.end);
             if referenced_encloses {
                 continue;
             }
@@ -603,7 +806,7 @@ fn check_name_body_agreement(source: &str, out: &mut Vec<Finding>) {
             //
             // That is correct code, and identical in kind to the nested-helper
             // case above - the caller-visible operation is not this function's
-            // own name. A corpus module (evaera promise) trips it three times:
+            // own name. `rc_0270` (evaera promise) trips it three times:
             // `_new`/`new`, `_all`/`all`, `retryWithDelay`/`retry`.
             //
             // Related by convention means: the field is the referenced name
@@ -643,8 +846,29 @@ struct Decl {
 
 /// Find `function X.Y(...)`, `function X:Y(...)` and `local function Z(...)`
 /// declarations and the line range of each body.
+///
+/// THE RANGE IS FOUND BY COUNTING LUA BLOCK KEYWORDS, not by line shape.
+/// A block is opened by exactly one of `function`, `do` (which also covers
+/// `while`/`for`), `if` or `repeat`, and closed by `end` or `until` -- that is
+/// the grammar, so on well-formed output the count is exact. `elseif`/`then`/
+/// `else` open nothing. Strings and comments are blanked first, so a keyword
+/// in an error message cannot move the count.
+///
+/// The previous line-shape counter got both directions wrong on real v12
+/// output, and every range error surfaced as a false `name_body_mismatch`:
+/// * it never counted an ANONYMOUS function (`WhichDoes = function(a, b)`,
+///   `task.defer(function()`), whose `end` then closed the enclosing decl early.
+///   Brookhaven DebugVisualization: `DefinePiecewiseExpression` ended at line
+///   1918 instead of 1977, so its nested `tbl13.Until`/`ThenDoes`/`FinallyDoes`/
+///   `Evaluate` -- which correctly report under their parent's name -- lost the
+///   nested-helper exemption (4 rows).
+/// * it counted `elseif ... then` as an opener, with no matching `end`, so a
+///   range overshot into its siblings. Slayers2 PlayerProgression:
+///   `GetEarnedStats` ran to line 579 instead of 382 and swallowed `tbl.Add`'s
+///   own correct self-reference.
 fn collect_declarations(source: &str) -> Vec<Decl> {
-    let lines: Vec<&str> = source.lines().collect();
+    let code = blank_noncode(source);
+    let lines: Vec<&str> = code.lines().collect();
     let mut decls = Vec::new();
 
     for (i, raw) in lines.iter().enumerate() {
@@ -659,53 +883,99 @@ fn collect_declarations(source: &str) -> Vec<Decl> {
         } else {
             None
         };
-        let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            continue;
+        };
 
-        // Walk forward to the matching `end` by tracking block depth.
-        let mut depth = 1usize;
+        // Walk forward to the matching `end` by tracking block depth, starting
+        // ON the declaration line so a one-line body closes on itself.
+        let mut depth = 0i64;
         let mut end = i;
-        for (j, l2) in lines.iter().enumerate().skip(i + 1) {
-            let t = l2.trim();
-            if t.starts_with("function ")
-                || t.starts_with("local function ")
-                || t.ends_with(" do")
-                || t.ends_with(" then")
-                || t == "do"
-            {
-                depth += 1;
-            }
-            if t == "end" || t.starts_with("end)") || t.starts_with("end,") || t == "end;" {
-                depth -= 1;
-                if depth == 0 {
-                    end = j;
-                    break;
+        'walk: for (j, l2) in lines.iter().enumerate().skip(i) {
+            for word in l2.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                match word {
+                    "function" | "do" | "if" | "repeat" => depth += 1,
+                    "end" | "until" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = j;
+                            break 'walk;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        decls.push(Decl { name, start: i, end });
+        decls.push(Decl {
+            name,
+            start: i,
+            end,
+        });
     }
     decls
 }
 
-/// Names that appear inside string literals within a declaration's body,
-/// e.g. `error("Events.ServerCall: ...")` yields `ServerCall`.
-fn string_referenced_names(source: &str, d: &Decl) -> Vec<(usize, String)> {
+/// Names a function gives ITSELF in string literals within its own body,
+/// e.g. `error("Events.ServerCall: No event named " .. x)` yields `ServerCall`.
+///
+/// ONLY THE LEADING `Module.Function:` PREFIX OF A LITERAL COUNTS. That is the
+/// self-identifying diagnostic convention this check is built on (see the
+/// worked example above, and 855_Stickers' "Stickers.RepairInvalidStickersInBook:
+/// there are ..."). A dotted name anywhere else in a string is a reference TO
+/// some other function, and correct code is full of those. Every one of the 53
+/// `name_body_mismatch` rows in the 11-game v12 corpus at 3c5aed9 was such a
+/// reference, checked against the proto debug names in the bytecode:
+/// * preconditions naming the function that must run first --
+///   `assert(v, "ClientPlayerPerformanceSingleton.start() has not been called yet")`
+///   in `_logEvent`, "did you forget Networking.namespace(...)";
+/// * a constructor named as a format argument --
+///   `("... created via %s"):format("GetPart", "PartCache.new")` in `GetPart`;
+/// * profiler labels naming the callee -- `debug.profilebegin("CustomPet.processParallel")`.
+///
+/// Lines inside a NESTED declaration are attributed to that declaration only.
+/// A child's self-reference is evidence about the child, not about the
+/// function that encloses it: iris_API's `local function fn2` (lines 11-370)
+/// encloses `function self.NextColumn()`, whose own message names
+/// `NextColumn`, and was reported as `fn2` identifying itself as `NextColumn`.
+fn string_referenced_names(source: &str, d: &Decl, decls: &[Decl]) -> Vec<(usize, String)> {
     let lines: Vec<&str> = source.lines().collect();
+    let nested: Vec<(usize, usize)> = decls
+        .iter()
+        .filter(|o| o.start > d.start && o.end <= d.end)
+        .map(|o| (o.start, o.end))
+        .collect();
+    let in_nested = |i: usize| nested.iter().any(|&(s, e)| (s..=e).contains(&i));
     let mut found = Vec::new();
     for i in (d.start + 1)..=d.end.min(lines.len().saturating_sub(1)) {
-        let line = lines[i];
-        for lit in string_literals(line) {
-            // Take the token after a `.` — the `Module.Function` convention.
-            for part in lit.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')) {
-                if let Some((_, func)) = part.rsplit_once('.') {
-                    if func.len() > 2 && func.chars().next().is_some_and(|c| c.is_alphabetic()) {
-                        found.push((i + 1, func.to_string()));
-                    }
-                }
+        if in_nested(i) {
+            continue;
+        }
+        for lit in string_literals(lines[i]) {
+            if let Some(func) = self_identified_name(&lit) {
+                found.push((i + 1, func.to_string()));
             }
         }
     }
     found
+}
+
+/// `"Events.ServerCall: No event named "` -> `ServerCall`. The literal must
+/// START with a dotted identifier path immediately followed by `:`; anything
+/// else (a URL, a sentence mentioning `X.y()`, a bare `"PartCache.new"`) is not
+/// a self-identification and yields nothing.
+fn self_identified_name(lit: &str) -> Option<&str> {
+    let (prefix, _) = lit.split_once(':')?;
+    let is_ident = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !prefix.split('.').all(is_ident) {
+        return None;
+    }
+    let (_, func) = prefix.rsplit_once('.')?;
+    (func.len() > 2 && func.chars().next().is_some_and(|c| c.is_alphabetic())).then_some(func)
 }
 
 fn string_literals(line: &str) -> Vec<String> {
@@ -738,11 +1008,23 @@ fn string_literals(line: &str) -> Vec<String> {
 // but never bound. Decompiler-generated names (`vN`, `upval_N`, `cap_N`,
 // `argN`) are the only ones considered, because a real script's globals are
 // legitimately unbound at file scope and would produce false positives.
+/// `obj.v32` names a table field, not a local; `a..v32` is a concatenation
+/// whose right side IS a local read. The table-spill pass emits `slots.vN`.
+fn is_field_access(text: &str, start: usize) -> bool {
+    let b = text.as_bytes();
+    // `obj:v5(...)` names a METHOD, not a local: obfuscated scripts really do
+    // carry method names shaped like `v5` (NAMECALL K "v5" in the bytecode).
+    start >= 1
+        && matches!(b[start - 1], b'.' | b':')
+        && !(start >= 2 && b[start - 2] == b[start - 1])
+}
+
 fn check_undefined_locals(source: &str, out: &mut Vec<Finding>) {
     let mut bound: HashSet<String> = HashSet::new();
     let mut first_use: HashMap<String, usize> = HashMap::new();
+    let lines: Vec<&str> = source.lines().collect();
 
-    for (i, raw) in source.lines().enumerate() {
+    for (i, raw) in lines.iter().enumerate() {
         let line = raw.trim();
         if line.starts_with("--") {
             continue;
@@ -751,7 +1033,13 @@ fn check_undefined_locals(source: &str, out: &mut Vec<Finding>) {
         if let Some(rest) = line.strip_prefix("local ") {
             let names = rest.split('=').next().unwrap_or("");
             for n in names.split(',') {
-                let n = n.trim().trim_start_matches("function ").split('(').next().unwrap_or("").trim();
+                let n = n
+                    .trim()
+                    .trim_start_matches("function ")
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
                 if !n.is_empty() {
                     bound.insert(n.to_string());
                 }
@@ -777,31 +1065,120 @@ fn check_undefined_locals(source: &str, out: &mut Vec<Finding>) {
                 }
             }
         }
+        // dropped_table_key_constant (26 Sep, campaign3): a table-constructor
+        // NAMED FIELD's key — `v111 = "rbxassetid://...",` — is not a variable
+        // read even when it happens to match the `vN`/`field_N` generated-name
+        // shape. Roblox bytecode genuinely carries string constants like
+        // "v111" as table keys (confirmed via `constant_to_expr`'s Table arm
+        // reading `Constant::String("v111")` straight out of the DupTable
+        // template — see Slayers2 ReplicatedStorage_CAM_Global_Rarities.luac
+        // proto 0 K[38]); this checker's line-based token scan below cannot
+        // tell that apart from a bare-name READ of an unbound `v111`.
+        //
+        // `table_key_field_span` only recognises the exact shape our OWN
+        // emitter produces for a Named table field (emit.rs: `name = value`
+        // per field, comma-joined, no trailing comma on the last field before
+        // `}`) — a single top-level `ident = ...` immediately followed by a
+        // `,`-terminated line or by a bare `}`/`};`/`},` closer. A real
+        // top-level reassignment statement (`field_28 = false`) never sits
+        // directly before a closing-brace line and is never comma-terminated
+        // (both are invalid standalone Luau), so this cannot mask one of
+        // those. It only widens the token scan's start past the key so the
+        // rest of the line (the VALUE) is still checked normally.
+        let key_span_end = table_key_field_span(line, &lines, i);
+
         // Uses of decompiler-generated identifiers.
-        for tok in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-            if is_generated_name(tok) {
-                first_use.entry(tok.to_string()).or_insert(i + 1);
+        let scan = &line[key_span_end..];
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut word_start: Option<usize> = None;
+        for (pos, c) in scan
+            .char_indices()
+            .chain(std::iter::once((scan.len(), ' ')))
+        {
+            match (is_word(c), word_start) {
+                (true, None) => word_start = Some(pos),
+                (false, Some(start)) => {
+                    let tok = &scan[start..pos];
+                    if is_generated_name(tok) && !is_field_access(scan, start) {
+                        first_use.entry(tok.to_string()).or_insert(i + 1);
+                    }
+                    word_start = None;
+                }
+                _ => {}
             }
         }
     }
 
-    let mut unbound: Vec<(&String, &usize)> =
-        first_use.iter().filter(|(n, _)| !bound.contains(n.as_str())).collect();
+    let mut unbound: Vec<(&String, &usize)> = first_use
+        .iter()
+        .filter(|(n, _)| !bound.contains(n.as_str()))
+        .collect();
     unbound.sort_by_key(|(_, line)| **line);
 
     for (name, line) in unbound.iter().take(8) {
         out.push(Finding::wrong(
             "undefined_local",
             Some(**line),
-            format!("`{}` is read but never assigned — the output would error at runtime", name),
+            format!(
+                "`{}` is read but never assigned — the output would error at runtime",
+                name
+            ),
         ));
     }
     if unbound.len() > 8 {
         out.push(Finding::wrong(
             "undefined_local",
             None,
-            format!("... and {} further undefined identifiers", unbound.len() - 8),
+            format!(
+                "... and {} further undefined identifiers",
+                unbound.len() - 8
+            ),
         ));
+    }
+}
+
+/// Returns the byte offset in `line` (trimmed) just past a leading table-key
+/// `ident = ` prefix, if `line` at index `idx` structurally matches a Named
+/// table-constructor field the way this project's own emitter renders one —
+/// see the call site in `check_undefined_locals` for why this exact shape is
+/// safe to trust. Returns 0 (scan the whole line) when the shape does not
+/// match, which is the conservative default: no key is masked in that case.
+fn table_key_field_span(line: &str, lines: &[&str], idx: usize) -> usize {
+    // Identifier: [A-Za-z_][A-Za-z0-9_]*
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return 0;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let mut j = i;
+    while j < bytes.len() && bytes[j] == b' ' {
+        j += 1;
+    }
+    // A single `=`, not `==`.
+    if j >= bytes.len() || bytes[j] != b'=' || bytes.get(j + 1) == Some(&b'=') {
+        return 0;
+    }
+    let after_eq = j + 1;
+    if line.starts_with("local ") || line.starts_with("for ") {
+        return 0;
+    }
+    // Either this line itself is comma-terminated (a non-last field), or the
+    // next non-blank, non-comment line is the table's closer (the last
+    // field). Both are shapes only the table-constructor printer produces.
+    let is_comma_terminated = line.trim_end().ends_with(',');
+    let next_is_closer = lines[idx + 1..]
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with("--"))
+        .map(|l| l == "}" || l.starts_with("},") || l.starts_with("};"))
+        .unwrap_or(false);
+    if is_comma_terminated || next_is_closer {
+        after_eq
+    } else {
+        0
     }
 }
 
@@ -838,8 +1215,8 @@ fn is_generated_name(tok: &str) -> bool {
 // Found in `ReplicatedStorage.Badges`: a helper is inlined at 25 call sites
 // with only its receiver substituted --
 //
-//     if Counter.Count then
-//         Counter.Count = v12      -- v12 declared at chunk top, never assigned
+//     if Honey.Count then
+//         Honey.Count = v12      -- v12 declared at chunk top, never assigned
 //     end
 //
 // -- so 25 badge counts are set to nil. `undefined_local` sees the top-level
@@ -895,7 +1272,9 @@ fn check_declared_but_never_assigned(source: &str, out: &mut Vec<Finding>) {
         if t.starts_with("--") {
             continue;
         }
-        let Some(rest) = t.strip_prefix("local ") else { continue };
+        let Some(rest) = t.strip_prefix("local ") else {
+            continue;
+        };
         if rest.contains('=') || rest.starts_with("function ") {
             continue;
         }
@@ -919,7 +1298,9 @@ fn check_declared_but_never_assigned(source: &str, out: &mut Vec<Finding>) {
         }
         // `a = ...`, `a, b = ...`, `local a = ...`, and compound `a += ...`
         let stripped = t.strip_prefix("local ").unwrap_or(t);
-        let Some(eq) = stripped.find('=') else { continue };
+        let Some(eq) = stripped.find('=') else {
+            continue;
+        };
         // skip comparisons: ==, ~=, <=, >=
         let bytes = stripped.as_bytes();
         if stripped[eq..].starts_with("==")
@@ -973,15 +1354,15 @@ fn check_declared_but_never_assigned(source: &str, out: &mut Vec<Finding>) {
             })
             .count()
             .saturating_sub(1); // minus the declaration
-        // WHERE IT IS READ, not just where it is declared.
-        //
-        // The declaration of a hoisted free variable sits in the chunk-top
-        // block, inside no function, so a report carrying only that line
-        // cannot be joined to any lifter trace: the proto column reads `-`
-        // and the only remaining join key is the register NUMBER, which
-        // repeats across protos and produced a table that read one file as
-        // "admitted and still broken" when no such contradiction existed.
-        // The read site is inside the function that actually lost the value.
+                                // WHERE IT IS READ, not just where it is declared.
+                                //
+                                // The declaration of a hoisted free variable sits in the chunk-top
+                                // block, inside no function, so a report carrying only that line
+                                // cannot be joined to any lifter trace: the proto column reads `-`
+                                // and the only remaining join key is the register NUMBER, which
+                                // repeats across protos and produced a table that read one file as
+                                // "admitted and still broken" when no such contradiction existed.
+                                // The read site is inside the function that actually lost the value.
         let first_read = lines
             .iter()
             .enumerate()
@@ -1092,7 +1473,9 @@ fn check_discarded_table_writes(source: &str, out: &mut Vec<Finding>) {
         }
         // `local <name> = {` inside a loop, where <name> is generated
         if let Some(rest) = t.strip_prefix("local ") {
-            let Some((name, tail)) = rest.split_once('=') else { continue };
+            let Some((name, tail)) = rest.split_once('=') else {
+                continue;
+            };
             let name = name.trim();
             if !tail.trim().starts_with('{') {
                 continue;
@@ -1127,9 +1510,25 @@ fn check_discarded_table_writes(source: &str, out: &mut Vec<Finding>) {
 // `script:Parent()` is not merely odd, it errors: Parent is a property.
 // A GETTABLEKS was emitted as a NAMECALL.
 const ROBLOX_PROPERTIES: &[&str] = &[
-    "Parent", "Name", "ClassName", "Value", "Position", "CFrame", "Size",
-    "Transparency", "Anchored", "CanCollide", "Character", "LocalPlayer",
-    "Text", "Visible", "Enabled", "Health", "WalkSpeed", "PlaceId", "JobId",
+    "Parent",
+    "Name",
+    "ClassName",
+    "Value",
+    "Position",
+    "CFrame",
+    "Size",
+    "Transparency",
+    "Anchored",
+    "CanCollide",
+    "Character",
+    "LocalPlayer",
+    "Text",
+    "Visible",
+    "Enabled",
+    "Health",
+    "WalkSpeed",
+    "PlaceId",
+    "JobId",
 ];
 
 /// Receivers that are unambiguously Roblox Instances. Anything else may be a
@@ -1191,16 +1590,25 @@ pub fn format_report(findings: &[Finding]) -> String {
     if findings.is_empty() {
         return "no semantic defects found".to_string();
     }
-    let wrong = findings.iter().filter(|f| f.severity == Severity::Wrong).count();
+    let wrong = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Wrong)
+        .count();
     let susp = findings.len() - wrong;
     let mut s = format!("{} provably wrong, {} suspicious\n", wrong, susp);
     for f in findings {
-        let loc = f.line.map(|l| format!("line {}", l)).unwrap_or_else(|| "file".into());
+        let loc = f
+            .line
+            .map(|l| format!("line {}", l))
+            .unwrap_or_else(|| "file".into());
         let sev = match f.severity {
             Severity::Wrong => "WRONG",
             Severity::Suspicious => "SUSPECT",
         };
-        s.push_str(&format!("  [{}] {} ({}): {}\n", sev, f.check, loc, f.detail));
+        s.push_str(&format!(
+            "  [{}] {} ({}): {}\n",
+            sev, f.check, loc, f.detail
+        ));
     }
     s
 }
@@ -1209,9 +1617,58 @@ pub fn format_report(findings: &[Finding]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_field_named_like_a_generated_local_is_not_an_undefined_read() {
+        let field = check(
+            "slots.v32 = 1
+print(slots.v32)
+",
+            None,
+        );
+        assert!(!field.iter().any(|f| f.check == "undefined_local"));
+        let bare = check(
+            "print(v32)
+",
+            None,
+        );
+        assert!(bare.iter().any(|f| f.check == "undefined_local"));
+        let concat = check(
+            "print(\"a\"..v32)
+",
+            None,
+        );
+        assert!(
+            concat.iter().any(|f| f.check == "undefined_local"),
+            "`..v32` is a local read"
+        );
+    }
+
+    #[test]
+    fn a_method_named_like_a_generated_local_is_not_an_undefined_read() {
+        // Obfuscated bytecode carries real method names such as "v5"
+        // (NAMECALL K "v5"); `self:v5(x)` is a method call, not a local read.
+        let method = check(
+            "local r = self:v5(arg1)
+return r
+",
+            None,
+        );
+        assert!(
+            !method.iter().any(|f| f.check == "undefined_local"),
+            "{method:?}"
+        );
+        let bare = check(
+            "local r = v5(arg1)
+return r
+",
+            None,
+        );
+        assert!(bare.iter().any(|f| f.check == "undefined_local"));
+    }
+
     // ── branch_local_discarded: all three conditions are load-bearing ──────
     //
-    // The positive case is a corpus module reduced to its shape.
+    // The positive case is `213_Collectibles_Tornado` reduced to its shape.
     // Each negative below removes exactly ONE condition, so a fix that widens
     // any of them turns that test red rather than silently inflating findings.
 
@@ -1241,7 +1698,10 @@ local Lvl5 = Lvl3 * m
 local x = game.Workspace
 print(game)
 ";
-        assert!(!fires(src), "an unused local that extends nothing is not this defect");
+        assert!(
+            !fires(src),
+            "an unused local that extends nothing is not this defect"
+        );
     }
 
     #[test]
@@ -1251,7 +1711,10 @@ print(game)
 local c = a + 2
 print(c, b)
 ";
-        assert!(!fires(src), "a local that is read again has not been dropped");
+        assert!(
+            !fires(src),
+            "a local that is read again has not been dropped"
+        );
     }
 
     #[test]
@@ -1262,13 +1725,15 @@ print(c, b)
 local ext = base + 2
 print(other)
 ";
-        assert!(!fires(src), "a base that is never read afterwards proves nothing");
+        assert!(
+            !fires(src),
+            "a base that is never read afterwards proves nothing"
+        );
     }
-
 
     #[test]
     fn ignores_a_value_that_is_recomputed_inline() {
-        // Condition 4, from a corpus module: the local is dead, but the same
+        // Condition 4, from 21_ClickToMove: the local is dead, but the same
         // expression is evaluated again at the use site, so nothing was lost.
         let src = "local v34 = arg1 + 0.1
 if arg2 < arg1 + 0.1 then
@@ -1281,14 +1746,17 @@ print(arg1)
 
     #[test]
     fn still_reports_a_value_computed_only_once() {
-        // A corpus module: the expression appears nowhere else, so the
+        // 859_StickerPlacer: the expression appears nowhere else, so the
         // computation really is discarded. This is the case condition 4 must
         // NOT swallow.
         let src = "local Size = arg3 + arg2.Size.X / 2
 local id = f(arg2)
 if id then g(arg3) end
 ";
-        assert!(fires(src), "a value computed once and never read is still a defect");
+        assert!(
+            fires(src),
+            "a value computed once and never read is still a defect"
+        );
     }
     #[test]
     fn a_word_inside_a_string_is_not_an_identifier() {
@@ -1301,7 +1769,10 @@ end
 print(\"Lvl3 done\")
 local z = Lvl3 * 2
 ";
-        assert!(fires(src), "a string mentioning the name must not suppress the finding");
+        assert!(
+            fires(src),
+            "a string mentioning the name must not suppress the finding"
+        );
     }
 
     /// The Events.lua defect: names paired with the wrong bodies.
@@ -1313,7 +1784,28 @@ local z = Lvl3 * 2
     // it, including the case that must stay silent.
 
     fn fires_calls(src: &str) -> bool {
-        check(src, None).iter().any(|f| f.check == "calls_not_emitted")
+        check(src, None)
+            .iter()
+            .any(|f| f.check == "calls_not_emitted")
+    }
+
+    fn fires_dropped(src: &str) -> bool {
+        check(src, None).iter().any(|f| f.check == "functions_dropped")
+    }
+
+    #[test]
+    fn reports_a_function_that_was_never_emitted() {
+        let src = "-- dropped functions: 1 proto(s) never emitted, 186 call(s) in total: \
+                   #78 __index@591 (186 calls)\nlocal x = 1\n";
+        assert!(fires_dropped(src), "a dropped function must be reported");
+    }
+
+    #[test]
+    fn dropped_functions_silent_without_the_line_or_beyond_the_header() {
+        assert!(!fires_dropped("-- Protos: 6 total, main=5\nlocal x = 1\n"));
+        let mut src = "local a = 1\n".repeat(30);
+        src.push_str("-- dropped functions: 1 proto(s) never emitted, 1 call(s) in total: #1 f@1 (1 calls)\n");
+        assert!(!fires_dropped(&src), "only the header counts");
     }
 
     #[test]
@@ -1347,10 +1839,16 @@ local x = 1
         // Only the first 20 lines are the header; a later line mentioning it
         // is file content, not evidence.
         let mut src = String::new();
-        for _ in 0..30 { src.push_str("local a = 1
-"); }
-        src.push_str("-- call recovery: 3 proto(s) emitted 9 fewer call(s) than the bytecode contains
-");
+        for _ in 0..30 {
+            src.push_str(
+                "local a = 1
+",
+            );
+        }
+        src.push_str(
+            "-- call recovery: 3 proto(s) emitted 9 fewer call(s) than the bytecode contains
+",
+        );
         assert!(!fires_calls(&src));
     }
     #[test]
@@ -1374,7 +1872,7 @@ end
     /// An internal or extended VARIANT naming the function it implements is
     /// correct code, not a mis-pairing.
     ///
-    /// A corpus module (evaera promise) tripped this three times. `_new` is the
+    /// `rc_0270` (evaera promise) tripped this three times. `_new` is the
     /// internal constructor `Promise.new` delegates to, and its error text
     /// names the public entry point because that is what the caller invoked.
     /// Same for `_all`/`all` and `retryWithDelay`/`retry`.
@@ -1441,6 +1939,121 @@ end
         );
     }
 
+    fn fires_name_body(src: &str) -> bool {
+        check(src, None)
+            .iter()
+            .any(|x| x.check == "name_body_mismatch")
+    }
+
+    /// A string that MENTIONS a sibling is not the body identifying itself.
+    /// AdoptMe performance-logger `_logEvent` asserts that `start` ran first;
+    /// BloxFruits PartCache passes "PartCache.new" as a format argument;
+    /// PetSimulator99 CustomPet labels a profiler zone with its callee. All
+    /// correctly paired in the bytecode (proto debug names agree).
+    #[test]
+    fn a_sibling_mentioned_in_a_message_is_not_a_self_reference() {
+        let src = r#"
+function tbl.start()
+    return 1
+end
+function tbl.new(arg1)
+    return arg1
+end
+function tbl._logEvent(arg1)
+    assert(v4, "ClientPlayerPerformanceSingleton.start() has not been called yet")
+    error("did you forget Networking.start(...)? detail: " .. arg1)
+end
+function tbl:GetPart()
+    assert(v5 == tbl, ("Call it via %s"):format("GetPart", "PartCache.new"))
+    debug.profilebegin("CustomPet.start")
+end
+"#;
+        assert!(!fires_name_body(src), "{:?}", check(src, None));
+    }
+
+    /// An anonymous function (`key = function(...)`) opens a block. Uncounted,
+    /// its `end` closed `DefinePiecewiseExpression` early and its nested
+    /// helpers lost the may-name-their-parent exemption (Brookhaven
+    /// DebugVisualization, 4 rows).
+    #[test]
+    fn anonymous_function_does_not_truncate_the_enclosing_range() {
+        let src = r#"
+function tbl.DefinePiecewiseExpression()
+    local tbl13 = {
+        WhichDoes = function(arg1, arg2)
+            return tbl13
+        end
+    }
+    function tbl13.Until(arg1, arg2)
+        error("DebugVisualization.DefinePiecewiseExpression: Cannot call Until")
+    end
+    return tbl13
+end
+"#;
+        assert!(!fires_name_body(src), "{:?}", check(src, None));
+    }
+
+    /// `elseif ... then` opens no block. Counted as one, `GetEarnedStats` ran
+    /// past its own `end` into its sibling and took `Add`'s self-reference as
+    /// its own (Slayers2 PlayerProgression).
+    #[test]
+    fn elseif_does_not_extend_the_range_into_a_sibling() {
+        let src = r#"
+do
+    function tbl.GetEarnedStats(arg1)
+        if arg1 == 1 then
+            return 1
+        elseif arg1 == 2 then
+            return 2
+        end
+        return 0
+    end
+    function tbl.Add(arg1)
+        error("PlayerProgression.Add: is server-only")
+    end
+end
+"#;
+        assert!(!fires_name_body(src), "{:?}", check(src, None));
+    }
+
+    /// A nested child's self-reference belongs to the child, not to the
+    /// function enclosing it (iris_API `fn2` enclosing `self.NextColumn`).
+    #[test]
+    fn nested_child_self_reference_is_not_the_parents() {
+        let src = r#"
+local function fn2(arg1)
+    local self = {}
+    function self.NextColumn()
+        error("Iris.NextColumn: can only be called directly within a table")
+    end
+    return self
+end
+function tbl.Other()
+    return 1
+end
+"#;
+        assert!(!fires_name_body(src), "{:?}", check(src, None));
+    }
+
+    /// The exact range also RAISES recall: a mis-paired body whose
+    /// self-reference sits after an anonymous closure was invisible to the
+    /// old counter, which ended the range at the closure's `end)`.
+    #[test]
+    fn mismatch_after_an_anonymous_closure_still_fires() {
+        let src = r#"
+function tbl.Create(arg1)
+    task.defer(function()
+        print(arg1)
+    end)
+    error("Events.ServerCall: No event named " .. arg1)
+end
+function tbl.ServerCall(arg1)
+    return arg1
+end
+"#;
+        assert!(fires_name_body(src), "{:?}", check(src, None));
+    }
+
     #[test]
     fn catches_undefined_generated_locals() {
         let src = "local service3 = {v9}\nreturn service3\n";
@@ -1448,10 +2061,98 @@ end
         assert!(f.iter().any(|x| x.check == "undefined_local"));
     }
 
+    // ── dropped_table_key_constant: a table-key that merely LOOKS like a
+    // generated name is not a read ────────────────────────────────────────
+    //
+    // Roblox bytecode genuinely carries string constants like "v111" as
+    // table keys (Slayers2 ReplicatedStorage_CAM_Global_Rarities.luac proto 0
+    // K[38]); the decompiler emits them as ordinary Named fields, and the
+    // token scan above must not mistake `v111 = value,` for a bare read of
+    // an unbound `v111`.
+
+    #[test]
+    fn ignores_a_table_key_that_looks_generated_middle_of_table() {
+        let src =
+            "local tbl = {\n    v111 = \"a\",\n    v11 = \"b\",\n    v1 = \"c\"\n}\nreturn tbl\n";
+        let f = check(src, None);
+        assert!(
+            !f.iter().any(|x| x.check == "undefined_local"),
+            "table-constructor keys must not be read as unbound locals: {:?}",
+            f
+        );
+    }
+
+    #[test]
+    fn ignores_a_table_key_that_looks_generated_last_field() {
+        // The last field before `}` carries no trailing comma (emit.rs only
+        // joins non-last fields), so this exercises the next-line-is-closer
+        // branch of the detector rather than the trailing-comma branch.
+        let src = "local tbl = {\n    v2 = \"only\"\n}\nreturn tbl\n";
+        let f = check(src, None);
+        assert!(
+            !f.iter().any(|x| x.check == "undefined_local"),
+            "a last-field table key must not be read as unbound: {:?}",
+            f
+        );
+    }
+
+    #[test]
+    fn still_catches_a_generated_name_used_as_a_table_value() {
+        // The exclusion only widens the scan past the KEY; a genuinely
+        // undefined name on the VALUE side of the same kind of line must
+        // still be caught.
+        let src = "local tbl = {\n    Real = v9\n}\nreturn tbl\n";
+        let f = check(src, None);
+        assert!(
+            f.iter().any(|x| x.check == "undefined_local"),
+            "an undefined value must still be flagged: {:?}",
+            f
+        );
+    }
+
+    #[test]
+    fn still_catches_a_generated_name_reassigned_outside_a_table() {
+        // Same textual shape (`ident = value`) but at statement level, not a
+        // table key: not comma-terminated and not followed by a closing
+        // brace, so the exclusion must not apply.
+        let src = "v9 = 1\nreturn v9\n";
+        let f = check(src, None);
+        assert!(
+            f.iter().any(|x| x.check == "undefined_local"),
+            "a real top-level reassignment must not be masked by the table-key exclusion: {:?}",
+            f
+        );
+    }
+
     #[test]
     fn catches_dropped_bodies() {
         let src = "local tbl = {}\nreturn {}\n";
         let f = check(src, Some(32));
+        assert!(f.iter().any(|x| x.check == "bodies_dropped"));
+    }
+
+    /// The header's `reachable=` count, when present, is what the output is
+    /// held to: protos no closure instruction instantiates can never run.
+    #[test]
+    fn header_proto_count_prefers_reachable() {
+        let full = "-- Protos: 13 total, main=12\nreturn 1\n";
+        assert_eq!(header_proto_count(full), Some(13));
+        let pruned = "-- Protos: 13 total, main=12, reachable=2\nreturn 1\n";
+        assert_eq!(header_proto_count(pruned), Some(2));
+        assert_eq!(header_proto_count("return 1\n"), None);
+    }
+
+    /// One live module: 13 protos, `<main>` is `DUPCLOSURE R0 proto(0);
+    /// RETURN R0` and proto 0 is `return game`. The output below IS the whole
+    /// program, so it must not be reported as dropping bodies - but the same
+    /// output held to all 13 protos still is.
+    #[test]
+    fn unreachable_protos_are_not_dropped_bodies() {
+        let src = "-- Protos: 13 total, main=12, reachable=2\n\
+                   local function fn()\n    return game\nend\nreturn fn\n";
+        let f = check(src, header_proto_count(src));
+        assert!(!f.iter().any(|x| x.check == "bodies_dropped"), "{:?}", f);
+        let f = check(src, Some(13));
         assert!(f.iter().any(|x| x.check == "bodies_dropped"));
     }
 

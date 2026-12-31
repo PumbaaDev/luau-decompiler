@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C10V — extend `is_generic_vn` to cover decompiler-generated prefixes
 //! beyond `v\d+`: `result\d+`, `fn\d+`, `tbl\d+`, `arg\d+`.
 //!
@@ -26,14 +29,21 @@ fn ret_nothing() -> Stat {
 }
 
 fn ret_name(n: &str) -> Stat {
-    Stat::Return { values: vec![Expr::Name(n.to_string())] }
+    Stat::Return {
+        values: vec![Expr::Name(n.to_string())],
+    }
 }
 
 #[test]
 fn drops_dead_result_empty_table() {
     let mut stmts = vec![local_empty_table("result32"), ret_nothing()];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 1, "dead `local result32 = {{}}` should drop: {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        1,
+        "dead `local result32 = {{}}` should drop: {:?}",
+        stmts
+    );
 }
 
 #[test]
@@ -71,7 +81,12 @@ fn keeps_user_named_local_with_prefix_substring() {
     // tail is not all digits. Must not match the generic gate.
     let mut stmts = vec![local_empty_table("result_total"), ret_nothing()];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 2, "user-shaped name must NOT drop: {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        2,
+        "user-shaped name must NOT drop: {:?}",
+        stmts
+    );
 }
 
 #[test]
@@ -79,7 +94,11 @@ fn keeps_bare_prefix_without_digits() {
     // Plain `result` (no digits) is a plausible user local; do not touch.
     let mut stmts = vec![local_empty_table("result"), ret_nothing()];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 2, "bare `result` is a user name, must NOT drop");
+    assert_eq!(
+        stmts.len(),
+        2,
+        "bare `result` is a user name, must NOT drop"
+    );
 }
 
 #[test]
@@ -95,5 +114,10 @@ fn keeps_result_with_downstream_reassignment() {
         },
     ];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 2, "must NOT drop when later reassigned: {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        2,
+        "must NOT drop when later reassigned: {:?}",
+        stmts
+    );
 }

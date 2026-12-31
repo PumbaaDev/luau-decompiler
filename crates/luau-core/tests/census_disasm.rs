@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Exact-map disassembly dump — census tooling, not a gate.
 //!
 //! `disassemble --opmap` consults only the pooled store, so with no store it
@@ -25,8 +28,8 @@ fn dump_exact_disasm() {
         eprintln!("SKIP: set CENSUS_OUT=<dir>");
         return;
     };
-    let db_path = std::env::var("CENSUS_DB")
-        .unwrap_or_else(|_| "opmap_db/roblox_v9_live.json".to_string());
+    let db_path =
+        std::env::var("CENSUS_DB").unwrap_or_else(|_| "opmap_db/roblox_v9_live.json".to_string());
     let (db, warnings) = OpmapDb::load(Path::new(&db_path)).expect("load opmap db");
     for w in &warnings {
         eprintln!("DB WARNING: {}", w);
@@ -43,7 +46,11 @@ fn dump_exact_disasm() {
 
     let (mut hits, mut misses) = (0usize, 0usize);
     for p in &files {
-        let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let stem = p
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         let Ok(data) = std::fs::read(p) else { continue };
         let Ok(mut chunk) = luau_core::parser::parse(&data) else {
             eprintln!("PARSEFAIL\t{}", stem);
@@ -62,7 +69,10 @@ fn dump_exact_disasm() {
             let _ = exact.remap_chunk(&mut chunk);
         }
         let body = luau_core::disasm::disassemble(&chunk, true);
-        let text = format!("; census exact-map disasm — db entry \"{}\", applied verbatim\n{}", id, body);
+        let text = format!(
+            "; census exact-map disasm — db entry \"{}\", applied verbatim\n{}",
+            id, body
+        );
         std::fs::write(Path::new(&outdir).join(format!("{}.dis", stem)), text).expect("write");
         hits += 1;
     }

@@ -8,6 +8,8 @@ jobs:
   build-and-test:
     name: Build & test (stable)
     runs-on: ubuntu-latest
+    env:
+      RUST_MIN_STACK: "16777216"
     steps:
       - name: Checkout
         uses: actions/checkout@v4

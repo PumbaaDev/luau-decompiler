@@ -10,13 +10,15 @@ members = [
     "crates/luau-core",
     "crates/luau-cli",
     "crates/luau-compiler",
-    "crates/luau-ffi",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
+authors = ["PumbaaDev"]
+repository = "https://github.com/PumbaaDev/luau-decompiler"
+homepage = "https://github.com/PumbaaDev/luau-decompiler"
 
 [workspace.dependencies]
 anyhow = "1"

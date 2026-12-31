@@ -1,16 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! The rebind peek must not fire on self-mutation.
 //!
 //! `store_complex` asks `ctx.reg_name` for a fresh hint on every write. When
 //! the uniquifier has bumped its counter the hint differs (`Lvl3` -> `Lvl4`),
 //! which used to read as a semantic rebind and emit
 //! `local Lvl4 = Lvl3 + 2` inside a branch arm - so the value never reached the
-//! `Lvl3` used after it. A corpus module lost a `+ 2` that way.
+//! `Lvl3` used after it. 213_Tornado lost a `+ 2` that way.
 //!
 //! The predicate that separates an accumulate from a rebind is pinned here.
 //! Two earlier attempts failed on exactly the cases these tests fix in place:
 //!
-//!   * comparing NAME STEMS collapsed `max3`/`max6`/`max9` in a corpus module's
-//!     RK4 integrator into one `max`, summing one value four times;
+//!   * comparing NAME STEMS collapsed `max3`/`max6`/`max9` in RootCamera's
+//!     rk4Integrator into one `max`, summing one value four times;
 //!   * accepting ANY expression that mentions the name rewrote
 //!     `local VREnabled6 = VRService.VREnabled` into
 //!     `VRService = VRService.VREnabled`, destroying the service reference.
@@ -32,7 +35,11 @@ fn name(n: &str) -> Expr {
 }
 
 fn binop(l: Expr, op: BinOp, r: Expr) -> Expr {
-    Expr::BinOp { op, left: Box::new(l), right: Box::new(r) }
+    Expr::BinOp {
+        op,
+        left: Box::new(l),
+        right: Box::new(r),
+    }
 }
 
 #[test]
@@ -44,8 +51,8 @@ fn arithmetic_on_itself_is_an_accumulate() {
 
 #[test]
 fn concat_onto_itself_is_an_accumulate() {
-    // `Op = Op .. " items)"` - a corpus module
-    let v = binop(name("Op"), BinOp::Concat, Expr::String(" items)".into()));
+    // `Op = Op .. " Bees)"` - 734_StatModifiers_BaseConversionRate
+    let v = binop(name("Op"), BinOp::Concat, Expr::String(" Bees)".into()));
     assert!(is_accumulate(&v, "Op"));
 }
 
@@ -60,8 +67,11 @@ fn nested_reference_still_counts() {
 #[test]
 fn a_field_read_of_itself_is_not_an_accumulate() {
     // `VRService.VREnabled` NARROWS the service into a bool; the service is
-    // still needed. Accepting this destroyed a corpus module.
-    let v = Expr::Field { object: Box::new(name("VRService")), field: "VREnabled".into() };
+    // still needed. Accepting this destroyed 25_RootCamera.
+    let v = Expr::Field {
+        object: Box::new(name("VRService")),
+        field: "VREnabled".into(),
+    };
     assert!(!is_accumulate(&v, "VRService"));
 }
 
@@ -86,8 +96,8 @@ fn a_fresh_value_is_not_an_accumulate() {
 //     Pool = Name2                              -- the MOVE
 //     local Name3 = (Pool .. self.Pool) .. " "  -- extends the SCRATCH name
 //
-// so the direct guard cannot see the accumulate. A corpus module lost its pool
-// name this way; another corpus module had its Add branch return a fresh local
+// so the direct guard cannot see the accumulate. 819_StatReqs lost its pool
+// name this way; 748_CogsPerRound had its Add branch return a fresh local
 // while its Mul branch, which needs no alias, correctly wrote back to `Op`.
 
 use crate::ast::Stat;
@@ -98,8 +108,7 @@ fn is_accumulate_via_alias(prev: Option<&Stat>, value: &Expr, carried: &str) -> 
         return false;
     }
     if let Some(Stat::Assign { targets, values }) = prev {
-        if let (Some(Expr::Name(alias)), Some(Expr::Name(src))) =
-            (targets.first(), values.first())
+        if let (Some(Expr::Name(alias)), Some(Expr::Name(src))) = (targets.first(), values.first())
         {
             return src == carried && expr_references_name(value, alias);
         }
@@ -108,14 +117,21 @@ fn is_accumulate_via_alias(prev: Option<&Stat>, value: &Expr, carried: &str) -> 
 }
 
 fn move_stmt(dst: &str, src: &str) -> Stat {
-    Stat::Assign { targets: vec![name(dst)], values: vec![name(src)] }
+    Stat::Assign {
+        targets: vec![name(dst)],
+        values: vec![name(src)],
+    }
 }
 
 #[test]
 fn a_concat_through_a_move_alias_is_an_accumulate() {
     // Pool = Name2 ; Name2 = (Pool .. x) .. " "
     let prev = move_stmt("Pool", "Name2");
-    let v = binop(binop(name("Pool"), BinOp::Concat, name("x")), BinOp::Concat, name("sp"));
+    let v = binop(
+        binop(name("Pool"), BinOp::Concat, name("x")),
+        BinOp::Concat,
+        name("sp"),
+    );
     assert!(is_accumulate_via_alias(Some(&prev), &v, "Name2"));
 }
 
@@ -137,6 +153,9 @@ fn without_a_preceding_move_there_is_no_alias() {
 fn a_non_binop_through_an_alias_still_does_not_count() {
     // `X = X.field` narrows; the alias must not smuggle that past the BinOp gate.
     let prev = move_stmt("Pool", "Name2");
-    let v = Expr::Field { object: Box::new(name("Pool")), field: "Size".into() };
+    let v = Expr::Field {
+        object: Box::new(name("Pool")),
+        field: "Size".into(),
+    };
     assert!(!is_accumulate_via_alias(Some(&prev), &v, "Name2"));
 }

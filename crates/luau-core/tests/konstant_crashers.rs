@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C4 bonus — Konstant V2.1 crasher regression fixtures.
 //!
 //! Konstant V2.1 (the decompiler this project aims to beat) is known to crash
@@ -47,22 +50,22 @@ use luau_core::decompiler::{decompile_proto, DecompileContext};
 use luau_core::parser::types::{Chunk, Constant, Proto};
 
 // ── Canonical opcode byte constants (mirror `LuauOpcode as u8`) ────────────
-const OP_LOADN: u8        = 4;
-const OP_GETUPVAL: u8     = 9;
-const OP_GETTABLEKS: u8   = 15;
-const OP_SETTABLEKS: u8   = 16;
-const OP_NEWCLOSURE: u8   = 19;
-const OP_CALL: u8         = 21;
-const OP_RETURN: u8       = 22;
-const OP_JUMP: u8         = 23;
-const OP_JUMPBACK: u8     = 24;
-const OP_ADD: u8          = 33;
-const OP_MULK: u8         = 41;
-const OP_DIVK: u8         = 42;
-const OP_NEWTABLE: u8     = 53;
-const OP_FORNPREP: u8     = 56;
-const OP_FORNLOOP: u8     = 57;
-const OP_CAPTURE: u8      = 70;
+const OP_LOADN: u8 = 4;
+const OP_GETUPVAL: u8 = 9;
+const OP_GETTABLEKS: u8 = 15;
+const OP_SETTABLEKS: u8 = 16;
+const OP_NEWCLOSURE: u8 = 19;
+const OP_CALL: u8 = 21;
+const OP_RETURN: u8 = 22;
+const OP_JUMP: u8 = 23;
+const OP_JUMPBACK: u8 = 24;
+const OP_ADD: u8 = 33;
+const OP_MULK: u8 = 41;
+const OP_DIVK: u8 = 42;
+const OP_NEWTABLE: u8 = 53;
+const OP_FORNPREP: u8 = 56;
+const OP_FORNLOOP: u8 = 57;
+const OP_CAPTURE: u8 = 70;
 
 // ── Instruction encoding helpers ───────────────────────────────────────────
 
@@ -179,12 +182,12 @@ fn assert_output_is_clean(label: &str, source: &str) {
 #[test]
 fn f1_while_true_break_with_trailing_assignment() {
     let code = vec![
-        insn_abc(OP_GETUPVAL, 0, 0, 0),        // pc0  R0 = upval[0]   (x)
-        insn_abc(OP_CALL, 0, 1, 1),            // pc1  x()
-        insn_ad(OP_JUMP, 0, 1),                // pc2  break → skip JUMPBACK
-        insn_ad(OP_JUMPBACK, 0, -3i16),        // pc3  continue loop
-        insn_ad(OP_LOADN, 0, 0),               // pc4  R0 = 0     (the `_ = 0`)
-        insn_abc(OP_RETURN, 0, 1, 0),          // pc5  return
+        insn_abc(OP_GETUPVAL, 0, 0, 0), // pc0  R0 = upval[0]   (x)
+        insn_abc(OP_CALL, 0, 1, 1),     // pc1  x()
+        insn_ad(OP_JUMP, 0, 1),         // pc2  break → skip JUMPBACK
+        insn_ad(OP_JUMPBACK, 0, -3i16), // pc3  continue loop
+        insn_ad(OP_LOADN, 0, 0),        // pc4  R0 = 0     (the `_ = 0`)
+        insn_abc(OP_RETURN, 0, 1, 0),   // pc5  return
     ];
     let chunk = make_chunk(make_proto(code, vec![], 0), Vec::new());
     let source = run_decompile(&chunk);
@@ -232,21 +235,21 @@ fn f1_while_true_break_with_trailing_assignment() {
 #[test]
 fn f2_function_inside_table_inside_for_loop() {
     let main_code = vec![
-        insn_ad(OP_LOADN, 0, 10),                    // pc0  limit = 10
-        insn_ad(OP_LOADN, 1, 1),                     // pc1  step  = 1
-        insn_ad(OP_LOADN, 2, 1),                     // pc2  start = 1
-        insn_ad(OP_FORNPREP, 0, 10),                 // pc3  → pc14 if empty
-        insn_abc(OP_NEWTABLE, 3, 0, 0),              // pc4  t = {}
-        0u32,                                         // pc5  NEWTABLE AUX
-        insn_ad(OP_NEWCLOSURE, 4, 0),                // pc6  closure = <child 0>
-        insn_abc(OP_CAPTURE, 1, 2, 0),               // pc7  capture R2 as upval
-        insn_abc(OP_SETTABLEKS, 4, 3, 0),            // pc8  t.run = closure
-        0u32,                                         // pc9  SETTABLEKS AUX → K0
-        insn_abc(OP_GETTABLEKS, 5, 3, 0),            // pc10 R5 = t.run
-        0u32,                                         // pc11 GETTABLEKS AUX → K0
-        insn_abc(OP_CALL, 5, 1, 1),                  // pc12 t.run()
-        insn_ad(OP_FORNLOOP, 0, -10i16),             // pc13 loop back to pc4
-        insn_abc(OP_RETURN, 0, 1, 0),                // pc14 return
+        insn_ad(OP_LOADN, 0, 10),         // pc0  limit = 10
+        insn_ad(OP_LOADN, 1, 1),          // pc1  step  = 1
+        insn_ad(OP_LOADN, 2, 1),          // pc2  start = 1
+        insn_ad(OP_FORNPREP, 0, 10),      // pc3  → pc14 if empty
+        insn_abc(OP_NEWTABLE, 3, 0, 0),   // pc4  t = {}
+        0u32,                             // pc5  NEWTABLE AUX
+        insn_ad(OP_NEWCLOSURE, 4, 0),     // pc6  closure = <child 0>
+        insn_abc(OP_CAPTURE, 1, 2, 0),    // pc7  capture R2 as upval
+        insn_abc(OP_SETTABLEKS, 4, 3, 0), // pc8  t.run = closure
+        0u32,                             // pc9  SETTABLEKS AUX → K0
+        insn_abc(OP_GETTABLEKS, 5, 3, 0), // pc10 R5 = t.run
+        0u32,                             // pc11 GETTABLEKS AUX → K0
+        insn_abc(OP_CALL, 5, 1, 1),       // pc12 t.run()
+        insn_ad(OP_FORNLOOP, 0, -10i16),  // pc13 loop back to pc4
+        insn_abc(OP_RETURN, 0, 1, 0),     // pc14 return
     ];
     let main = make_proto(main_code, vec![Constant::String("run".to_string())], 0);
 
@@ -257,10 +260,7 @@ fn f2_function_inside_table_inside_for_loop() {
         is_vararg: false,
         flags: 0,
         typeinfo: None,
-        code: vec![
-            insn_abc(OP_GETUPVAL, 0, 0, 0),
-            insn_abc(OP_RETURN, 0, 2, 0),
-        ],
+        code: vec![insn_abc(OP_GETUPVAL, 0, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)],
         constants: Vec::new(),
         child_protos: Vec::new(),
         line_defined: 1,
@@ -315,19 +315,15 @@ fn f2_function_inside_table_inside_for_loop() {
 #[ignore = "lifter currently inlines ADD into both reads; expected local-preservation fix first"]
 fn f3_expression_reuse_keeps_local_binding() {
     let code = vec![
-        insn_abc(OP_GETUPVAL, 0, 0, 0),            // R0 = b
-        insn_abc(OP_GETUPVAL, 1, 1, 0),            // R1 = c
-        insn_abc(OP_ADD, 2, 0, 1),                 // R2 = R0 + R1  (a)
-        insn_abc(OP_MULK, 3, 2, 0),                // R3 = R2 * K0  (x = a*2)
-        insn_abc(OP_DIVK, 4, 2, 1),                // R4 = R2 / K1  (y = a/3)
-        insn_abc(OP_RETURN, 3, 3, 0),              // return R3, R4
+        insn_abc(OP_GETUPVAL, 0, 0, 0), // R0 = b
+        insn_abc(OP_GETUPVAL, 1, 1, 0), // R1 = c
+        insn_abc(OP_ADD, 2, 0, 1),      // R2 = R0 + R1  (a)
+        insn_abc(OP_MULK, 3, 2, 0),     // R3 = R2 * K0  (x = a*2)
+        insn_abc(OP_DIVK, 4, 2, 1),     // R4 = R2 / K1  (y = a/3)
+        insn_abc(OP_RETURN, 3, 3, 0),   // return R3, R4
     ];
     let chunk = make_chunk(
-        make_proto(
-            code,
-            vec![Constant::Number(2.0), Constant::Number(3.0)],
-            0,
-        ),
+        make_proto(code, vec![Constant::Number(2.0), Constant::Number(3.0)], 0),
         Vec::new(),
     );
     let source = run_decompile(&chunk);

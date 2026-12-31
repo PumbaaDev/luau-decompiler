@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Short-circuit type-guard fold.
 //!
 //! `if x and x:IsA(T) then keep else make end` compiles to two `JUMPIFNOT`s
@@ -6,7 +9,7 @@
 //! `if x` and the inner jump — whose target is the else, one past the arm's end
 //! — was dropped, parking the call as a dead `local t = x:IsA(T)` and running
 //! the arm body unconditionally. The type check was silently lost (measured on
-//! a corpus module, and the corpus-wide `dropped_arm_value` shape).
+//! `rc_0051` SfxMixer, and the corpus-wide `dropped_arm_value` shape).
 //!
 //! The fold folds each such leading guard back into the condition as an `and`
 //! term. These tests hand-assemble the exact bytecode shape and assert the
@@ -93,20 +96,20 @@ fn chunk_of(code: Vec<u32>, constants: Vec<Constant>, num_params: u8) -> Chunk {
 /// ```
 fn build_isa_guard_chunk() -> Chunk {
     let code = vec![
-        insn_ad(OP_JUMPIFNOT, 0, 12), // w0 outer -> w13
-        insn_ad(OP_JUMPIFNOT, 1, 7),  // w1 -> w9
-        insn_ad(OP_LOADK, 4, 1),      // w2  R4 = K1 "Model"
+        insn_ad(OP_JUMPIFNOT, 0, 12),   // w0 outer -> w13
+        insn_ad(OP_JUMPIFNOT, 1, 7),    // w1 -> w9
+        insn_ad(OP_LOADK, 4, 1),        // w2  R4 = K1 "Model"
         insn_abc(OP_NAMECALL, 2, 1, 0), // w3
-        0u32,                          // w4  aux = K0 "IsA"
-        insn_abc(OP_CALL, 2, 3, 2),   // w5  R2 = x:IsA("Model")
-        insn_ad(OP_JUMPIFNOT, 2, 2),  // w6 -> w9
-        insn_abc(OP_MOVE, 5, 1, 0),   // w7  R5 = R1
-        insn_ad(OP_JUMP, 0, 3),       // w8 -> w12
-        insn_abc(OP_MOVE, 6, 1, 0),   // w9  R6 = R1
-        insn_abc(OP_CALL, 6, 1, 1),   // w10 R6()  (side effect)
-        insn_abc(OP_LOADNIL, 5, 0, 0), // w11 R5 = nil
-        insn_abc(OP_MOVE, 7, 5, 0),   // w12 R7 = R5  (use r)
-        insn_abc(OP_RETURN, 0, 1, 0), // w13 return
+        0u32,                           // w4  aux = K0 "IsA"
+        insn_abc(OP_CALL, 2, 3, 2),     // w5  R2 = x:IsA("Model")
+        insn_ad(OP_JUMPIFNOT, 2, 2),    // w6 -> w9
+        insn_abc(OP_MOVE, 5, 1, 0),     // w7  R5 = R1
+        insn_ad(OP_JUMP, 0, 3),         // w8 -> w12
+        insn_abc(OP_MOVE, 6, 1, 0),     // w9  R6 = R1
+        insn_abc(OP_CALL, 6, 1, 1),     // w10 R6()  (side effect)
+        insn_abc(OP_LOADNIL, 5, 0, 0),  // w11 R5 = nil
+        insn_abc(OP_MOVE, 7, 5, 0),     // w12 R7 = R5  (use r)
+        insn_abc(OP_RETURN, 0, 1, 0),   // w13 return
     ];
     chunk_of(
         code,
@@ -131,7 +134,10 @@ fn isa_guard_folds_into_the_condition() {
         let t = l.trim_start();
         t.starts_with("if ") && t.contains(" and ") && t.contains(":IsA(\"Model\")")
     });
-    assert!(folded, "type guard was not folded into the condition:\n{out}");
+    assert!(
+        folded,
+        "type guard was not folded into the condition:\n{out}"
+    );
 
     // And the guard must NOT survive as a parked dead local of the call value,
     // which is the exact dropped-guard defect: `local <name> = <x>:IsA("Model")`

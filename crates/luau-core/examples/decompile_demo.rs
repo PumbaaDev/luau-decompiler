@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! End-to-end decompiler demo — no external toolchain required.
 //!
 //! The `luau-decompiler` CLI consumes *standard* Luau bytecode (v3–9), such as
@@ -92,10 +95,7 @@ fn main() {
         is_vararg: false,
         flags: 0,
         typeinfo: None,
-        code: vec![
-            insn_abc(OP_GETUPVAL, 0, 0, 0),
-            insn_abc(OP_RETURN, 0, 2, 0),
-        ],
+        code: vec![insn_abc(OP_GETUPVAL, 0, 0, 0), insn_abc(OP_RETURN, 0, 2, 0)],
         constants: Vec::new(),
         child_protos: Vec::new(),
         line_defined: 1,

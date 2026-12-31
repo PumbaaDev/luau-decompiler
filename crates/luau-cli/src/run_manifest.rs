@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Per-run output folders with a written manifest.
 //!
 //! ── WHY ──────────────────────────────────────────────────────────────────

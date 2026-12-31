@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Structural audit: does the production opcode map silently mis-decode chunks?
 //!
 //! The premise, from docs/GENERATED_NAME_ORIGINS.md: "zero unmapped" does not
@@ -63,14 +66,28 @@ struct OpTally {
 }
 
 const CONST_CONSUMING: &[&str] = &[
-    "LOADK", "LOADKX", "GETIMPORT", "GETGLOBAL", "SETGLOBAL", "GETTABLEKS",
-    "SETTABLEKS", "NAMECALL", "DUPTABLE", "DUPCLOSURE", "JUMPXEQKNIL",
-    "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS", "FASTCALL2K",
+    "LOADK",
+    "LOADKX",
+    "GETIMPORT",
+    "GETGLOBAL",
+    "SETGLOBAL",
+    "GETTABLEKS",
+    "SETTABLEKS",
+    "NAMECALL",
+    "DUPTABLE",
+    "DUPCLOSURE",
+    "JUMPXEQKNIL",
+    "JUMPXEQKB",
+    "JUMPXEQKN",
+    "JUMPXEQKS",
+    "FASTCALL2K",
 ];
 
 fn is_opcode_name(tok: &str) -> bool {
     !tok.is_empty()
-        && tok.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && tok
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
@@ -85,7 +102,11 @@ fn tally_by_proto(disasm: &str) -> BTreeMap<usize, OpTally> {
 
     for line in disasm.lines() {
         if let Some(rest) = line.strip_prefix("; === Proto ") {
-            if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(n) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+            {
                 cur = Some(n);
                 out.entry(n).or_default();
             }
@@ -98,9 +119,13 @@ fn tally_by_proto(disasm: &str) -> BTreeMap<usize, OpTally> {
             continue;
         }
         let after = t[colon + 1..].trim_start();
-        let Some(after) = after.strip_prefix("[0x") else { continue };
+        let Some(after) = after.strip_prefix("[0x") else {
+            continue;
+        };
         // Skip past the raw byte "NN] "
-        let Some(close) = after.find(']') else { continue };
+        let Some(close) = after.find(']') else {
+            continue;
+        };
         let mut fields = after[close + 1..].trim_start();
         // Optional [Lnn] line marker
         if let Some(l) = fields.strip_prefix("[L") {
@@ -203,10 +228,16 @@ fn resolve_prior(pool_text: &str, data: &[u8]) -> Option<[u8; 256]> {
 fn parse_map_header(disasm: &str) -> BTreeMap<String, u8> {
     let mut m = BTreeMap::new();
     for line in disasm.lines() {
-        let Some(rest) = line.strip_prefix(";   0x") else { continue };
+        let Some(rest) = line.strip_prefix(";   0x") else {
+            continue;
+        };
         // rest = "6F -> 26 JUMPIFNOT"
-        let Some(byte) = rest.get(..2).and_then(|h| u8::from_str_radix(h, 16).ok()) else { continue };
-        let Some(name) = rest.split_whitespace().last() else { continue };
+        let Some(byte) = rest.get(..2).and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+            continue;
+        };
+        let Some(name) = rest.split_whitespace().last() else {
+            continue;
+        };
         m.insert(name.to_string(), byte);
     }
     m
@@ -239,8 +270,8 @@ fn masquerade_run_insns(lines_by_proto: &[(String, String)]) -> usize {
     for (name, rest) in lines_by_proto {
         let reg = jump_reg(rest);
         if is_condjump(name) {
-            let continues = name == &run_op
-                && matches!((last_reg, reg), (Some(p), Some(c)) if c == p + 1);
+            let continues =
+                name == &run_op && matches!((last_reg, reg), (Some(p), Some(c)) if c == p + 1);
             if continues {
                 run_len += 1;
             } else {
@@ -266,7 +297,11 @@ fn body_by_proto(disasm: &str) -> BTreeMap<usize, Vec<(String, String)>> {
     let mut cur: Option<usize> = None;
     for line in disasm.lines() {
         if let Some(rest) = line.strip_prefix("; === Proto ") {
-            if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(n) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+            {
                 cur = Some(n);
                 out.entry(n).or_default();
             }
@@ -274,18 +309,30 @@ fn body_by_proto(disasm: &str) -> BTreeMap<usize, Vec<(String, String)>> {
         }
         let t = line.trim_start();
         let Some(colon) = t.find(':') else { continue };
-        if colon == 0 || !t[..colon].chars().all(|c| c.is_ascii_digit()) { continue; }
+        if colon == 0 || !t[..colon].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
         let after = t[colon + 1..].trim_start();
-        let Some(after) = after.strip_prefix("[0x") else { continue };
-        let Some(close) = after.find(']') else { continue };
+        let Some(after) = after.strip_prefix("[0x") else {
+            continue;
+        };
+        let Some(close) = after.find(']') else {
+            continue;
+        };
         let mut fields = after[close + 1..].trim_start();
         if let Some(l) = fields.strip_prefix("[L") {
-            if let Some(rb) = l.find(']') { fields = l[rb + 1..].trim_start(); }
+            if let Some(rb) = l.find(']') {
+                fields = l[rb + 1..].trim_start();
+            }
         }
         let name = fields.split_whitespace().next().unwrap_or("");
-        if !is_opcode_name(name) { continue; }
+        if !is_opcode_name(name) {
+            continue;
+        }
         let rest = fields[name.len()..].to_string();
-        if let Some(p) = cur { out.entry(p).or_default().push((name.to_string(), rest)); }
+        if let Some(p) = cur {
+            out.entry(p).or_default().push((name.to_string(), rest));
+        }
     }
     out
 }
@@ -312,17 +359,27 @@ fn loadk_jumpifnot_confusion_across_the_corpus() {
 
     for f in &files {
         let Ok(data) = std::fs::read(f) else { continue };
-        let name = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+        let name = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_string();
         let prior = resolve_prior(&pool, &data);
-        let Ok(disasm) = luau_core::disassemble_with_opmap(&data, prior.as_ref()) else { continue };
+        let Ok(disasm) = luau_core::disassemble_with_opmap(&data, prior.as_ref()) else {
+            continue;
+        };
 
         let hdr = parse_map_header(&disasm);
         if !hdr.is_empty() {
             files_with_map += 1;
-            if let Some(&b) = hdr.get("LOADK") { *loadk_byte.entry(b).or_default() += 1; }
+            if let Some(&b) = hdr.get("LOADK") {
+                *loadk_byte.entry(b).or_default() += 1;
+            }
             if let Some(&b) = hdr.get("JUMPIFNOT") {
                 *jumpifnot_byte.entry(b).or_default() += 1;
-                if b != 0x0E { jumpifnot_deviants.push((name.clone(), b)); }
+                if b != 0x0E {
+                    jumpifnot_deviants.push((name.clone(), b));
+                }
             }
         }
 
@@ -330,9 +387,14 @@ fn loadk_jumpifnot_confusion_across_the_corpus() {
         let mut file_masq = 0usize;
         for (_p, lines) in &body {
             let m = masquerade_run_insns(lines);
-            if m > 0 { masq_proto_count += 1; file_masq += m; }
+            if m > 0 {
+                masq_proto_count += 1;
+                file_masq += m;
+            }
         }
-        if file_masq > 0 { masq_files.push((name, file_masq)); }
+        if file_masq > 0 {
+            masq_files.push((name, file_masq));
+        }
     }
 
     masq_files.sort_by(|a, b| b.1.cmp(&a.1));
@@ -345,11 +407,17 @@ fn loadk_jumpifnot_confusion_across_the_corpus() {
     println!("\n============ LOADK / JUMPIFNOT MAP DISTRIBUTION ============");
     println!("files with a shuffle map: {}", files_with_map);
     println!("shuffled byte assigned to LOADK (byte: #files):");
-    for (b, n) in top(&loadk_byte).iter().take(8) { println!("   0x{:02X}: {}", b, n); }
+    for (b, n) in top(&loadk_byte).iter().take(8) {
+        println!("   0x{:02X}: {}", b, n);
+    }
     println!("shuffled byte assigned to JUMPIFNOT (byte: #files):");
-    for (b, n) in top(&jumpifnot_byte).iter().take(8) { println!("   0x{:02X}: {}", b, n); }
+    for (b, n) in top(&jumpifnot_byte).iter().take(8) {
+        println!("   0x{:02X}: {}", b, n);
+    }
     println!("JUMPIFNOT deviants (not the 0x0E majority):");
-    for (nm, b) in &jumpifnot_deviants { println!("   {:<52} 0x{:02X}", nm, b); }
+    for (nm, b) in &jumpifnot_deviants {
+        println!("   {:<52} 0x{:02X}", nm, b);
+    }
     println!("-----------------------------------------------------------");
     println!("LOAD-AS-BRANCH signature (run>=5 same cond-jump, incrementing reg):");
     println!("   protos flagged: {}", masq_proto_count);
@@ -391,13 +459,21 @@ fn constants_versus_constant_loads_across_the_corpus() {
 
     for f in &files {
         let Ok(data) = std::fs::read(f) else { continue };
-        let Ok(chunk) = luau_core::parser::parse(&data) else { continue };
-        let name = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+        let Ok(chunk) = luau_core::parser::parse(&data) else {
+            continue;
+        };
+        let name = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_string();
         files_total += 1;
 
         let census = census_by_proto(&chunk);
         let prior = resolve_prior(&pool, &data);
-        let Ok(disasm) = luau_core::disassemble_with_opmap(&data, prior.as_ref()) else { continue };
+        let Ok(disasm) = luau_core::disassemble_with_opmap(&data, prior.as_ref()) else {
+            continue;
+        };
         let tally = tally_by_proto(&disasm);
 
         let mut file_flagged = false;
@@ -445,17 +521,38 @@ fn constants_versus_constant_loads_across_the_corpus() {
     println!("protos parsed     {}", protos_total);
     println!("-------------------------------------------------------");
     println!("PROVEN MIS-MAP (single-consumer invariant, map-free premise):");
-    println!("  Import const present  &  0 GETIMPORT decoded : {} protos", v_import_protos);
-    println!("  Closure const present &  0 DUPCLOSURE decoded: {} protos", v_closure_protos);
-    println!("  Table  const present  &  0 DUPTABLE decoded  : {} protos", v_table_protos);
-    println!("  FILES with >=1 such violation                : {}", files_with_any_violation.len());
+    println!(
+        "  Import const present  &  0 GETIMPORT decoded : {} protos",
+        v_import_protos
+    );
+    println!(
+        "  Closure const present &  0 DUPCLOSURE decoded: {} protos",
+        v_closure_protos
+    );
+    println!(
+        "  Table  const present  &  0 DUPTABLE decoded  : {} protos",
+        v_table_protos
+    );
+    println!(
+        "  FILES with >=1 such violation                : {}",
+        files_with_any_violation.len()
+    );
     println!("-------------------------------------------------------");
-    println!("DOC FRAMING (>=8 constants, 0 LOADK/LOADN/LOADB/GETIMPORT): {} protos", v_docframe_protos);
-    println!("BROAD (>=8 consts w/ loadable value, 0 constant-consuming op): {} protos", v_broad_protos);
+    println!(
+        "DOC FRAMING (>=8 constants, 0 LOADK/LOADN/LOADB/GETIMPORT): {} protos",
+        v_docframe_protos
+    );
+    println!(
+        "BROAD (>=8 consts w/ loadable value, 0 constant-consuming op): {} protos",
+        v_broad_protos
+    );
     println!("-------------------------------------------------------");
     println!("worst Import-invariant offenders (constants, getimport):");
     for (nm, p, k, gi) in offenders.iter().take(15) {
-        println!("  {:<52} proto {:<3} {:>4} consts  {} GETIMPORT", nm, p, k, gi);
+        println!(
+            "  {:<52} proto {:<3} {:>4} consts  {} GETIMPORT",
+            nm, p, k, gi
+        );
     }
     println!("FILES flagged (first 40):");
     for nm in files_with_any_violation.iter().take(40) {
@@ -491,19 +588,30 @@ fn reproducer_sunbear_census_versus_decode() {
     let disasm = luau_core::disassemble_with_opmap(&data, prior.as_ref()).unwrap();
     let tally = tally_by_proto(&disasm);
 
-    println!("\n============ REPRODUCER: {} ============", f.file_stem().unwrap().to_str().unwrap());
+    println!(
+        "\n============ REPRODUCER: {} ============",
+        f.file_stem().unwrap().to_str().unwrap()
+    );
     println!("protos: {}", chunk.protos.len());
     for (i, c) in census.iter().enumerate() {
         let t = tally.get(&i).cloned().unwrap_or_default();
         println!("--- proto {} ---", i);
-        println!("  CONSTANTS (map-free): total={} import={} closure={} table={} string={} number={}",
-            c.total, c.import, c.closure, c.table, c.string, c.number);
+        println!(
+            "  CONSTANTS (map-free): total={} import={} closure={} table={} string={} number={}",
+            c.total, c.import, c.closure, c.table, c.string, c.number
+        );
         println!("  DECODED   (prod map): insns={} GETIMPORT={} DUPCLOSURE={} DUPTABLE={} LOADK={} LOADN={} LOADB={} LOADKX={} const-consuming={}",
             t.total_insns, t.getimport, t.dupclosure, t.duptable, t.loadk, t.loadn, t.loadb, t.loadkx, t.const_consuming);
         let mut verdict = Vec::new();
-        if c.import > 0 && t.getimport == 0 { verdict.push("IMPORT-INVARIANT VIOLATED"); }
-        if c.closure > 0 && t.dupclosure == 0 { verdict.push("CLOSURE-INVARIANT VIOLATED"); }
-        if c.table > 0 && t.duptable == 0 { verdict.push("TABLE-INVARIANT VIOLATED"); }
+        if c.import > 0 && t.getimport == 0 {
+            verdict.push("IMPORT-INVARIANT VIOLATED");
+        }
+        if c.closure > 0 && t.dupclosure == 0 {
+            verdict.push("CLOSURE-INVARIANT VIOLATED");
+        }
+        if c.table > 0 && t.duptable == 0 {
+            verdict.push("TABLE-INVARIANT VIOLATED");
+        }
         if verdict.is_empty() {
             println!("  verdict: consistent");
         } else {
@@ -516,15 +624,21 @@ fn reproducer_sunbear_census_versus_decode() {
     for line in disasm.lines() {
         let t = line.trim_start();
         let Some(colon) = t.find(':') else { continue };
-        if colon == 0 || !t[..colon].chars().all(|c| c.is_ascii_digit()) { continue; }
+        if colon == 0 || !t[..colon].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
         if let Some(rest) = t[colon + 1..].trim_start().strip_prefix("[0x") {
             if let Some(close) = rest.find(']') {
                 let mut fields = rest[close + 1..].trim_start();
                 if let Some(l) = fields.strip_prefix("[L") {
-                    if let Some(rb) = l.find(']') { fields = l[rb + 1..].trim_start(); }
+                    if let Some(rb) = l.find(']') {
+                        fields = l[rb + 1..].trim_start();
+                    }
                 }
                 let nm = fields.split_whitespace().next().unwrap_or("");
-                if is_opcode_name(nm) { *hist.entry(nm.to_string()).or_default() += 1; }
+                if is_opcode_name(nm) {
+                    *hist.entry(nm.to_string()).or_default() += 1;
+                }
             }
         }
     }

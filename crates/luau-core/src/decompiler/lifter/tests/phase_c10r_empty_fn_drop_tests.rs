@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C10R — drop dead empty `function() end` stubs.
 //!
 //! C10f emits `Expr::Function { params: [], is_vararg: false, body: [] }`
@@ -29,7 +32,9 @@ fn ret_nothing() -> Stat {
 }
 
 fn ret_name(n: &str) -> Stat {
-    Stat::Return { values: vec![Expr::Name(n.to_string())] }
+    Stat::Return {
+        values: vec![Expr::Name(n.to_string())],
+    }
 }
 
 #[test]
@@ -37,7 +42,12 @@ fn drops_dead_empty_fn_stub() {
     // local fn2 = function() end; return
     let mut stmts = vec![empty_fn_local("fn2"), ret_nothing()];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 1, "dead empty-fn stub should be dropped: {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        1,
+        "dead empty-fn stub should be dropped: {:?}",
+        stmts
+    );
     assert!(matches!(&stmts[0], Stat::Return { .. }));
 }
 
@@ -101,7 +111,11 @@ fn keeps_function_with_params() {
         ret_nothing(),
     ];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 2, "function with params must not be dropped by C10R");
+    assert_eq!(
+        stmts.len(),
+        2,
+        "function with params must not be dropped by C10R"
+    );
 }
 
 #[test]
@@ -113,13 +127,19 @@ fn keeps_function_with_body() {
             values: vec![Expr::Function {
                 params: vec![],
                 is_vararg: false,
-                body: vec![Stat::Return { values: vec![Expr::Number(1.0)] }],
+                body: vec![Stat::Return {
+                    values: vec![Expr::Number(1.0)],
+                }],
             }],
         },
         ret_nothing(),
     ];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 2, "function with body must not be dropped by C10R");
+    assert_eq!(
+        stmts.len(),
+        2,
+        "function with body must not be dropped by C10R"
+    );
 }
 
 #[test]
@@ -137,7 +157,11 @@ fn keeps_vararg_function() {
         ret_nothing(),
     ];
     eliminate_dead_key_eq_value_locals(&mut stmts);
-    assert_eq!(stmts.len(), 2, "vararg empty-body function must not be dropped");
+    assert_eq!(
+        stmts.len(),
+        2,
+        "vararg empty-body function must not be dropped"
+    );
 }
 
 #[test]

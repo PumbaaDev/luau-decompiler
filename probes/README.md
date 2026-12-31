@@ -39,7 +39,7 @@ failure when it was 13/13 intact.
 
 ## `DispatchProbe.luau`
 
-Reproduces a corpus module proto #135 - a range dispatch where every arm
+Reproduces `rc_0274_Packet_Types` proto #135 - a range dispatch where every arm
 ends in `return` and small `while` loops sit between the tests.
 
 **Status 22 Aug 2026: 2 of 9 markers survive.** Only the first arm of each side
@@ -50,7 +50,7 @@ in milliseconds, and it fails the same way the 640-instruction original does.
 ## `ModuleProbe.luau`
 
 The shape the small probes could not catch. A change that took `DispatchProbe`
-from 2/9 to 9/9 simultaneously collapsed a corpus module from **1,588
+from 2/9 to 9/9 simultaneously collapsed `rc_0043_GlovesShop` from **1,588
 lines to 73** (calls 230 -> 40) - the whole module body gone - and cost 146
 files structure corpus-wide while the semantic score reported only 28. A few
 hundred bytes of probe cannot see that.

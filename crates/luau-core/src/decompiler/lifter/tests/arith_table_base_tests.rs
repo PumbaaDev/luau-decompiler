@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! An arithmetic result is a legal table base in this corpus, and discarding
 //! it manufactures the defect it was guarding against.
 //!
@@ -9,15 +12,15 @@
 //! throws away the exactly-correct parked expression and mints an unbound
 //! `vN`, which `free_var_decls` hoists and `declared_never_assigned` flags.
 //!
-//! Round-3 census of the 111 corpus defects: 86 READONLY chunk-top hoists, 46
+//! Round-3 census of the 111 bc defects: 86 READONLY chunk-top hoists, 46
 //! involving TABLE_EXPR_REJECT, and the discarded values were Sub x92 /
 //! Add x12 / Mul x11 / Div x3 — nothing else. Two exhibits proven from raw
 //! operand fields under the MEASURED v9 map:
 //!
-//!   * a corpus module proto 13 "updateDrag": pc31 `SUB R2 = R1 - R3`
+//!   * 473_DragManager proto 13 "updateDrag": pc31 `SUB R2 = R1 - R3`
 //!     (Vector2 - Vector2, the drag delta), pcs 39/47 `GETTABLEKS R6 =
 //!     R2["X"/"Y"]` — the bytecode indexes the SUB result directly.
-//!   * another corpus module proto 1 "createTriangle": pc21 `SUB R26 = R0 - R1`,
+//!   * 511_TriangleMaker proto 1 "createTriangle": pc21 `SUB R26 = R0 - R1`,
 //!     pc22 `GETTABLEKS R26 = R26["magnitude"]` — Heron's formula over
 //!     `(a - b).magnitude` three times.
 //!
@@ -97,9 +100,7 @@ fn decompiled(chunk: &Chunk) -> String {
 /// line must contain BOTH the operator expression and the key — and must not
 /// invent an unbound `v2` for a value the register file provably held.
 fn assert_arith_base_survives(out: &str, op_text: &str, key: &str) {
-    let carried = out
-        .lines()
-        .any(|l| l.contains(op_text) && l.contains(key));
+    let carried = out.lines().any(|l| l.contains(op_text) && l.contains(key));
     assert!(
         carried,
         "the parked `{op_text}` must reach the `{key}` read instead of being \
@@ -152,7 +153,10 @@ fn number_literal_base_still_rejected() {
 /// stays so the loss remains visible to `declared_never_assigned`.
 #[test]
 fn nil_base_still_rejected() {
-    let out = decompiled(&field_off_op_chunk(insn_abc(OP_LOADNIL, 2, 0, 0), "magnitude"));
+    let out = decompiled(&field_off_op_chunk(
+        insn_abc(OP_LOADNIL, 2, 0, 0),
+        "magnitude",
+    ));
     assert!(
         !out.contains("nil.magnitude") && !out.contains("(nil)"),
         "a nil base must never be emitted:\n{out}"
@@ -163,7 +167,10 @@ fn nil_base_still_rejected() {
 /// evidence it occurs legitimately, and it still guards misdecodes.
 #[test]
 fn concat_base_still_rejected() {
-    let out = decompiled(&field_off_op_chunk(insn_abc(OP_CONCAT, 2, 0, 1), "magnitude"));
+    let out = decompiled(&field_off_op_chunk(
+        insn_abc(OP_CONCAT, 2, 0, 1),
+        "magnitude",
+    ));
     assert!(
         !out.contains(".. "),
         "a concat result must not be emitted as a table base:\n{out}"

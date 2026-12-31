@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -20,15 +23,23 @@
 //!   * sanity: `matches_repeat_until_shape` then-body must be exactly Break
 //!   * full ordering: convert runs BEFORE convert_single_pass_loops
 
-use super::super::{convert_while_true_break_to_repeat, matches_repeat_until_shape,
-    convert_single_pass_loops};
+use super::super::{
+    convert_single_pass_loops, convert_while_true_break_to_repeat, matches_repeat_until_shape,
+};
 use crate::ast::{Expr, Stat, UnOp};
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
-fn assign(target: &str, value: Expr) -> Stat {
-    Stat::Assign { targets: vec![Expr::Name(target.to_string())], values: vec![value] }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
 }
-fn num(n: f64) -> Expr { Expr::Number(n) }
+fn assign(target: &str, value: Expr) -> Stat {
+    Stat::Assign {
+        targets: vec![Expr::Name(target.to_string())],
+        values: vec![value],
+    }
+}
+fn num(n: f64) -> Expr {
+    Expr::Number(n)
+}
 
 /// `if cond then break end` (no elseif, no else)
 fn if_break(cond: Expr) -> Stat {
@@ -42,7 +53,10 @@ fn if_break(cond: Expr) -> Stat {
 
 /// Wrap stmts in `while true do ... end`
 fn while_true(body: Vec<Stat>) -> Stat {
-    Stat::While { condition: Expr::Bool(true), body }
+    Stat::While {
+        condition: Expr::Bool(true),
+        body,
+    }
 }
 
 // ─── Positive: bare cond ─────────────────────────────────────────
@@ -60,7 +74,12 @@ fn b046a_positive_basic_cond() {
     assert_eq!(stmts.len(), 1, "outer count unchanged");
     match &stmts[0] {
         Stat::Repeat { body, condition } => {
-            assert_eq!(body.len(), 1, "body should contain only the assign; got {:?}", body);
+            assert_eq!(
+                body.len(),
+                1,
+                "body should contain only the assign; got {:?}",
+                body
+            );
             match &body[0] {
                 Stat::Assign { targets, values } => {
                     assert_eq!(targets.len(), 1);
@@ -84,11 +103,11 @@ fn b046a_positive_basic_cond() {
 fn b046a_positive_inverted_not_cond() {
     // while true do x = 1; if not cond then break end end
     // → repeat x = 1 until not cond
-    let not_cond = Expr::UnOp { op: UnOp::Not, operand: Box::new(name("cond")) };
-    let mut stmts = vec![while_true(vec![
-        assign("x", num(1.0)),
-        if_break(not_cond),
-    ])];
+    let not_cond = Expr::UnOp {
+        op: UnOp::Not,
+        operand: Box::new(name("cond")),
+    };
+    let mut stmts = vec![while_true(vec![assign("x", num(1.0)), if_break(not_cond)])];
     convert_while_true_break_to_repeat(&mut stmts);
 
     assert_eq!(stmts.len(), 1);
@@ -97,12 +116,13 @@ fn b046a_positive_inverted_not_cond() {
             assert_eq!(body.len(), 1);
             // Verbatim preservation: until-cond is still `not cond`
             match condition {
-                Expr::UnOp { op: UnOp::Not, operand } => {
-                    match operand.as_ref() {
-                        Expr::Name(n) => assert_eq!(n, "cond"),
-                        other => panic!("expected Name inside Not, got {:?}", other),
-                    }
-                }
+                Expr::UnOp {
+                    op: UnOp::Not,
+                    operand,
+                } => match operand.as_ref() {
+                    Expr::Name(n) => assert_eq!(n, "cond"),
+                    other => panic!("expected Name inside Not, got {:?}", other),
+                },
                 other => panic!("expected UnOp::Not, got {:?}", other),
             }
         }
@@ -125,7 +145,10 @@ fn b046a_negative_extra_stmt_after_if() {
 
     assert_eq!(stmts.len(), 1);
     match &stmts[0] {
-        Stat::While { condition: Expr::Bool(true), body } => {
+        Stat::While {
+            condition: Expr::Bool(true),
+            body,
+        } => {
             assert_eq!(body.len(), 3, "body untouched");
         }
         other => panic!("expected unchanged Stat::While, got {:?}", other),
@@ -147,15 +170,21 @@ fn b046a_negative_if_with_else() {
             args: vec![],
         })]),
     };
-    let mut stmts = vec![while_true(vec![
-        assign("x", num(1.0)),
-        if_with_else,
-    ])];
+    let mut stmts = vec![while_true(vec![assign("x", num(1.0)), if_with_else])];
     convert_while_true_break_to_repeat(&mut stmts);
 
     assert_eq!(stmts.len(), 1);
-    assert!(matches!(&stmts[0], Stat::While { condition: Expr::Bool(true), .. }),
-        "while-with-else must NOT convert; got {:?}", stmts[0]);
+    assert!(
+        matches!(
+            &stmts[0],
+            Stat::While {
+                condition: Expr::Bool(true),
+                ..
+            }
+        ),
+        "while-with-else must NOT convert; got {:?}",
+        stmts[0]
+    );
 }
 
 // ─── Negative: bare break at end (no wrapping if) ───────────────
@@ -169,7 +198,10 @@ fn b046a_negative_immediate_bare_break() {
 
     assert_eq!(stmts.len(), 1);
     match &stmts[0] {
-        Stat::While { condition: Expr::Bool(true), body } => {
+        Stat::While {
+            condition: Expr::Bool(true),
+            body,
+        } => {
             assert_eq!(body.len(), 1);
             assert!(matches!(&body[0], Stat::Break));
         }
@@ -190,10 +222,7 @@ fn b046a_positive_nested_inside_outer_loop() {
     // → for i = 1, 10 do
     //       repeat x = 1 until cond
     //   end
-    let inner = while_true(vec![
-        assign("x", num(1.0)),
-        if_break(name("cond")),
-    ]);
+    let inner = while_true(vec![assign("x", num(1.0)), if_break(name("cond"))]);
     let outer = Stat::NumericFor {
         var: "i".to_string(),
         start: num(1.0),
@@ -209,7 +238,10 @@ fn b046a_positive_nested_inside_outer_loop() {
         Stat::NumericFor { body, .. } => {
             assert_eq!(body.len(), 1);
             match &body[0] {
-                Stat::Repeat { body: rep_body, condition } => {
+                Stat::Repeat {
+                    body: rep_body,
+                    condition,
+                } => {
                     assert_eq!(rep_body.len(), 1);
                     assert!(matches!(&rep_body[0], Stat::Assign { .. }));
                     assert!(matches!(condition, Expr::Name(n) if n == "cond"));
@@ -290,6 +322,9 @@ fn b046a_pipeline_order_repeat_runs_before_single_pass_collapse() {
     convert_single_pass_loops(&mut stmts);
 
     assert_eq!(stmts.len(), 1);
-    assert!(matches!(&stmts[0], Stat::Repeat { .. }),
-        "after B0.46A + single-pass-collapse, must be Repeat; got {:?}", stmts[0]);
+    assert!(
+        matches!(&stmts[0], Stat::Repeat { .. }),
+        "after B0.46A + single-pass-collapse, must be Repeat; got {:?}",
+        stmts[0]
+    );
 }

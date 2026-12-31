@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Phase C10S — drop stdlib-function-lvalue artifacts.
 //!
 //! When an upstream register miss leaves `Name("setmetatable")` (or any
@@ -16,7 +19,10 @@ use super::super::post_passes::drop_stdlib_function_lvalue_artifacts;
 use crate::ast::{Expr, Stat};
 
 fn field(object: Expr, field: &str) -> Expr {
-    Expr::Field { object: Box::new(object), field: field.to_string() }
+    Expr::Field {
+        object: Box::new(object),
+        field: field.to_string(),
+    }
 }
 
 #[test]
@@ -27,7 +33,11 @@ fn drops_assign_with_setmetatable_base() {
         values: vec![Expr::Nil],
     }];
     drop_stdlib_function_lvalue_artifacts(&mut stmts);
-    assert!(stmts.is_empty(), "setmetatable.X = v artifact should drop: {:?}", stmts);
+    assert!(
+        stmts.is_empty(),
+        "setmetatable.X = v artifact should drop: {:?}",
+        stmts
+    );
 }
 
 #[test]
@@ -37,10 +47,17 @@ fn drops_method_function_with_setmetatable_receiver() {
         receiver: Expr::Name("setmetatable".into()),
         method: "GetModuleName".into(),
         is_method: false,
-        func: Expr::Function { params: vec![], is_vararg: false, body: vec![] },
+        func: Expr::Function {
+            params: vec![],
+            is_vararg: false,
+            body: vec![],
+        },
     }];
     drop_stdlib_function_lvalue_artifacts(&mut stmts);
-    assert!(stmts.is_empty(), "function setmetatable.X() artifact should drop");
+    assert!(
+        stmts.is_empty(),
+        "function setmetatable.X() artifact should drop"
+    );
 }
 
 #[test]
@@ -85,7 +102,11 @@ fn keeps_assign_with_math_base() {
         values: vec![Expr::Number(3.14)],
     }];
     drop_stdlib_function_lvalue_artifacts(&mut stmts);
-    assert_eq!(stmts.len(), 1, "stdlib-table base must not drop (only functions do)");
+    assert_eq!(
+        stmts.len(),
+        1,
+        "stdlib-table base must not drop (only functions do)"
+    );
 }
 
 #[test]
@@ -115,7 +136,9 @@ fn recurses_into_nested_function_bodies() {
                     targets: vec![field(Expr::Name("setmetatable".into()), "X")],
                     values: vec![Expr::Number(1.0)],
                 },
-                Stat::Return { values: vec![Expr::Number(2.0)] },
+                Stat::Return {
+                    values: vec![Expr::Number(2.0)],
+                },
             ],
         }],
     }];
@@ -175,7 +198,10 @@ fn drops_deep_index_field_mix_rooted_at_shadow() {
         values: vec![Expr::Nil],
     }];
     drop_stdlib_function_lvalue_artifacts(&mut stmts);
-    assert!(stmts.is_empty(), "mixed Field/Index chain rooted at shadow should drop");
+    assert!(
+        stmts.is_empty(),
+        "mixed Field/Index chain rooted at shadow should drop"
+    );
 }
 
 #[test]
@@ -211,10 +237,16 @@ fn drops_all_three_stdlib_function_forms() {
             receiver: Expr::Name("tostring".into()),
             method: "Z".into(),
             is_method: false,
-            func: Expr::Function { params: vec![], is_vararg: false, body: vec![] },
+            func: Expr::Function {
+                params: vec![],
+                is_vararg: false,
+                body: vec![],
+            },
         },
         // Keeper
-        Stat::Return { values: vec![Expr::Name("ok".into())] },
+        Stat::Return {
+            values: vec![Expr::Name("ok".into())],
+        },
     ];
     drop_stdlib_function_lvalue_artifacts(&mut stmts);
     assert_eq!(stmts.len(), 1);

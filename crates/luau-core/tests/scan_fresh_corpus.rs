@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Semantic scan of a FRESHLY decompiled corpus.
 //!
 //! Every previous corpus number in this project measured output from binaries
@@ -52,7 +55,9 @@ fn scan_fresh_corpus() {
     let mut worst: Vec<(usize, String, String)> = Vec::new();
 
     for path in &files {
-        let Ok(src) = std::fs::read_to_string(path) else { continue };
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
         opened += 1;
         total_lines += src.lines().count();
 
@@ -77,8 +82,15 @@ fn scan_fresh_corpus() {
         }
         worst.push((
             wrong.len(),
-            path.file_name().unwrap_or_default().to_string_lossy().to_string(),
-            kinds.iter().map(|(k, v)| format!("{}x{}", k, v)).collect::<Vec<_>>().join(", "),
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+            kinds
+                .iter()
+                .map(|(k, v)| format!("{}x{}", k, v))
+                .collect::<Vec<_>>()
+                .join(", "),
         ));
     }
 

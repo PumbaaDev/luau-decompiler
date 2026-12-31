@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Does our output actually compile?
 //!
 //! ── WHY THIS IS THE BEST CHECK WE HAVE ──────────────────────────────────
@@ -90,7 +93,8 @@ fn classify(msg: &str) -> &'static str {
         "missing end"
     } else if m.contains("unexpected") {
         "unexpected token"
-    } else if m.contains("expected ')'") || m.contains("expected ']'") || m.contains("expected '}'") {
+    } else if m.contains("expected ')'") || m.contains("expected ']'") || m.contains("expected '}'")
+    {
         "unclosed bracket"
     } else if m.contains("expected") {
         "other expected-X"
@@ -129,10 +133,7 @@ fn our_output_compiles() {
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for path in &files {
-        let out = Command::new(&compiler)
-            .arg("--binary")
-            .arg(path)
-            .output();
+        let out = Command::new(&compiler).arg("--binary").arg(path).output();
         let Ok(out) = out else { continue };
         if out.status.success() {
             ok += 1;
@@ -143,7 +144,10 @@ fn our_output_compiles() {
                 String::from_utf8_lossy(&out.stderr)
             );
             failed.push((
-                path.file_stem().unwrap_or_default().to_string_lossy().to_string(),
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
                 first_error(&text),
             ));
         }
@@ -179,7 +183,14 @@ fn our_output_compiles() {
         eprintln!();
         eprintln!("  FIRST 15 FAILURES");
         for (name, msg) in failed.iter().take(15) {
-            let short: String = name.chars().rev().take(52).collect::<String>().chars().rev().collect();
+            let short: String = name
+                .chars()
+                .rev()
+                .take(52)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
             eprintln!("    {}", short);
             eprintln!("        {}", msg);
         }
@@ -213,8 +224,14 @@ fn reference_output_compiles() {
     let mut ok = 0usize;
     let mut bad = 0usize;
     for path in &files {
-        let Ok(out) = Command::new(&compiler).arg("--binary").arg(path).output() else { continue };
-        if out.status.success() { ok += 1 } else { bad += 1 }
+        let Ok(out) = Command::new(&compiler).arg("--binary").arg(path).output() else {
+            continue;
+        };
+        if out.status.success() {
+            ok += 1
+        } else {
+            bad += 1
+        }
     }
     let total = ok + bad;
     eprintln!();
@@ -240,7 +257,11 @@ fn gate_rejects_known_bad_source() {
 
     let bad = dir.join("bad.lua");
     std::fs::write(&bad, "local x = = 1\n").expect("write");
-    let out = Command::new(&compiler).arg("--binary").arg(&bad).output().expect("run");
+    let out = Command::new(&compiler)
+        .arg("--binary")
+        .arg(&bad)
+        .output()
+        .expect("run");
     assert!(
         !out.status.success(),
         "gate accepted syntactically invalid source — the harness is not testing anything"
@@ -248,7 +269,11 @@ fn gate_rejects_known_bad_source() {
 
     let good = dir.join("good.lua");
     std::fs::write(&good, "local function f(a) return a + 1 end\nreturn f\n").expect("write");
-    let out2 = Command::new(&compiler).arg("--binary").arg(&good).output().expect("run");
+    let out2 = Command::new(&compiler)
+        .arg("--binary")
+        .arg(&good)
+        .output()
+        .expect("run");
     assert!(
         out2.status.success(),
         "gate rejected valid source — it would report false failures"

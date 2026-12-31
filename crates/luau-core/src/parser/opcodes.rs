@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 /// Luau bytecode opcodes - supports versions 3 through 6+
 ///
 /// Each opcode has an encoding format:
@@ -278,14 +281,63 @@ pub enum LuauOpcode {
     /// semantics with every jump offset preserved.
     CallFb = 106,
 
+    /// FASTPCALL — v14+ fast path for `pcall`/`xpcall`. Same shape as FASTCALL:
+    /// A = protected-function id (0 pcall, 1 xpcall), B = explicit argument
+    /// count, C = jump offset to the following CALL, NO aux word. Like the other
+    /// FASTCALL forms it is a speculative mirror of that CALL, so `remap_chunk`
+    /// rewrites it to a plain FASTCALL and the lifter needs no new handling.
+    FastPCall = 107,
+
+    // ── Upstream Luau v9-v14 / v100 opcodes (docs/upstream_luau/Bytecode.h) ──
+    // Internal numbers 108.. are private to this decompiler: no Roblox shuffle
+    // or measured opmap targets them, so Roblox v3-v9 decoding is untouched.
+    // They are reached only through `OpcodeMap::upstream_luau`.
+    /// GETUDATAKS (v9+) — atom-based userdata field read. Same operands as
+    /// GETTABLEKS, except only the LOW 16 BITS of AUX are the constant index
+    /// (the high bits are a runtime cache). A: target; B: userdata register.
+    GetUdataKS = 108,
+    /// SETUDATAKS (v9+) — userdata field write; SETTABLEKS with a 16-bit AUX
+    /// constant index. A: source; B: userdata register.
+    SetUdataKS = 109,
+    /// NAMECALLUDATA (v9+) — userdata method call prep; NAMECALL with a 16-bit
+    /// AUX constant index. A: target; B: object register.
+    NameCallUdata = 110,
+    /// CMPPROTO (v11+) — A: closure register; D: jump offset taken when the
+    /// closure's proto id does NOT match; AUX: proto id. Guards a speculative
+    /// fast path; the jump target is the generic path that is valid for any
+    /// callee, so `remap_chunk` rewrites it to an unconditional JUMP there.
+    CmpProto = 111,
+    /// NEWCLASSMEMBER (v10 / v100) — register a method on a class object.
+    /// A: class register; B: visibility; C: value register; AUX: member name
+    /// constant (public) or private method index in the low 8 bits.
+    NewClassMember = 112,
+    /// NEWCLASS (v100) — reify a class object. A: target; B: superclass register
+    /// (0xFF none); C: bit 0 = open; AUX: constant index of the class shape.
+    NewClass = 113,
+    /// CONSTRUCT (v100) — speculative object construction. A: target;
+    /// B: register likely holding a class; AUX: feedback slot id.
+    Construct = 114,
+    /// FINCONSTRUCT (v100) — finishes a CONSTRUCT or falls back to the CALL
+    /// that follows. A: source; C: jump offset to that CALL. NO aux word; a
+    /// fastcall-shaped mirror of the CALL, so the lifter skips it.
+    FinConstruct = 115,
+    /// GETPRIVATEFIELD (v100) — A: target; B: instance/class register;
+    /// C: upvalue index of the expected class; AUX: low 8 bits field offset,
+    /// bit 8 static, bit 9 namecall.
+    GetPrivateField = 116,
+    /// SETPRIVATEFIELD (v100) — A: source; B: instance register; C: upvalue
+    /// index of the expected class; AUX: low 8 bits field offset.
+    SetPrivateField = 117,
+
     // Unknown opcode
     Unknown = 255,
 }
 
 impl LuauOpcode {
     /// One past the highest valid canonical opcode number (exclusive upper bound).
-    /// Includes Roblox-specific extensions 92-99 and CALLFB (106).
-    pub const MAX_OPCODE: usize = 107;
+    /// Includes Roblox-specific extensions 92-99, CALLFB (106), FASTPCALL (107)
+    /// and the upstream v9-v14 / v100 opcodes (108-117).
+    pub const MAX_OPCODE: usize = 118;
 
     pub fn from_u8(val: u8) -> Self {
         match val {
@@ -374,6 +426,17 @@ impl LuauOpcode {
             82 => Self::DupClosure,
             83 => Self::FastCall3,
             106 => Self::CallFb,
+            107 => Self::FastPCall,
+            108 => Self::GetUdataKS,
+            109 => Self::SetUdataKS,
+            110 => Self::NameCallUdata,
+            111 => Self::CmpProto,
+            112 => Self::NewClassMember,
+            113 => Self::NewClass,
+            114 => Self::Construct,
+            115 => Self::FinConstruct,
+            116 => Self::GetPrivateField,
+            117 => Self::SetPrivateField,
             84 => Self::Band,
             85 => Self::Bor,
             86 => Self::Bxor,
@@ -488,6 +551,17 @@ impl LuauOpcode {
             Self::DupClosure => "DUPCLOSURE",
             Self::FastCall3 => "FASTCALL3",
             Self::CallFb => "CALLFB",
+            Self::FastPCall => "FASTPCALL",
+            Self::GetUdataKS => "GETUDATAKS",
+            Self::SetUdataKS => "SETUDATAKS",
+            Self::NameCallUdata => "NAMECALLUDATA",
+            Self::CmpProto => "CMPPROTO",
+            Self::NewClassMember => "NEWCLASSMEMBER",
+            Self::NewClass => "NEWCLASS",
+            Self::Construct => "CONSTRUCT",
+            Self::FinConstruct => "FINCONSTRUCT",
+            Self::GetPrivateField => "GETPRIVATEFIELD",
+            Self::SetPrivateField => "SETPRIVATEFIELD",
             Self::Band => "BAND",
             Self::Bor => "BOR",
             Self::Bxor => "BXOR",
@@ -543,15 +617,25 @@ impl LuauOpcode {
                 | Self::NameCall
                 // CALLFB carries one feedback-slot AUX word after the CALL word.
                 | Self::CallFb
+                // Upstream v9-v14 / v100 two-word opcodes (BytecodeUtils.h
+                // getOpLength). FASTPCALL and FINCONSTRUCT are one word.
+                | Self::GetUdataKS
+                | Self::SetUdataKS
+                | Self::NameCallUdata
+                | Self::CmpProto
+                | Self::NewClassMember
+                | Self::NewClass
+                | Self::Construct
+                | Self::GetPrivateField
+                | Self::SetPrivateField
                 // Roblox extension: RBX_EXT_101 is observed to have an AUX word
                 // (confirmed via debug-disasm: UNKNOWN 0x00000800 always follows it).
-                | Self::RbxExt101
-                // NOTE: RBX_EXT_92..104 were briefly added here on the strength of
-                // "every one is followed by a word the decoder cannot classify".
-                // That evidence was worthless: it came from `disassemble` WITHOUT
-                // --opmap, which interprets shuffled bytes as canonical opcodes.
-                // Re-run with --opmap, those instructions do not exist at all --
-                // RBX_EXT count goes 25 -> 0. Reverted.
+                | Self::RbxExt101 // NOTE: RBX_EXT_92..104 were briefly added here on the strength of
+                                  // "every one is followed by a word the decoder cannot classify".
+                                  // That evidence was worthless: it came from `disassemble` WITHOUT
+                                  // --opmap, which interprets shuffled bytes as canonical opcodes.
+                                  // Re-run with --opmap, those instructions do not exist at all --
+                                  // RBX_EXT count goes 25 -> 0. Reverted.
         )
     }
 }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! DUPCLOSURE must be assigned for chunks that attach protos to a table.
 //!
 //! ── THE DEFECT ──────────────────────────────────────────────────────────
@@ -80,7 +83,10 @@ fn proto_count(src: &str) -> usize {
 /// That is the signature of a closure opcode that produced no value.
 fn repeated_unbound_field_value(src: &str) -> Option<(String, usize)> {
     use std::collections::HashMap;
-    let code: Vec<&str> = src.lines().filter(|l| !l.trim_start().starts_with("--")).collect();
+    let code: Vec<&str> = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect();
 
     // Which generated names are ever given a value?
     let mut assigned = std::collections::HashSet::new();
@@ -96,7 +102,7 @@ fn repeated_unbound_field_value(src: &str) -> Option<(String, usize)> {
             // A LOOP VARIABLE IS A BINDING. `for k2, v2 in pairs(arg2) do`
             // binds `v2`, and every `part.Anchored = v2` in the body is then
             // correct code - not the closure-opcode defect this helper hunts.
-            // Missing this made a corpus module the last
+            // Missing this made `40_ReplicatedStorage_Welder` the last
             // "failure" of a test whose real subject was already fixed, and it
             // would have gone on flagging a decode that is right.
             // Both loop forms bind: split off `in ...` first, then `= ...`.
@@ -116,14 +122,16 @@ fn repeated_unbound_field_value(src: &str) -> Option<(String, usize)> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for l in &code {
         let t = l.trim();
-        let Some((lhs, rhs)) = t.split_once(" = ") else { continue };
+        let Some((lhs, rhs)) = t.split_once(" = ") else {
+            continue;
+        };
         if !lhs.contains('.') {
             continue;
         }
         let rhs = rhs.trim();
-        let looks_generated = rhs.strip_prefix('v').is_some_and(|r| {
-            !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
-        });
+        let looks_generated = rhs
+            .strip_prefix('v')
+            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()));
         if looks_generated && !assigned.contains(rhs) {
             *counts.entry(rhs).or_insert(0) += 1;
         }
@@ -145,8 +153,12 @@ fn closure_opcode_is_mapped_for_multi_proto_chunks() {
 
     let mut missing = Vec::new();
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
-        let Ok(src) = luau_core::decompile(&bytes) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(src) = luau_core::decompile(&bytes) else {
+            continue;
+        };
         if !src.lines().any(|l| l.contains("SHUFFLE MAP")) {
             continue;
         }
@@ -158,7 +170,10 @@ fn closure_opcode_is_mapped_for_multi_proto_chunks() {
         let has_new = header.iter().any(|l| l.ends_with("NEWCLOSURE"));
         if !has_dup && !has_new {
             missing.push(
-                path.file_stem().unwrap_or_default().to_string_lossy().to_string(),
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
             );
         }
     }
@@ -170,7 +185,12 @@ fn closure_opcode_is_mapped_for_multi_proto_chunks() {
          DUPCLOSURE nor NEWCLOSURE is mapped, the byte was claimed by another \
          detector and every closure load decodes as something else.",
         missing.len(),
-        missing.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
+        missing
+            .iter()
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 }
 
@@ -185,8 +205,12 @@ fn table_fields_are_not_all_the_same_unbound_register() {
 
     let mut broken = Vec::new();
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
-        let Ok(src) = luau_core::decompile(&bytes) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(src) = luau_core::decompile(&bytes) else {
+            continue;
+        };
         if let Some((reg, n)) = repeated_unbound_field_value(&src) {
             broken.push(format!(
                 "{} ({} fields all = {})",
@@ -204,6 +228,11 @@ fn table_fields_are_not_all_the_same_unbound_register() {
          `Class.Method = <closure>` collapses to the same never-assigned name, \
          so the module exports nothing callable.",
         broken.len(),
-        broken.iter().take(12).cloned().collect::<Vec<_>>().join("; ")
+        broken
+            .iter()
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ")
     );
 }

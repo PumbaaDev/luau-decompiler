@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 mod validate;
 mod compare;
 mod ansi;
@@ -15,10 +18,11 @@ use std::time::{Duration, SystemTime};
 #[derive(Parser, Debug)]
 #[command(
     name = "luau-decompiler",
-    about = "The best Luau bytecode decompiler — runs 100% locally",
+    about = "Fast, fully-offline Luau bytecode decompiler by PumbaaDev",
     version,
     long_about = "A fast, fully offline Luau bytecode decompiler.\n\
-                   Supports bytecode v3-9 | Windows, macOS, Linux.\n\n\
+                   Supports bytecode v3-14 | Windows, macOS, Linux.\n\
+                   Author: PumbaaDev (https://github.com/PumbaaDev/luau-decompiler)\n\n\
                    Quick start:\n  \
                      luau-decompiler script.bin         # decompile a file\n  \
                      luau-decompiler watch ./dir        # auto-decompile folder\n  \
@@ -354,7 +358,15 @@ fn main() -> Result<()> {
     match cli.command {
         Some(Commands::Decompile { input }) => {
             let data = read_input(input.as_deref())?;
-            let source = decompile_with_store(&data, store.as_ref(), &db)?;
+            let source = match decompile_with_store(&data, store.as_ref(), &db) {
+                Ok(src) => src,
+                // A cut/corrupt container degrades to best-effort partial output
+                // plus a `-- [PARTIAL DECODE]` marker (rc 0); any other failure
+                // is returned unchanged.
+                Err(e) => luau_core::recover_truncated(&data, e, || {
+                    decompile_with_store(&data, store.as_ref(), &db)
+                })?,
+            };
             write_output(cli.output.as_deref(), &source)?;
         }
 
@@ -367,9 +379,7 @@ fn main() -> Result<()> {
                 println!("{}", "-".repeat(72));
             }
             // Proto count from the header comment, same source the batch uses.
-            let protos = src.lines().take(20).find_map(|l| {
-                l.trim().strip_prefix("-- Protos:")?.trim().split_whitespace().next()?.parse().ok()
-            });
+            let protos = luau_core::decompiler::semantic_check::header_proto_count(&src);
             let findings = check(&src, protos);
             let wrong: Vec<_> = findings.iter().filter(|f| f.severity == Severity::Wrong).collect();
             let suspect: Vec<_> =
@@ -413,20 +423,47 @@ fn main() -> Result<()> {
                 // so on any chunk a measured entry covers this printed a
                 // detector map the decompile never touched — the case where
                 // the listing is most likely to be believed.
+                //
+                // Every branch below mirrors one branch of
+                // `decompile_with_store`, in the same order, so the listing is
+                // always through the map that decode uses: the `--opmap-db`
+                // entry; on a miss with a store, detection with the pooled
+                // prior and no database; on a miss without one, what
+                // `luau_core::decompile` does (the BUNDLED database, then
+                // detection). Before, a custom-database miss went straight to
+                // detection here while the decompile found the bundled
+                // measured entry, so the listing showed a map it never used.
+                enable_v10plus_for(&data);
                 if let Some(entry) = resolve_db_entry(&db, &data)? {
                     luau_core::disassemble_with_plan(
                         &data,
                         &luau_core::DecodePlan { prior: None, exact: Some(&entry) },
                     )?
-                } else {
-                    let consulted = store.as_ref().map(|p| consult_store(p, &data));
-                    let prior = consulted.as_ref().and_then(|(m, _)| *m);
-                    let text = luau_core::disassemble_with_opmap(&data, prior.as_ref())?;
-                    if let (Some(p), Some((_, Some(b)))) = (store.as_ref(), consulted.as_ref()) {
-                        cast_ballot(p, b);
+                } else if let Some(p) = store.as_ref() {
+                    let (prior, ballot) = consult_store(p, &data);
+                    let text = luau_core::disassemble_with_plan(
+                        &data,
+                        &luau_core::DecodePlan { prior: prior.as_ref(), exact: None },
+                    )?;
+                    if let Some(b) = ballot {
+                        cast_ballot(p, &b);
                     }
                     text
+                } else {
+                    luau_core::disassemble_with_opmap(&data, None)?
                 }
+            } else if matches!(data.first(), Some(10..=14)) {
+                // The plain listing of a v10-v14 chunk goes through a measured
+                // map (its raw stream is shuffled), so it must be the entry
+                // the decompile would pick: `--opmap-db` first, then bundled.
+                let loaded = db.path.as_deref().map(opmap_db_cmd::load).transpose()?;
+                let opts = luau_core::DecompileOptions {
+                    opmap_db: loaded
+                        .as_ref()
+                        .map_or(luau_core::OpmapDbChoice::Bundled, luau_core::OpmapDbChoice::Custom),
+                    ..Default::default()
+                };
+                luau_core::disassemble_with_options(&data, debug_info, &opts)?
             } else {
                 luau_core::disassemble(&data, debug_info)?
             };
@@ -784,7 +821,14 @@ fn decompile_with_store(
         return luau_core::decompile(data);
     };
     let (prior, ballot) = consult_store(path, data);
-    let out = luau_core::decompile_with_opmap(data, prior.as_ref()).map(|(src, _)| src);
+    // Detection with the pooled prior and NO database: the database was
+    // consulted above. (`decompile_with_opmap(data, None)` now means
+    // `decompile`, which would consult the bundled database a second time.)
+    let out = luau_core::decompile_with_plan(
+        data,
+        &luau_core::DecodePlan { prior: prior.as_ref(), exact: None },
+    )
+    .map(|(src, _)| src);
     // Cast only after a successful decode, and only what this script itself
     // observed — never the prior it was handed.
     if out.is_ok() {
@@ -948,7 +992,7 @@ fn run_batch(
         // ships that blob in place of bytecode. There is no program in it.
         //
         // Counting it as a decompile failure blames us for the game's broken
-        // script. One corpus module is 61 bytes and reads
+        // script. 134_ReplicatedStorage_BuilderGui is 61 bytes and reads
         // ":16: Expected identifier when parsing method name, got 'end'".
         if data.first() == Some(&0) {
             not_a_program += 1;
@@ -959,18 +1003,28 @@ fn run_batch(
             continue;
         }
 
-        match decompile_with_store(&data, store, db) {
-            Ok(source) => {
-                fs::write(out.join(format!("{}.lua", stem)), &source)?;
-                if disasm {
-                    if let Ok(text) = luau_core::disassemble(&data, true) {
-                        let _ = fs::write(out.join(format!("{}.disasm", stem)), &text);
-                    }
+        let source = match decompile_with_store(&data, store, db) {
+            Ok(source) => source,
+            // Same graceful degradation as the `decompile` arm: a cut or
+            // corrupt container (f1c1985c8c755b22, 08f2abac) yields best-effort
+            // partial output plus a marker instead of counting as a failure.
+            Err(e) => match luau_core::recover_truncated(&data, e, || {
+                decompile_with_store(&data, store, db)
+            }) {
+                Ok(source) => source,
+                Err(_) => {
+                    fail += 1;
+                    continue;
                 }
-                ok += 1;
+            },
+        };
+        fs::write(out.join(format!("{}.lua", stem)), &source)?;
+        if disasm {
+            if let Ok(text) = luau_core::disassemble(&data, true) {
+                let _ = fs::write(out.join(format!("{}.disasm", stem)), &text);
             }
-            Err(_) => { fail += 1; }
         }
+        ok += 1;
     }
 
     let elapsed = start.elapsed();
@@ -1087,15 +1141,7 @@ fn summarise_semantics(dir: &Path) -> Option<run_manifest::SemanticSummary> {
 
     for p in &entries {
         let Ok(src) = fs::read_to_string(p) else { continue };
-        let protos = src.lines().take(20).find_map(|l| {
-            l.trim()
-                .strip_prefix("-- Protos:")?
-                .trim()
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        });
+        let protos = luau_core::decompiler::semantic_check::header_proto_count(&src);
         let all = check(&src, protos);
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         // Suspicious rows: separate ledger, never affects clean/defect counts.
@@ -1127,7 +1173,7 @@ fn summarise_semantics(dir: &Path) -> Option<run_manifest::SemanticSummary> {
             let line = f.line.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string());
             // WHICH FUNCTION. Without it a defect can only be joined to a
             // lifter trace by FILE and REGISTER NUMBER, and register numbers
-            // repeat across protos: one case has a reg 3 in `playerTrace` the
+            // repeat across protos: rc_0243 has a reg 3 in `playerTrace` the
             // gate ADMITS and a different reg 3 elsewhere that is the actual
             // defect, which reads as "admitted and still broken" - a
             // contradiction that does not exist. Pairing by an identifier the
@@ -1279,8 +1325,13 @@ fn write_output(path: Option<&Path>, content: &str) -> Result<()> {
 }
 
 fn format_info(info: &luau_core::BytecodeInfo) -> String {
-    let mut s = format!("Luau Bytecode v{} | {} protos | {} strings | main={}\n\n",
-        info.version, info.num_protos, info.num_strings, info.main_proto);
+    let format = if info.format == "lua51" {
+        format!("Lua 5.1 bytecode (\\x1bLuaQ), transcoded to the Luau v{} model", info.version)
+    } else {
+        format!("Luau Bytecode v{}", info.version)
+    };
+    let mut s = format!("{} | {} protos | {} strings | main={}\n\n",
+        format, info.num_protos, info.num_strings, info.main_proto);
     for p in &info.protos {
         s.push_str(&format!(
             "  [{:>2}] {:<30} params={} stack={} upvals={} insns={} consts={} line={}{}\n",

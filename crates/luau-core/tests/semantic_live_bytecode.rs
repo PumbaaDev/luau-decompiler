@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Semantic checks on FRESHLY DECOMPILED bytecode.
 //!
 //! `semantic_corpus_scan` reads .lua files decompiled by an older binary, so
@@ -40,7 +43,9 @@ fn decompile_and_check_live_bytecode() {
     eprintln!();
     eprintln!("=== semantic check on FRESH decompiles ===");
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
 
         let src = match luau_core::decompile(&bytes) {
@@ -55,7 +60,10 @@ fn decompile_and_check_live_bytecode() {
             .iter()
             .filter(|f| f.severity == Severity::Wrong)
             .collect();
-        let undef = wrong.iter().filter(|f| f.check == "undefined_local").count();
+        let undef = wrong
+            .iter()
+            .filter(|f| f.check == "undefined_local")
+            .count();
         total_wrong += wrong.len();
         undefined += undef;
 
@@ -101,7 +109,9 @@ fn fix_does_not_shadow_globals() {
     }
     let p = dir.join("CameraInput_bc.bin");
     let Ok(bytes) = std::fs::read(&p) else { return };
-    let Ok(src) = luau_core::decompile(&bytes) else { return };
+    let Ok(src) = luau_core::decompile(&bytes) else {
+        return;
+    };
 
     for line in src.lines() {
         let t = line.trim();
@@ -110,9 +120,25 @@ fn fix_does_not_shadow_globals() {
             for n in names.split(',') {
                 let n = n.trim();
                 assert!(
-                    !matches!(n, "game" | "workspace" | "script" | "Enum" | "Instance"
-                        | "pairs" | "ipairs" | "print" | "warn" | "task" | "math"
-                        | "string" | "table" | "require" | "tostring" | "tonumber"),
+                    !matches!(
+                        n,
+                        "game"
+                            | "workspace"
+                            | "script"
+                            | "Enum"
+                            | "Instance"
+                            | "pairs"
+                            | "ipairs"
+                            | "print"
+                            | "warn"
+                            | "task"
+                            | "math"
+                            | "string"
+                            | "table"
+                            | "require"
+                            | "tostring"
+                            | "tonumber"
+                    ),
                     "generated declaration shadows the global `{}` — this would \
                      break otherwise-working output",
                     n

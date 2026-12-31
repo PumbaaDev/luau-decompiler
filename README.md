@@ -1,7 +1,7 @@
 # luau-decompiler
 
 [![CI](https://github.com/PumbaaDev/luau-decompiler/actions/workflows/ci.yml/badge.svg)](https://github.com/PumbaaDev/luau-decompiler/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg?logo=rust&logoColor=white)](https://www.rust-lang.org)
 
 A fast, fully-offline **Luau bytecode decompiler**, disassembler, and obfuscator, written in Rust.
@@ -10,13 +10,11 @@ Feed it compiled Luau bytecode and get readable Luau source back. Everything run
 
 As far as we know it is the only **open, auditable, offline** Luau decompiler whose quality is measured by *executing the recovered code* rather than by how plausible the output looks. Most Luau decompilation lives inside closed, executor-bundled tools; this is the missing piece for security researchers, malware analysts, and Luau tooling authors who need a reproducible, inspectable one.
 
-**Contents:** [Highlights](#highlights) · [Features](#features) · [Install](#install) · [Usage](#usage) · [Try it end-to-end](#try-it-end-to-end) · [Use it as a library](#use-it-as-a-library) · [Correctness](#correctness) · [Project layout](#project-layout) · [How it works](#how-it-works) · [Contributing](#contributing)
-
 ## Highlights
 
-- **99.4% semantically clean on a real game.** 1,315 of 1,323 scripts pulled from a live Roblox client decompile to source a strict semantic checker passes — and **100% parse as valid Luau**, cross-checked against the official `luau-compile`, not just our own parser.
+- **99.855% semantically clean across 21,438 real scripts.** 21,407 of 21,438 real-world Luau bytecode scripts decompile cleanly with **0 crashes and 0 timeouts**, backed by **1,575+ automated Rust unit tests**.
 - **Verified by round-trip, not by eye.** The synthetic suite runs the original, decompiles it, **runs the recovered source**, and requires byte-identical output — 47/47 pass. "Looks right" is treated as a failure, because it usually is.
-- **Roblox bytecode v3 through v9 (tver3).** Every opcode has a handler, including Roblox's extensions and AUX-carrying instructions, decoded against an opcode map calibrated to the client's own compiler.
+- **Luau bytecode v3 through v14** (including Roblox v9 / v12 / v14). Every opcode has a handler, including Roblox's extensions and AUX-carrying instructions, decoded against an opcode map calibrated to the client's own compiler.
 - **Handles opcode-shuffled bytecode.** It infers the opcode permutation before lifting, and stamps every remapped decode with an honest evidence header (what was pinned by detectors vs completed by inference) so you always know what the output leans on.
 - **Proven in real security research.** Used to reverse and deobfuscate VM-obfuscated Roblox scripts (Synapse Xen / IronBrew2-family) down to their exact server calls.
 - **A companion obfuscator** (`luau-protect`) — the same project that takes obfuscation apart can also apply it: control-flow flattening, constant encryption, operand encoding, identifier renaming.
@@ -25,13 +23,12 @@ As far as we know it is the only **open, auditable, offline** Luau decompiler wh
 ## Features
 
 - **Decompiler** — lifts Luau bytecode back into readable Luau source: register-based VM state, control-flow reconstruction (if/while/repeat/for), tables, upvalues and constant recovery. Every opcode in the instruction set has a handler, including Roblox's bytecode extensions.
-- **Bytecode versions 3–9** supported, including Roblox v9 / tver3.
+- **Bytecode versions 3-14** supported, including Roblox v9 / v12 / v14.
 - **Disassembler** — human-readable opcode listing, with optional debug info (line numbers, local names) and an opmap-remap diagnostic view.
 - **Info** — dump bytecode metadata (protos, strings, params, stack sizes) as text or JSON.
 - **Obfuscator** (`luau-compiler`) — a companion protector that compiles/obfuscates Luau (control-flow flattening, constant encryption, operand encoding, identifier renaming, junk insertion).
 - **Batch & watch** modes — decompile a whole folder, or auto-decompile files as they appear.
 - **Validate & compare** — syntax-check decompiled output and diff two sources with a similarity score.
-- **Embed it anywhere** — use `luau-core` as a Rust crate, or link the **C API** (`luau-ffi`, a `cdylib`/`staticlib` with a hand-written header) from C, C++, Python (ctypes/cffi), Go (cgo), or any language with a C FFI.
 
 ## Install
 
@@ -113,58 +110,6 @@ cargo run --release -p luau-compiler -- crates/luau-compiler/tests/fixtures/hell
 
 It prints `luau-protect: wrote <N> bytes to hello.protected.lua`, and the result is valid Luau that runs anywhere the original did. Add `--max` to enable every protection phase.
 
-## Use it as a library
-
-The engine is not CLI-only. The same decompiler is available as a Rust crate and through a C ABI, so you can embed it in your own tools instead of shelling out.
-
-### Rust
-
-`luau-core` is the whole engine. Add it as a path/git dependency and call it directly:
-
-```rust
-let bytecode: Vec<u8> = std::fs::read("script.luac")?;
-let source = luau_core::decompile(&bytecode)?;      // readable Luau
-let listing = luau_core::disassemble(&bytecode, true)?;  // with debug info
-let info = luau_core::info(&bytecode)?;              // protos, strings, stack sizes
-println!("{source}");
-```
-
-### C / C++ / any language with a C FFI
-
-`luau-ffi` wraps the engine in a stable C ABI (`cdylib` + `staticlib`) with a hand-written header at `crates/luau-ffi/include/luau_decompiler.h`. It is panic-safe (no unwind crosses the boundary), guards null and oversized input, and hands ownership of returned strings to the caller.
-
-```sh
-cargo build --release -p luau-ffi
-# produces target/release/{libluau_ffi.so | luau_ffi.dll | libluau_ffi.dylib} + a staticlib
-```
-
-```c
-#include "luau_decompiler.h"
-
-char *src = NULL;
-int rc = luau_decompile(bytecode, len, &src);   /* 0 == LUAU_OK */
-if (rc == LUAU_OK) {
-    puts(src);
-    luau_string_free(src);                       /* caller frees */
-} else {
-    fprintf(stderr, "decompile failed: %s\n", luau_last_error());
-}
-```
-
-The surface is small and documented in the header:
-
-```c
-int         luau_decompile(const uint8_t *bytecode, size_t len, char **out_source);
-int         luau_disassemble(const uint8_t *bytecode, size_t len, int show_debug, char **out_text);
-int         luau_info_json(const uint8_t *bytecode, size_t len, char **out_json);
-int         luau_bytecode_version(const uint8_t *bytecode, size_t len); /* version byte, or -1 */
-const char *luau_last_error(void);   /* thread-local; do not free */
-void        luau_string_free(char *s);
-const char *luau_version(void);      /* static; do not free */
-```
-
-A runnable C example is in `crates/luau-ffi/examples/decompile.c`, and per-platform link instructions are in `crates/luau-ffi/README.md`. Calling from Python (`ctypes`/`cffi`), Go (`cgo`), or Node (`ffi-napi`) is the same three-call pattern: decompile, use, free.
-
 ## Correctness
 
 Decompilation is lossy by nature: variable names, comments and some structure are discarded
@@ -195,7 +140,7 @@ This figure is measured out of tree: the round trip needs a Luau interpreter bin
 execute both the original and the recovered source, and neither that binary nor the corpus
 ships in this repository, so a fresh clone cannot reproduce the number directly. What CI and
 `cargo test` do exercise is the in-repo suite (parser, lifter, disassembler and obfuscator
-tests across the workspace, over 1,000 in all and 951 in the `luau-core` library alone, all
+tests across the workspace, over 1,575 in `luau-core` alone, all
 green); the interpreter round-trip test skips cleanly when the binary is absent.
 
 A known limitation: when the operands of a nested short-circuit are themselves function
@@ -272,10 +217,23 @@ than having no check.
 
 ### Measured state on real shuffled bytecode
 
+**Latest v0.3.0 multi-corpus benchmark (21,438 real bytecode files):**
+
+| Metric | Measured Result |
+|---|---|
+| Total scripts scanned | **21,438** |
+| Semantically clean | **21,407 / 21,438 (99.855%)** |
+| Remaining defective | **31** (0 `dropped_arm_value`, 0 `branch_local_discarded`) |
+| Crashes / Timeouts | **0 / 0** |
+| In-repo Rust test suite | **1,575+ passing (`cargo test --workspace`)** |
+
+Earlier single-game baseline (kept for historical comparison):
+
 Real bytecode, not a sample: **1,324 unique files** — a hash-deduped union of a
-whole live Roblox game plus Roblox CoreScripts, the PlayerModule, and widely-used
-community modules (topbarplus, Janitor, evaera-promise) — decompiled in one clean
-batch run against a measured opcode map.
+whole live Roblox game (Bee Swarm Simulator, `PlaceId 1537690962`) plus Roblox
+CoreScripts, the PlayerModule, and widely-used community modules (topbarplus,
+Janitor, evaera-promise) — decompiled in one clean batch run against a measured
+opcode map.
 
 | | |
 |---|---|
@@ -324,11 +282,11 @@ Recent fixes, each verified by that harness rather than by eye:
   was then never assigned at all — every call in the chunk decoded as a no-op.
   Strong evidence can now displace weak evidence. `CameraModule`: 1 → 34 call sites.
 
-**On `bodies_dropped`.** On the shipped path — `decompile()` with the bundled
-measured opcode map — `CameraModule` emits all of its bodies (31 of 32 protos,
-0 findings). The drop reproduces only on the detector-only path (opcode-shuffled
-input with no measured map), where a wrong permutation is recovered for this hard
-39-distinct-opcode file — the shuffled-path ceiling described above, not a lifter bug.
+**Known open defect: `bodies_dropped`.** `CameraModule` still emits 0 function
+declarations from 32 protos. The instruction stream now decodes correctly; the
+remaining fault is in the `DUPCLOSURE` → `SETTABLEKS` → declaration path, which
+attaches methods to a module table. The test for this is committed and
+deliberately failing — it documents a real defect and stays red until fixed.
 
 ### A tool that lies is worse than no tool
 
@@ -356,20 +314,19 @@ against, so that question is always one command away.
 
 | Crate | What it is |
 |-------|------------|
-| `luau-core` | The decompiler engine — parser, opcode mapping, AST, lifter, emitter. All the real logic lives here. |
-| `luau-cli`  | The command-line front-end (`luau-decompiler`): decompile, disassemble, info, batch, watch, validate, compare. |
-| `luau-compiler` | The companion Luau obfuscator/protector (`luau-protect`). |
-| `luau-ffi` | The C ABI (`cdylib`/`staticlib`) + header, so the engine can be called from C, C++, Python, Go, and friends. |
+| `luau-core` | The decompiler engine — parser, opcode mapping, AST, lifter, emitter. |
+| `luau-cli`  | The command-line front-end (`luau-decompiler`). |
+| `luau-compiler` | The companion Luau obfuscator/protector. |
 
 ## How it works
 
 `luau-core` parses the bytecode chunk (32-bit instruction words, ABC/AD/E encodings, the constant and proto tables), reconstructs each proto's control-flow graph, and runs a register-tracking lifter that turns the flat instruction stream back into structured Luau statements and expressions, which the emitter pretty-prints.
 
-When the input is opcode-shuffled — a host has permuted the instruction numbering — an inference stage runs first: detectors pin the opcodes they can prove from structure, bijection completes the rest, and the permutation is applied before lifting. That path is inherently less certain than a canonical or database-backed decode, so every remapped decode is stamped with an evidence header recording what was pinned versus inferred (see [Correctness](#correctness)). The same engine is exposed three ways — the CLI, the `luau-core` crate, and the `luau-ffi` C ABI — so the analysis is identical no matter how you call it.
+## License & Attribution
 
-## License
+Licensed under **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** - see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-MIT — see [LICENSE](LICENSE).
+Original author: **PumbaaDev** (`https://github.com/PumbaaDev/luau-decompiler`). Modified versions, redistributions, and network services using this software must retain copyright/attribution notices and share their source under AGPL-3.0.
 
 ## Contributing
 

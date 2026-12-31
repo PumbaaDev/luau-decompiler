@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -38,18 +41,28 @@
 //!  14. Works with assign-form seed (`M = {}`) too.
 //!  15. Empty-table F propagates nested structure unchanged.
 
-use std::collections::HashMap;
-use super::super::{reconstruct_table_constructors, is_pure_two_step_value,
-    two_step_field_absorb};
+use super::super::{is_pure_two_step_value, reconstruct_table_constructors, two_step_field_absorb};
 use crate::ast::{Expr, Stat, TableField};
+use std::collections::HashMap;
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
-fn num(n: f64) -> Expr { Expr::Number(n) }
-fn string(s: &str) -> Expr { Expr::String(s.to_string()) }
-fn empty_table() -> Expr { Expr::Table { fields: vec![] } }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
+fn num(n: f64) -> Expr {
+    Expr::Number(n)
+}
+fn string(s: &str) -> Expr {
+    Expr::String(s.to_string())
+}
+fn empty_table() -> Expr {
+    Expr::Table { fields: vec![] }
+}
 
 fn local_empty(n: &str) -> Stat {
-    Stat::Local { names: vec![n.to_string()], values: vec![empty_table()] }
+    Stat::Local {
+        names: vec![n.to_string()],
+        values: vec![empty_table()],
+    }
 }
 
 fn assign_empty(n: &str) -> Stat {
@@ -60,7 +73,10 @@ fn assign_empty(n: &str) -> Stat {
 }
 
 fn local_single(n: &str, v: Expr) -> Stat {
-    Stat::Local { names: vec![n.to_string()], values: vec![v] }
+    Stat::Local {
+        names: vec![n.to_string()],
+        values: vec![v],
+    }
 }
 
 fn field_assign(target: &str, field: &str, value: Expr) -> Stat {
@@ -84,7 +100,9 @@ fn index_assign(target: &str, key: Expr, value: Expr) -> Stat {
 }
 
 fn ret_name(n: &str) -> Stat {
-    Stat::Return { values: vec![Expr::Name(n.to_string())] }
+    Stat::Return {
+        values: vec![Expr::Name(n.to_string())],
+    }
 }
 
 fn make_function(params: Vec<&str>, body: Vec<Stat>) -> Expr {
@@ -105,7 +123,9 @@ fn b048_function_two_step_absorbs() {
     // return v0
     let func = make_function(
         vec!["a", "b"],
-        vec![Stat::Return { values: vec![name("a")] }],
+        vec![Stat::Return {
+            values: vec![name("a")],
+        }],
     );
     let mut stmts = vec![
         local_empty("v0"),
@@ -115,8 +135,12 @@ fn b048_function_two_step_absorbs() {
     ];
     reconstruct_table_constructors(&mut stmts);
 
-    assert_eq!(stmts.len(), 2,
-        "both local-F and field-assign must fold; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        2,
+        "both local-F and field-assign must fold; got {:?}",
+        stmts
+    );
     if let Stat::Local { names, values } = &stmts[0] {
         assert_eq!(names, &["v0"]);
         if let Expr::Table { fields } = &values[0] {
@@ -128,8 +152,12 @@ fn b048_function_two_step_absorbs() {
                 }
                 other => panic!("expected Named(arithmetic, fn); got {:?}", other),
             }
-        } else { panic!("expected Table"); }
-    } else { panic!("expected Local"); }
+        } else {
+            panic!("expected Table");
+        }
+    } else {
+        panic!("expected Local");
+    }
     assert!(matches!(&stmts[1], Stat::Return { .. }));
 }
 
@@ -157,7 +185,9 @@ fn b048_string_two_step_absorbs() {
                 other => panic!("expected Named(name, \"Config\"); got {:?}", other),
             }
         }
-    } else { panic!("expected Local"); }
+    } else {
+        panic!("expected Local");
+    }
 }
 
 // ─── Positive 3: number two-step ─────────────────────────────────
@@ -206,8 +236,12 @@ fn b048_mixed_direct_and_two_step() {
     ];
     reconstruct_table_constructors(&mut stmts);
 
-    assert_eq!(stmts.len(), 1,
-        "all 4 assigns + 1 local-F should fold into seed; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        1,
+        "all 4 assigns + 1 local-F should fold into seed; got {:?}",
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert_eq!(fields.len(), 3);
@@ -329,8 +363,12 @@ fn b048_f_read_twice_blocks_absorb() {
     // read twice. The walk should break at the local_single and NOT
     // absorb anything beyond that. Expected: seed (empty) + local F +
     // M.a=F + M.b=F = 4 stmts.
-    assert_eq!(stmts.len(), 4,
-        "F read twice must block two-step fold; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        4,
+        "F read twice must block two-step fold; got {:?}",
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert!(fields.is_empty());
@@ -364,8 +402,12 @@ fn b048_intervening_stmt_blocks_absorb() {
 
     // The run breaks at the local-F (no matching field-assign follows
     // immediately). All four stmts survive.
-    assert_eq!(stmts.len(), 4,
-        "intervening stmt must break run; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        4,
+        "intervening stmt must break run; got {:?}",
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert!(fields.is_empty(), "seed stays empty");
@@ -392,8 +434,12 @@ fn b048_impure_call_rhs_blocks_absorb() {
     reconstruct_table_constructors(&mut stmts);
 
     // Two-step must not fire — Call is impure.
-    assert_eq!(stmts.len(), 3,
-        "impure Call RHS must block two-step fold; got {:?}", stmts);
+    assert_eq!(
+        stmts.len(),
+        3,
+        "impure Call RHS must block two-step fold; got {:?}",
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert!(fields.is_empty());
@@ -415,15 +461,20 @@ fn b048_f_read_outside_constructor_blocks_absorb() {
         local_empty("M"),
         local_single("F", f),
         field_assign("M", "a", name("F")),
-        Stat::Return { values: vec![name("F")] },
+        Stat::Return {
+            values: vec![name("F")],
+        },
     ];
     reconstruct_table_constructors(&mut stmts);
 
     // F is read AFTER the field-assign (in the return), so the absorb
     // must bail — post_reads=1 > 0.
-    assert_eq!(stmts.len(), 4,
+    assert_eq!(
+        stmts.len(),
+        4,
         "F read after constructor region blocks two-step fold; got {:?}",
-        stmts);
+        stmts
+    );
     if let Stat::Local { values, .. } = &stmts[0] {
         if let Expr::Table { fields } = &values[0] {
             assert!(fields.is_empty());
@@ -507,7 +558,9 @@ fn b048_assign_form_seed_plus_two_step() {
                 assert_eq!(fields.len(), 1);
                 assert!(matches!(&fields[0],
                     TableField::Named(k, Expr::Function { .. }) if k == "foo"));
-            } else { panic!("expected Table"); }
+            } else {
+                panic!("expected Table");
+            }
         }
         other => panic!("expected Assign; got {:?}", other),
     }
@@ -557,10 +610,13 @@ fn b048_is_pure_two_step_value_classifies_correctly() {
     // Impure (must NOT be folded via two-step)
     assert!(!is_pure_two_step_value(&name("x")));
     assert!(!is_pure_two_step_value(&Expr::Call {
-        func: Box::new(name("f")), args: vec![],
+        func: Box::new(name("f")),
+        args: vec![],
     }));
     assert!(!is_pure_two_step_value(&Expr::MethodCall {
-        object: Box::new(name("o")), method: "m".to_string(), args: vec![],
+        object: Box::new(name("o")),
+        method: "m".to_string(),
+        args: vec![],
     }));
     assert!(!is_pure_two_step_value(&Expr::BinOp {
         left: Box::new(num(1.0)),
@@ -572,10 +628,12 @@ fn b048_is_pure_two_step_value_classifies_correctly() {
         operand: Box::new(num(1.0)),
     }));
     assert!(!is_pure_two_step_value(&Expr::Field {
-        object: Box::new(name("t")), field: "f".to_string(),
+        object: Box::new(name("t")),
+        field: "f".to_string(),
     }));
     assert!(!is_pure_two_step_value(&Expr::Index {
-        object: Box::new(name("t")), key: Box::new(num(1.0)),
+        object: Box::new(name("t")),
+        key: Box::new(num(1.0)),
     }));
 }
 
@@ -588,6 +646,9 @@ fn b048_helper_returns_none_when_f_name_collides_with_target() {
     let local_stmt = local_single("M", string("oops"));
     let assign_stmt = field_assign("M", "x", name("M"));
     let result = two_step_field_absorb(&local_stmt, &assign_stmt, "M", &HashMap::new());
-    assert!(result.is_none(),
-        "f_name == target_name must block absorb; got {:?}", result);
+    assert!(
+        result.is_none(),
+        "f_name == target_name must block absorb; got {:?}",
+        result
+    );
 }

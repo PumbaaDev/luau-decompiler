@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Records, per chunk, every site that minted a decompiler-generated name
 //! (`vN`, `upval_N`, `cap_N`), so the largest remaining defect class can be
 //! attributed to a call site instead of described as an absence.

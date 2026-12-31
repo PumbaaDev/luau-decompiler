@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Regression suite against PUBLISHED Roblox CoreScript source.
 //!
 //! ── WHY THIS IS DIFFERENT FROM EVERY OTHER CHECK HERE ───────────────────
@@ -81,7 +84,10 @@ fn find_bin(dir: &Path, needle: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(needle)))
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains(needle))
+        })
 }
 
 /// Is `name` declared as a function anywhere in the output?
@@ -91,15 +97,17 @@ fn find_bin(dir: &Path, needle: &str) -> Option<PathBuf> {
 /// because which one is correct depends on the original source, and this suite
 /// tests RECOVERY, not emitter style.
 fn declares_function(src: &str, name: &str) -> bool {
-    src.lines().filter(|l| !l.trim_start().starts_with("--")).any(|l| {
-        let t = l.trim();
-        t.starts_with(&format!("local function {}(", name))
-            || t.starts_with(&format!("function {}(", name))
-            || t.contains(&format!(".{}(", name)) && t.starts_with("function ")
-            || t.contains(&format!(":{}(", name)) && t.starts_with("function ")
-            || t.starts_with(&format!("local {} = function(", name))
-            || t.starts_with(&format!("{} = function(", name))
-    })
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .any(|l| {
+            let t = l.trim();
+            t.starts_with(&format!("local function {}(", name))
+                || t.starts_with(&format!("function {}(", name))
+                || t.contains(&format!(".{}(", name)) && t.starts_with("function ")
+                || t.contains(&format!(":{}(", name)) && t.starts_with("function ")
+                || t.starts_with(&format!("local {} = function(", name))
+                || t.starts_with(&format!("{} = function(", name))
+        })
 }
 
 #[test]
@@ -124,13 +132,18 @@ fn corescripts_recover_their_published_functions() {
             eprintln!("  {} — SKIP, not in corpus", case.name);
             continue;
         };
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         let Ok(src) = luau_core::decompile(&bytes) else {
             failures.push(format!("{}: decompile failed outright", case.name));
             continue;
         };
 
-        let code_lines = src.lines().filter(|l| !l.trim_start().starts_with("--")).count();
+        let code_lines = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .count();
         let mut missing: Vec<&str> = Vec::new();
         for f in case.expected_functions {
             total_expected += 1;
@@ -145,7 +158,11 @@ fn corescripts_recover_their_published_functions() {
             / case.expected_functions.len().max(1) as f64;
         eprintln!();
         eprintln!("  {}", case.name);
-        eprintln!("    source        {} lines, {} functions", case.source_lines, case.expected_functions.len());
+        eprintln!(
+            "    source        {} lines, {} functions",
+            case.source_lines,
+            case.expected_functions.len()
+        );
         eprintln!("    ours          {} lines", code_lines);
         eprintln!(
             "    recovered     {}/{} functions ({:.0}%)",
@@ -163,7 +180,9 @@ fn corescripts_recover_their_published_functions() {
     eprintln!();
     eprintln!(
         "  TOTAL: {}/{} functions recovered across {} case(s)",
-        total_found, total_expected, CASES.len()
+        total_found,
+        total_expected,
+        CASES.len()
     );
     eprintln!("================================================================");
 

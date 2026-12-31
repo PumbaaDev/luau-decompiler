@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 PumbaaDev - https://github.com/PumbaaDev/luau-decompiler
+
 //! Extracted from lifter.rs as part of Phase B0.52P6 (part 3).
 //! `super::super::` references the `lifter` module.
 
@@ -12,15 +15,25 @@
 //! Negative tests pin down the conservative cases where collapse must
 //! NOT happen (multi-statement bodies, mismatched targets, elseif
 //! present, condition isn't the named target, etc.).
-use crate::ast::{BinOp, Expr, Stat, UnOp};
 use super::super::{collapse_elseif_chains, collapse_short_circuit_assignments};
+use crate::ast::{BinOp, Expr, Stat, UnOp};
 
-fn name(s: &str) -> Expr { Expr::Name(s.to_string()) }
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
 fn assign(target: &str, value: Expr) -> Stat {
-    Stat::Assign { targets: vec![name(target)], values: vec![value] }
+    Stat::Assign {
+        targets: vec![name(target)],
+        values: vec![value],
+    }
 }
 fn if_simple(cond: Expr, then_body: Vec<Stat>, else_body: Option<Vec<Stat>>) -> Stat {
-    Stat::If { condition: cond, then_body, elseif_clauses: vec![], else_body }
+    Stat::If {
+        condition: cond,
+        then_body,
+        elseif_clauses: vec![],
+        else_body,
+    }
 }
 
 // ─── Elseif fusion ───────────────────────────────────────────────────
@@ -28,16 +41,24 @@ fn if_simple(cond: Expr, then_body: Vec<Stat>, else_body: Option<Vec<Stat>>) -> 
 #[test]
 fn b042_elseif_fusion_collapses_nested_else_if() {
     // if a then ... else if b then ... else ... end end
-    let inner = if_simple(name("b"),
+    let inner = if_simple(
+        name("b"),
         vec![assign("x", Expr::Number(2.0))],
-        Some(vec![assign("x", Expr::Number(3.0))]));
-    let outer = if_simple(name("a"),
+        Some(vec![assign("x", Expr::Number(3.0))]),
+    );
+    let outer = if_simple(
+        name("a"),
         vec![assign("x", Expr::Number(1.0))],
-        Some(vec![inner]));
+        Some(vec![inner]),
+    );
     let mut stmts = vec![outer];
     collapse_elseif_chains(&mut stmts);
     match &stmts[0] {
-        Stat::If { elseif_clauses, else_body, .. } => {
+        Stat::If {
+            elseif_clauses,
+            else_body,
+            ..
+        } => {
             assert_eq!(elseif_clauses.len(), 1, "should have one elseif");
             assert!(else_body.is_some(), "else body should still be present");
         }
@@ -48,21 +69,34 @@ fn b042_elseif_fusion_collapses_nested_else_if() {
 #[test]
 fn b042_elseif_fusion_chains_through_three_levels() {
     // if a ... else if b ... else if c ... else ... end end end → 2 elseifs
-    let l3 = if_simple(name("c"),
+    let l3 = if_simple(
+        name("c"),
         vec![assign("x", Expr::Number(3.0))],
-        Some(vec![assign("x", Expr::Number(4.0))]));
-    let l2 = if_simple(name("b"),
+        Some(vec![assign("x", Expr::Number(4.0))]),
+    );
+    let l2 = if_simple(
+        name("b"),
         vec![assign("x", Expr::Number(2.0))],
-        Some(vec![l3]));
-    let l1 = if_simple(name("a"),
+        Some(vec![l3]),
+    );
+    let l1 = if_simple(
+        name("a"),
         vec![assign("x", Expr::Number(1.0))],
-        Some(vec![l2]));
+        Some(vec![l2]),
+    );
     let mut stmts = vec![l1];
     collapse_elseif_chains(&mut stmts);
-    if let Stat::If { elseif_clauses, else_body, .. } = &stmts[0] {
+    if let Stat::If {
+        elseif_clauses,
+        else_body,
+        ..
+    } = &stmts[0]
+    {
         assert_eq!(elseif_clauses.len(), 2, "should chain into two elseifs");
         assert!(else_body.is_some());
-    } else { panic!("expected Stat::If"); }
+    } else {
+        panic!("expected Stat::If");
+    }
 }
 
 #[test]
@@ -70,15 +104,24 @@ fn b042_elseif_fusion_does_not_collapse_when_else_has_extra_stmts() {
     // else block has an If PLUS another statement — should NOT collapse
     let inner = if_simple(name("b"), vec![assign("x", Expr::Number(2.0))], None);
     let extra = assign("y", Expr::Number(99.0));
-    let outer = if_simple(name("a"),
+    let outer = if_simple(
+        name("a"),
         vec![assign("x", Expr::Number(1.0))],
-        Some(vec![inner, extra]));
+        Some(vec![inner, extra]),
+    );
     let mut stmts = vec![outer];
     collapse_elseif_chains(&mut stmts);
-    if let Stat::If { elseif_clauses, else_body, .. } = &stmts[0] {
+    if let Stat::If {
+        elseif_clauses,
+        else_body,
+        ..
+    } = &stmts[0]
+    {
         assert_eq!(elseif_clauses.len(), 0, "two-stmt else must NOT fuse");
         assert_eq!(else_body.as_ref().unwrap().len(), 2);
-    } else { panic!("expected Stat::If"); }
+    } else {
+        panic!("expected Stat::If");
+    }
 }
 
 // ─── Short-circuit AND ───────────────────────────────────────────────
@@ -86,11 +129,7 @@ fn b042_elseif_fusion_does_not_collapse_when_else_has_extra_stmts() {
 #[test]
 fn b042_short_circuit_and_collapses() {
     // if x then x = a end → x = x and a
-    let mut stmts = vec![if_simple(
-        name("x"),
-        vec![assign("x", name("a"))],
-        None,
-    )];
+    let mut stmts = vec![if_simple(name("x"), vec![assign("x", name("a"))], None)];
     collapse_short_circuit_assignments(&mut stmts);
     match &stmts[0] {
         Stat::Assign { targets, values } => {
@@ -99,7 +138,9 @@ fn b042_short_circuit_and_collapses() {
                 assert_eq!(*op, BinOp::And);
                 assert!(matches!(left.as_ref(), Expr::Name(n) if n == "x"));
                 assert!(matches!(right.as_ref(), Expr::Name(n) if n == "a"));
-            } else { panic!("expected BinOp"); }
+            } else {
+                panic!("expected BinOp");
+            }
         }
         other => panic!("expected Stat::Assign, got {:?}", other),
     }
@@ -110,14 +151,19 @@ fn b042_short_circuit_and_collapses() {
 #[test]
 fn b042_short_circuit_or_collapses() {
     // if not x then x = a end → x = x or a
-    let cond = Expr::UnOp { op: UnOp::Not, operand: Box::new(name("x")) };
+    let cond = Expr::UnOp {
+        op: UnOp::Not,
+        operand: Box::new(name("x")),
+    };
     let mut stmts = vec![if_simple(cond, vec![assign("x", name("a"))], None)];
     collapse_short_circuit_assignments(&mut stmts);
     match &stmts[0] {
         Stat::Assign { values, .. } => {
             if let Expr::BinOp { op, .. } = &values[0] {
                 assert_eq!(*op, BinOp::Or, "should produce OR for `if not X` shape");
-            } else { panic!("expected BinOp"); }
+            } else {
+                panic!("expected BinOp");
+            }
         }
         other => panic!("expected Stat::Assign, got {:?}", other),
     }
@@ -139,11 +185,18 @@ fn b042_ternary_collapses() {
     match &stmts[0] {
         Stat::Assign { targets, values } => {
             assert!(matches!(&targets[0], Expr::Name(n) if n == "x"));
-            if let Expr::Ternary { cond, then_expr, else_expr } = &values[0] {
+            if let Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } = &values[0]
+            {
                 assert!(matches!(cond.as_ref(), Expr::Name(n) if n == "c"));
                 assert!(matches!(then_expr.as_ref(), Expr::Name(n) if n == "a"));
                 assert!(matches!(else_expr.as_ref(), Expr::Name(n) if n == "b"));
-            } else { panic!("expected Ternary, got {:?}", values[0]); }
+            } else {
+                panic!("expected Ternary, got {:?}", values[0]);
+            }
         }
         other => panic!("expected Stat::Assign, got {:?}", other),
     }
@@ -172,7 +225,10 @@ fn b042_no_collapse_when_targets_differ_in_ternary() {
         Some(vec![assign("y", name("b"))]),
     )];
     collapse_short_circuit_assignments(&mut stmts);
-    assert!(matches!(&stmts[0], Stat::If { .. }), "differing targets must stay as If");
+    assert!(
+        matches!(&stmts[0], Stat::If { .. }),
+        "differing targets must stay as If"
+    );
 }
 
 #[test]
@@ -180,11 +236,7 @@ fn b042_no_collapse_when_condition_is_unrelated_to_target() {
     // if c then x = a end (no else) — c is NOT x, so we can't safely
     // collapse to `x = c and a` (would need register-equivalence info
     // that isn't present in the AST). Leave as If.
-    let mut stmts = vec![if_simple(
-        name("c"),
-        vec![assign("x", name("a"))],
-        None,
-    )];
+    let mut stmts = vec![if_simple(name("c"), vec![assign("x", name("a"))], None)];
     collapse_short_circuit_assignments(&mut stmts);
     assert!(
         matches!(&stmts[0], Stat::If { .. }),
@@ -203,7 +255,10 @@ fn b042_no_collapse_when_elseif_present() {
     };
     let mut stmts = vec![stmt];
     collapse_short_circuit_assignments(&mut stmts);
-    assert!(matches!(&stmts[0], Stat::If { .. }), "elseif present must keep If");
+    assert!(
+        matches!(&stmts[0], Stat::If { .. }),
+        "elseif present must keep If"
+    );
 }
 
 #[test]
@@ -212,11 +267,17 @@ fn b042_no_collapse_for_local_declaration() {
     // NOT collapse (would change scoping).
     let mut stmts = vec![if_simple(
         name("x"),
-        vec![Stat::Local { names: vec!["x".into()], values: vec![name("a")] }],
+        vec![Stat::Local {
+            names: vec!["x".into()],
+            values: vec![name("a")],
+        }],
         None,
     )];
     collapse_short_circuit_assignments(&mut stmts);
-    assert!(matches!(&stmts[0], Stat::If { .. }), "local decl must keep If");
+    assert!(
+        matches!(&stmts[0], Stat::If { .. }),
+        "local decl must keep If"
+    );
 }
 
 #[test]
@@ -229,20 +290,33 @@ fn b042_collapse_recurses_into_nested_blocks() {
     }];
     collapse_short_circuit_assignments(&mut stmts);
     if let Stat::While { body, .. } = &stmts[0] {
-        assert!(matches!(body[0], Stat::Assign { .. }),
-            "inner If should be collapsed inside While body");
-    } else { panic!("expected Stat::While"); }
+        assert!(
+            matches!(body[0], Stat::Assign { .. }),
+            "inner If should be collapsed inside While body"
+        );
+    } else {
+        panic!("expected Stat::While");
+    }
 }
 
 #[test]
 fn b042_short_circuit_does_not_misfire_on_call_target() {
     // if x then obj.field = a end — target isn't a Name, keep alone
-    let target = Expr::Field { object: Box::new(name("obj")), field: "field".into() };
+    let target = Expr::Field {
+        object: Box::new(name("obj")),
+        field: "field".into(),
+    };
     let mut stmts = vec![if_simple(
         name("x"),
-        vec![Stat::Assign { targets: vec![target], values: vec![name("a")] }],
+        vec![Stat::Assign {
+            targets: vec![target],
+            values: vec![name("a")],
+        }],
         None,
     )];
     collapse_short_circuit_assignments(&mut stmts);
-    assert!(matches!(&stmts[0], Stat::If { .. }), "non-Name target must keep If");
+    assert!(
+        matches!(&stmts[0], Stat::If { .. }),
+        "non-Name target must keep If"
+    );
 }
