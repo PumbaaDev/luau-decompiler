@@ -37,6 +37,6 @@
     "@types/d3-selection": "^3",
     "@types/d3-zoom": "^3",
     "typescript": "^5",
-    "vite": "^6"
+    "vite": "^8"
   }
 }
