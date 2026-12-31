@@ -38,4 +38,4 @@ full_moon = { version = "2.1", features = ["luau"] }
 
 # musl static builds: mimalloc beats the system allocator 2x-4x on musl.
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = "0.1"
+mimalloc = "3.7"
